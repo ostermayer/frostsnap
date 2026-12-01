@@ -103,6 +103,10 @@ fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
     std::time::Duration::from_millis(MAGIC_BYTES_PERIOD);
 
+/// The most signers one port's record keeps. A device announcing under many ids can't grow it
+/// further, and a port with any recorded signer blocks firmware upgrades anyway.
+const PORT_SIGNER_RECORD_LIMIT: usize = 16;
+
 /// How often a port held by another process is retried. Every poll would mean a failed open per
 /// poll for as long as the other process holds it.
 pub const BUSY_PORT_RETRY_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
@@ -690,10 +694,17 @@ impl UsbSerialManager {
                                 })
                             }
                             DeviceSendBody::AnnounceSigner(announcement) => {
-                                self.ports_with_signers
+                                let record = self
+                                    .ports_with_signers
                                     .entry(port_name.to_string())
-                                    .or_default()
-                                    .insert(message.from, announcement.clone());
+                                    .or_default();
+                                // Full already means the port is blocked, so nothing is lost by
+                                // not growing it further.
+                                if record.len() < PORT_SIGNER_RECORD_LIMIT
+                                    || record.contains_key(&message.from)
+                                {
+                                    record.insert(message.from, announcement.clone());
+                                }
                                 match announcement_rejection(&announcement) {
                                     None => self.handle_announce(
                                         port_name,

@@ -983,3 +983,19 @@ fn a_registered_signer_that_asks_for_a_name_is_unregistered() {
     assert!(name_change(&changes, id));
     assert!(registered(&changes, id));
 }
+
+/// A device announcing under many ids can't grow a port's record without bound. The record stops
+/// growing, and the port stays blocked.
+#[test]
+fn a_port_record_stops_growing_but_still_blocks() {
+    let ports = FakePorts::default();
+    let device = new_id();
+    let mut chain = vec![frostsnap(device)];
+    chain.extend((0..20).map(|_| signer(new_id(), acme(SignerProtocolVersion(2)))));
+    ports.plug(frostsnap_port("chain"), chain);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    for _ in 0..3 {
+        poll(&mut manager);
+    }
+    assert_eq!(manager.usb_sender().chained_signers().len(), 16);
+}
