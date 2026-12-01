@@ -6,16 +6,27 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/theme.dart';
 
 const _rulesPath = '/etc/udev/rules.d/99-frostsnap.rules';
-const _rulesContent = '''# Frostsnap USB device
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", MODE="0666"
+const _frostsnapRule =
+    'SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", MODE="0666"';
+// Signers from other makers keep their own USB ids and name the protocol in their product string.
+const _signerRule =
+    'SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{product}=="FROST Signer", MODE="0666"';
+// No apostrophes: _installUdevRules wraps this in single quotes.
+const _rulesContent =
+    '''# Frostsnap devices, and other signers by their USB product string
+$_frostsnapRule
+$_signerRule
 ''';
 
+const _writeRulesCommand =
+    "printf '%s\\n' '$_frostsnapRule' '$_signerRule' | sudo tee $_rulesPath";
+
 const _manualCommandsCopy =
-    "echo 'SUBSYSTEM==\"tty\", SUBSYSTEMS==\"usb\", ATTRS{idVendor}==\"303a\", ATTRS{idProduct}==\"1001\", MODE=\"0666\"' | sudo tee $_rulesPath\n"
+    '$_writeRulesCommand\n'
     'sudo udevadm control --reload-rules';
 
 const _manualCommandsDisplay =
-    "\$ echo 'SUBSYSTEM==\"tty\", SUBSYSTEMS==\"usb\", ATTRS{idVendor}==\"303a\", ATTRS{idProduct}==\"1001\", MODE=\"0666\"' | sudo tee $_rulesPath\n"
+    '\$ $_writeRulesCommand\n'
     '\$ sudo udevadm control --reload-rules';
 
 Future<bool> _areRulesInstalled() async {
