@@ -648,7 +648,6 @@ fn a_refused_signer_is_forgotten_when_its_port_goes() {
     assert!(manager.usb_sender().chained_signers().is_empty());
 }
 
-/// The check at the start isn't enough: a signer can be chained on while the user confirms.
 /// What a port has carried stays on that port's record until the port goes. The same id
 /// announcing somewhere else, refused or not, says nothing about what is still behind the
 /// Frostsnap device.
@@ -711,6 +710,7 @@ fn only_a_frostsnap_device_can_clear_its_port_record() {
     assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
 }
 
+/// The check at the start isn't enough: a signer can be chained on while the user confirms.
 #[test]
 fn upgrade_aborts_when_a_signer_is_chained_during_it() {
     let firmware_bin = dev_firmware();
