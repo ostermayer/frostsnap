@@ -14,6 +14,64 @@ const seedColor = Color(0xFF1595B2);
 const cautionColor = Colors.amber;
 const double iconSize = 20.0;
 
+ColorScheme lightColorScheme() =>
+    ColorScheme.fromSeed(seedColor: seedColor, brightness: Brightness.light);
+
+ColorScheme darkColorScheme() =>
+    ColorScheme.fromSeed(seedColor: seedColor, brightness: Brightness.dark);
+
+ThemeMode themeModeFor(Appearance? chosen, {required bool isDesktop}) =>
+    switch (resolveAppearance(chosen, isDesktop: isDesktop)) {
+      Appearance.system => ThemeMode.system,
+      Appearance.light => ThemeMode.light,
+      Appearance.dark => ThemeMode.dark,
+    };
+
+final Map<Color, Color> _lightAccents = {};
+
+/// [accent] as the dark theme has always shown it, or — in the light theme —
+/// the same hue at tone 40. Saturated accents such as amber, orange and green
+/// fall well below 4.5:1 on a light surface; tone 40 clears it.
+Color legibleAccent(ThemeData theme, Color accent) {
+  if (theme.brightness == Brightness.dark) return accent;
+  return _lightAccents.putIfAbsent(
+    accent,
+    () => ColorScheme.fromSeed(
+      seedColor: accent,
+      brightness: Brightness.light,
+      dynamicSchemeVariant: DynamicSchemeVariant.fidelity,
+    ).primary,
+  );
+}
+
+/// Gives device prompts the dark theme whatever the app's appearance.
+///
+/// A device prompt is drawn black to mirror the device's own screen; dark
+/// text on it would vanish in the light theme.
+class DevicePromptTheme extends StatelessWidget {
+  final Widget child;
+
+  const DevicePromptTheme({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final ambient = Theme.of(context);
+    if (ambient.brightness == Brightness.dark) return child;
+    final scheme = darkColorScheme();
+    final base = ThemeData(useMaterial3: true, colorScheme: scheme);
+    // Keep the app's fonts; only the colours change.
+    final textTheme = ambient.textTheme.apply(
+      bodyColor: scheme.onSurface,
+      displayColor: scheme.onSurface,
+      decorationColor: scheme.onSurface,
+    );
+    return Theme(
+      data: base.copyWith(textTheme: textTheme),
+      child: child,
+    );
+  }
+}
+
 /// The appearance to use when the user has not picked one.
 ///
 /// Phones keep the dark look they have always had; desktops follow the system,

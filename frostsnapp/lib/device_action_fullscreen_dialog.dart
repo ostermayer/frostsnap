@@ -205,76 +205,85 @@ Future<T?> showFullscreenActionDialog<T>(
   BuildContext context, {
   required FullscreenActionDialogController<T> controller,
 }) async {
-  final theme = Theme.of(context);
-
   final title = controller.title;
   final body = controller.body;
   final actionButtons = controller.actionButtons;
 
-  final bodyColumn = Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      SvgPicture.string(
-        deviceSvg,
-        width: 162,
-        height: 134,
-        colorFilter: ColorFilter.mode(
-          theme.colorScheme.onSurface,
-          BlendMode.srcATop,
-        ),
-      ),
-      if (title != null) ...[
-        SizedBox(height: 32),
-        Text(
-          title,
-          style: theme.textTheme.headlineSmall,
-          textAlign: TextAlign.center,
-        ),
-      ],
-      if (body != null) ...[
-        SizedBox(height: 24),
-        DefaultTextStyle(
-          style: theme.textTheme.bodyLarge!,
-          child: body(context),
-        ),
-      ],
-    ],
-  );
+  // Built under [DevicePromptTheme], so it reads the theme there rather than
+  // the caller's.
+  Widget buildPrompt(BuildContext context) {
+    final theme = Theme.of(context);
 
-  final footerRow = Row(
-    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-    mainAxisSize: MainAxisSize.max,
-    spacing: 8,
-    children: actionButtons ?? [],
-  );
-
-  final card = Card(
-    color: Colors.black,
-    margin: EdgeInsets.zero,
-    child: Padding(
-      padding: const EdgeInsets.all(20.0),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          bodyColumn,
-          if (actionButtons != null) ...[SizedBox(height: 32), footerRow],
+    final bodyColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SvgPicture.string(
+          deviceSvg,
+          width: 162,
+          height: 134,
+          colorFilter: ColorFilter.mode(
+            theme.colorScheme.onSurface,
+            BlendMode.srcATop,
+          ),
+        ),
+        if (title != null) ...[
+          SizedBox(height: 32),
+          Text(
+            title,
+            style: theme.textTheme.headlineSmall,
+            textAlign: TextAlign.center,
+          ),
         ],
-      ),
-    ),
-  );
+        if (body != null) ...[
+          SizedBox(height: 24),
+          DefaultTextStyle(
+            style: theme.textTheme.bodyLarge!,
+            child: body(context),
+          ),
+        ],
+      ],
+    );
 
-  final scaffold = Scaffold(
-    backgroundColor: Colors.black,
-    body: Center(
+    final footerRow = Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      mainAxisSize: MainAxisSize.max,
+      spacing: 8,
+      children: actionButtons ?? [],
+    );
+
+    final card = Card(
+      // Black like the device's own screen, which this prompt points to.
+      color: Colors.black,
+      margin: EdgeInsets.zero,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16.0),
-        child: bodyColumn,
+        padding: const EdgeInsets.all(20.0),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            bodyColumn,
+            if (actionButtons != null) ...[SizedBox(height: 32), footerRow],
+          ],
+        ),
       ),
-    ),
-    persistentFooterButtons: [footerRow],
-  );
+    );
+
+    final scaffold = Scaffold(
+      // Black like the device's own screen, which this prompt points to.
+      backgroundColor: Colors.black,
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16.0),
+          child: bodyColumn,
+        ),
+      ),
+      persistentFooterButtons: [footerRow],
+    );
+
+    final isCompact = WindowSizeContext.of(context) == WindowSizeClass.compact;
+    return isCompact ? scaffold : card;
+  }
 
   // Latched so we pop exactly once. Subsequent notifies while the pop
   // transition is animating (device list churn, verify-stream updates, the
@@ -301,9 +310,7 @@ Future<T?> showFullscreenActionDialog<T>(
           if (route?.isCurrent == true) Navigator.of(context).pop();
         });
       }
-      final isCompact =
-          WindowSizeContext.of(context) == WindowSizeClass.compact;
-      return isCompact ? scaffold : card;
+      return buildPrompt(context);
     },
   );
 
@@ -313,13 +320,15 @@ Future<T?> showFullscreenActionDialog<T>(
     blurCompactBackground: true,
     animationDuration: Durations.medium4,
     animationIsFade: true,
-    child: PopScope(
-      canPop: controller.onDismissed != null,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        showCannotDismissDialog(context);
-      },
-      child: listenableBuilder,
+    child: DevicePromptTheme(
+      child: PopScope(
+        canPop: controller.onDismissed != null,
+        onPopInvokedWithResult: (didPop, result) {
+          if (didPop) return;
+          showCannotDismissDialog(context);
+        },
+        child: listenableBuilder,
+      ),
     ),
   );
 

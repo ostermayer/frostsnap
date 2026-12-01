@@ -178,6 +178,7 @@ class _NativeCameraWidgetState<T> extends State<NativeCameraWidget<T>> {
     final devices = _devices;
 
     return Scaffold(
+      // A viewfinder letterboxes in black; controls sit on themed surfaces.
       backgroundColor: Colors.black,
       body: Stack(
         children: [
