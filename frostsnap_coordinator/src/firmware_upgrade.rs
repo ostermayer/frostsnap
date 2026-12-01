@@ -19,16 +19,18 @@ pub struct FirmwareUpgradeProtocol {
     /// flash (they signal the device is ready to forward bytes), but they
     /// don't belong in the user-facing confirmation count.
     passive_acks: BTreeSet<DeviceId>,
+    /// Checked on every poll: a signer can be chained on while the user confirms.
+    chained_signers: Box<dyn Fn() -> Vec<String> + Send>,
     sink: Box<dyn Sink<FirmwareUpgradeConfirmState>>,
 }
 
 impl FirmwareUpgradeProtocol {
-    /// `chained_signers` names the third-party signers that share a port with a Frostsnap device
-    /// (see [`crate::UsbSerialManager::chained_signers`]).
+    /// `chained_signers` names the signers that share a port with a Frostsnap device right now
+    /// (see [`crate::UsbSender::chained_signers`]).
     pub fn new(
         devices: HashMap<DeviceId, SignerIdentity>,
         mut need_upgrade: BTreeSet<DeviceId>,
-        chained_signers: Vec<String>,
+        chained_signers: impl Fn() -> Vec<String> + Send + 'static,
         firmware_bin: ValidatedFirmwareBin,
         sink: impl Sink<FirmwareUpgradeConfirmState> + 'static,
     ) -> Self {
@@ -51,7 +53,7 @@ impl FirmwareUpgradeProtocol {
                 _ => None,
             }
         });
-        let chained = chained_signers
+        let chained = chained_signers()
             .first()
             .map(|name| chained_signer_reason(name));
         let abort_reason = incompatible.or(chained);
@@ -68,6 +70,7 @@ impl FirmwareUpgradeProtocol {
             firmware_bin,
             devices,
             passive_acks: BTreeSet::new(),
+            chained_signers: Box::new(chained_signers),
             sink: Box::new(sink),
         }
     }
@@ -144,6 +147,12 @@ impl UiProtocol for FirmwareUpgradeProtocol {
     }
 
     fn poll(&mut self) -> Vec<CoordinatorSendMessage> {
+        if self.state.abort.is_none() {
+            if let Some(name) = (self.chained_signers)().first() {
+                self.state.abort = Some(chained_signer_reason(name));
+                self.emit_state();
+            }
+        }
         let mut to_devices = vec![];
         if !self.sent_first_message && self.state.abort.is_none() {
             let any_device_needs_legacy = self

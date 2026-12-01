@@ -151,10 +151,11 @@ fn upgrade(
         .map(|id| (*id, manager.identity_for_device(*id).unwrap()))
         .collect();
     let states = States::default();
+    let usb_sender = manager.usb_sender();
     let protocol = FirmwareUpgradeProtocol::new(
         identities,
         need_upgrade.iter().copied().collect::<BTreeSet<_>>(),
-        manager.usb_sender().chained_signers(),
+        move || usb_sender.chained_signers(),
         firmware_bin,
         states.clone(),
     );
@@ -517,4 +518,74 @@ fn a_refused_signer_is_forgotten_when_its_port_goes() {
     ports.say("chain", device, DeviceSendBody::DisconnectDownstream);
     poll(&mut manager);
     assert!(manager.usb_sender().chained_signers().is_empty());
+}
+
+/// The check at the start isn't enough: a signer can be chained on while the user confirms.
+#[test]
+fn upgrade_aborts_when_a_signer_is_chained_during_it() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("chain"), vec![frostsnap(device)]);
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+    let (mut protocol, states) = upgrade(&manager, &[device], &[device], firmware_bin);
+    assert_eq!(protocol.poll().len(), 1, "PrepareUpgrade");
+    assert_eq!(states.last().abort, None);
+
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+    );
+    poll(&mut manager);
+    assert!(protocol.poll().is_empty());
+    assert_eq!(states.last().abort.as_deref(), Some(CHAINED));
+    assert!(matches!(
+        protocol.is_complete(),
+        Some(Completion::Abort {
+            send_cancel_to_all_devices: true
+        })
+    ));
+}
+
+/// A poll reads one frame per port, so an announcement can still be waiting behind the last
+/// ack when the upgrade starts.
+#[test]
+fn upgrade_reads_what_is_waiting_before_it_starts() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("chain"), vec![frostsnap(device)]);
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+
+    ports.say(
+        "chain",
+        device,
+        DeviceSendBody::Misc(CommsMisc::AckUpgradeMode),
+    );
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+    );
+    let changes = manager.poll_ports();
+    assert!(changes
+        .iter()
+        .any(|c| matches!(c, DeviceChange::AppMessage(_))));
+    assert!(manager.usb_sender().chained_signers().is_empty());
+
+    match manager.run_firmware_upgrade() {
+        Ok(_) => panic!("the waiting announcement must stop the upgrade"),
+        Err(e) => assert_eq!(e.to_string(), CHAINED),
+    }
+    assert_eq!(ports.firmware_bytes("chain"), None);
+    // What was read early isn't lost.
+    assert_eq!(
+        connected(&manager.poll_ports(), signer_id).map(|i| i.is_third_party()),
+        Some(true)
+    );
 }
