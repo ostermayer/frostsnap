@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/address.dart';
 import 'package:frostsnap/access_structures.dart';
@@ -9,6 +10,7 @@ import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/bullet_list.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
@@ -58,6 +60,10 @@ class SettingsContext extends InheritedWidget {
     displaySettings = settings.subDisplaySettings().toBehaviorSubject();
     chainStatuses = [];
   }
+
+  /// The appearance the user picked, or `null` if they never have.
+  Stream<Appearance?> get appearance =>
+      displaySettings.map((s) => s.appearance).distinct();
 
   static SettingsContext? of(BuildContext context) {
     //
@@ -189,6 +195,42 @@ class SettingsPage extends StatelessWidget {
                   icon: Icons.info_outline,
                   bodyBuilder: (context) {
                     return AboutPage();
+                  },
+                ),
+                SettingsItem(
+                  title: Text('Appearance'),
+                  icon: Icons.brightness_6_outlined,
+                  builder: (context, title, icon) {
+                    final settingsCtx = SettingsContext.of(context)!;
+                    return StreamBuilder(
+                      stream: settingsCtx.appearance,
+                      initialData: settingsCtx.settings.appearance(),
+                      builder: (context, snap) => ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                        ),
+                        leading: Icon(icon),
+                        title: title,
+                        // Below the title rather than trailing it: three
+                        // segments do not fit beside it on a phone.
+                        subtitle: Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: AppearancePicker(
+                              value: resolveAppearance(
+                                snap.data,
+                                isDesktop: isDesktopPlatform(
+                                  defaultTargetPlatform,
+                                ),
+                              ),
+                              onChanged: (value) => settingsCtx.settings
+                                  .setAppearance(value: value),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
                   },
                 ),
                 SettingsItem(
@@ -460,6 +502,36 @@ class SettingsCategory extends StatelessWidget {
           }),
         ],
       ),
+    );
+  }
+}
+
+class AppearancePicker extends StatelessWidget {
+  final Appearance value;
+  final ValueChanged<Appearance> onChanged;
+
+  const AppearancePicker({
+    super.key,
+    required this.value,
+    required this.onChanged,
+  });
+
+  static String label(Appearance appearance) => switch (appearance) {
+    Appearance.system => 'System',
+    Appearance.light => 'Light',
+    Appearance.dark => 'Dark',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    return SegmentedButton<Appearance>(
+      showSelectedIcon: false,
+      segments: [
+        for (final appearance in Appearance.values)
+          ButtonSegment(value: appearance, label: Text(label(appearance))),
+      ],
+      selected: {value},
+      onSelectionChanged: (selection) => onChanged(selection.single),
     );
   }
 }
