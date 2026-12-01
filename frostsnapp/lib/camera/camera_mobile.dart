@@ -71,6 +71,7 @@ class _MobileQrScannerState<T> extends State<MobileQrScanner<T>> {
     final colorScheme = theme.colorScheme;
 
     return Scaffold(
+      // A viewfinder letterboxes in black; controls sit on themed surfaces.
       backgroundColor: Colors.black,
       body: Stack(
         children: [
@@ -242,6 +243,7 @@ class _MobileCameraWidgetState<T> extends State<MobileCameraWidget<T>> {
     final colorScheme = theme.colorScheme;
 
     return Scaffold(
+      // A viewfinder letterboxes in black; controls sit on themed surfaces.
       backgroundColor: Colors.black,
       body: Stack(
         children: [
