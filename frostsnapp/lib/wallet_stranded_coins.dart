@@ -273,6 +273,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
             devices: selection.selected(),
+            superWallet: walletCtx.superWallet,
           ),
         ),
       ),
