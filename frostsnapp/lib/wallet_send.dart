@@ -9,6 +9,7 @@ import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -17,6 +18,7 @@ import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/device_colors.dart';
 import 'package:frostsnap/genuine_badge.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_coins.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_send_feerate_picker.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
@@ -181,9 +183,25 @@ class _WalletSendPageState extends State<WalletSendPage> {
     final amount = plan?.recipientValue(index: 0) ?? liveAmount;
 
     Widget leadingCard(String data) => summaryRowChip(context, data);
+    final selectedCoins = state.selectedCoins()?.length;
 
     return Column(
       children: [
+        if (selectedCoins != null)
+          ListTile(
+            onTap: () => setState(() => pageIndex = SendPageIndex.amount),
+            leading: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              spacing: 4.0,
+              children: [
+                completedCardLabel(context, 'Coins'),
+                Flexible(child: leadingCard('$selectedCoins selected')),
+              ],
+            ),
+            title: SatoshiText(value: plan?.inputTotal()),
+          ),
         ListTile(
           onTap: () => setState(() => pageIndex = SendPageIndex.amount),
           leading: Row(
@@ -401,6 +419,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
       };
     }
 
+    // Under a manual choice the ceiling is the chosen coins, not the wallet, and the errors say so.
+    final selectedCoins = state.selectedCoins()?.length;
     Widget? amountErr;
     try {
       amount = state.amount(recipient: 0);
@@ -408,12 +428,20 @@ class _WalletSendPageState extends State<WalletSendPage> {
       amountErr = switch (e) {
         AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
         AmountError_UnspecifiedAmount() => null,
-        AmountError_NoAmountAvailable() => Text('No balance available.'),
+        AmountError_NoAmountAvailable() => Text(
+          selectedCoins == null
+              ? 'No balance available.'
+              : 'The selected coins can\'t cover the fee.',
+        ),
         AmountError_TargetExceedsAvailable(:final target, :final available) =>
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('Exceeds max by '),
+              Text(
+                selectedCoins == null
+                    ? 'Exceeds max by '
+                    : 'Exceeds the selected coins by ',
+              ),
               amountDisplay(target - available),
             ],
           ),
@@ -449,6 +477,18 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   error: amountErr,
                 ),
               ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => pickCoins(context),
+                icon: Icon(Icons.toll_rounded),
+                label: Text(
+                  selectedCoins == null
+                      ? 'Coins: Automatic'
+                      : 'Coins: $selectedCoins selected',
+                ),
+              ),
+            ),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -671,6 +711,31 @@ class _WalletSendPageState extends State<WalletSendPage> {
     );
   }
 
+  /// Opens the coin picker on the current choice and applies what comes back. The held plan
+  /// priced the old coins, so any change drops it.
+  Future<void> pickCoins(BuildContext context) async {
+    final current = state.selectedCoins()?.map((op) => op.toString()).toSet();
+    final chosen = await showBottomSheetOrDialog<List<Coin>>(
+      context,
+      title: Text('Choose coins'),
+      builder: (context, scrollController) => CoinPicker(
+        coins: widget.superWallet.listCoins(masterAppkey: widget.masterAppkey),
+        initiallySelected: current ?? {},
+        tipHeight: widget.superWallet.height(),
+        scrollController: scrollController,
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    setState(() => plan = null);
+    if (chosen.isEmpty) {
+      state.useAutomaticCoins();
+    } else {
+      state.setSelectedCoins(
+        outpoints: chosen.map((coin) => coin.outpoint).toList(),
+      );
+    }
+  }
+
   void amountDone(BuildContext context) {
     try {
       plan = state.tryFinish();
@@ -679,6 +744,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.missingFeerate => 'No feerate',
         TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
+        TryFinishTxError.selectedCoinsUnavailable =>
+          'A selected coin was spent or frozen. Choose coins again.',
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;

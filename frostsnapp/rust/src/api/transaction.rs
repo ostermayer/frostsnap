@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
-use bitcoin::Address;
+use bitcoin::{Address, OutPoint};
 use flutter_rust_bridge::frb;
-use frostsnap_coordinator::bitcoin::send::CoinChoice;
+use frostsnap_coordinator::bitcoin::send::{CoinChoice, UnspendableCoin};
 use frostsnap_core::{AccessStructureId, DeviceId, MasterAppkey};
 
 use crate::api::bitcoin::BitcoinNetworkExt;
@@ -126,6 +126,8 @@ pub(crate) struct BuildTxInner {
     pub(crate) access_id: Option<AccessStructureId>,
     /// Selected devices to sign the transaction.
     pub(crate) signers: HashSet<DeviceId>,
+    /// Which coins the send spends.
+    pub(crate) coins: CoinChoice,
 }
 
 impl BuildTxInner {
@@ -150,18 +152,21 @@ impl BuildTxInner {
         master_appkey: MasterAppkey,
         recipient: u32,
     ) -> Option<u64> {
-        Some(
-            super_wallet.calculate_available(
+        let feerate = self.feerate()?;
+        let available = super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .calculate_avaliable_value(
                 master_appkey,
                 self.recipients
                     .iter()
                     .skip(recipient.saturating_sub(1) as usize)
-                    .filter_map(|r| r.address.clone())
-                    .map(RustAutoOpaque::new)
-                    .collect(),
-                self.feerate()?,
-            ),
-        )
+                    .filter_map(|r| r.address.clone()),
+                feerate,
+                &self.coins,
+            );
+        Some(available.max(0) as u64)
     }
 }
 
@@ -383,12 +388,55 @@ impl BuildTxState {
         }
     }
 
+    /// The coins this send is limited to, or `None` when the wallet chooses.
+    #[frb(sync)]
+    pub fn selected_coins(&self) -> Option<Vec<OutPoint>> {
+        match &self.inner.read().unwrap().coins {
+            CoinChoice::Automatic => None,
+            CoinChoice::Manual(outpoints) => Some(outpoints.iter().copied().collect()),
+        }
+    }
+
+    /// Spend exactly `outpoints` — every one of them, and no other coin. An empty list hands the
+    /// choice back to the wallet: spending nothing is not a send, and leaving the form holding a
+    /// choice it can never plan would only fail later and less clearly.
+    ///
+    /// Shared handles rather than owned outpoints, so the caller's coins survive the call: the
+    /// bridge moves an owned opaque argument out of Dart.
+    #[frb(sync)]
+    pub fn set_selected_coins(&self, outpoints: Vec<RustAutoOpaque<OutPoint>>) {
+        self.set_coins(if outpoints.is_empty() {
+            CoinChoice::Automatic
+        } else {
+            CoinChoice::Manual(
+                outpoints
+                    .iter()
+                    .map(|outpoint| *outpoint.blocking_read())
+                    .collect(),
+            )
+        });
+    }
+
+    /// Let the wallet choose which coins the send spends.
+    #[frb(sync)]
+    pub fn use_automatic_coins(&self) {
+        self.set_coins(CoinChoice::Automatic);
+    }
+
+    fn set_coins(&self, coins: CoinChoice) {
+        let mut inner = self.inner.write().unwrap();
+        if inner.coins != coins {
+            inner.coins = coins;
+            self._trigger_changed();
+        }
+    }
+
     /// Coin-select the form into a [`SendPlan`] — the moment the amount is confirmed. The plan
     /// is a pure value the flow holds and interrogates; nothing about the wallet changes until
     /// it is passed back through `SuperWallet::commit_send`.
     #[frb(sync)]
     pub fn try_finish(&self) -> Result<SendPlan, TryFinishTxError> {
-        let (recipients, feerate) = {
+        let (recipients, feerate, coins) = {
             let inner = self.inner.read().unwrap();
             let feerate = inner.feerate().ok_or(TryFinishTxError::MissingFeerate)?;
             let recipients = inner
@@ -399,20 +447,18 @@ impl BuildTxState {
             if recipients.len() != inner.recipients.len() {
                 return Err(TryFinishTxError::IncompleteRecipientValues);
             }
-            (recipients, feerate)
+            (recipients, feerate, inner.coins.clone())
         };
         let plan = self
             .super_wallet
             .inner
             .lock()
             .unwrap()
-            .plan_send(
-                self.frost_key.master_appkey(),
-                recipients,
-                feerate,
-                &CoinChoice::Automatic,
-            )
-            .map_err(|_| TryFinishTxError::InsufficientBalance)?;
+            .plan_send(self.frost_key.master_appkey(), recipients, feerate, &coins)
+            .map_err(|err| match err.downcast_ref::<UnspendableCoin>() {
+                Some(_) => TryFinishTxError::SelectedCoinsUnavailable,
+                None => TryFinishTxError::InsufficientBalance,
+            })?;
         Ok(SendPlan(plan))
     }
 
@@ -601,6 +647,9 @@ pub enum TryFinishTxError {
     MissingFeerate,
     IncompleteRecipientValues,
     InsufficientBalance,
+    /// A coin the user selected can no longer be spent: it was spent since they chose it, or it
+    /// has been frozen. The selection needs fixing, not the amount.
+    SelectedCoinsUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

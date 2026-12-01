@@ -22,9 +22,9 @@ const nudgeFeerate = 10.0;
 /// Nudges the user to consolidate coins sitting past the recovery gap.
 ///
 /// A standard restore crawls addresses and stalls at the first unused stretch wider than its
-/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction
-/// consolidates those coins automatically (`plan_send` force-selects them); this banner exists
-/// so the user knows one is worth making.
+/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction whose coins
+/// the wallet chooses consolidates those coins automatically (`plan_send` force-selects them);
+/// this banner exists so the user knows one is worth making.
 class StrandedCoinsBanner extends StatefulWidget {
   const StrandedCoinsBanner({super.key});
 
@@ -105,7 +105,7 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
                     children: [
                       Expanded(
                         child: Text(
-                          'Consolidate now, or let your next payment do it automatically',
+                          'Consolidate now, or your next payment will, unless you choose its coins',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),

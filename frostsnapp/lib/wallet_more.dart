@@ -9,6 +9,7 @@ import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/sign_message.dart';
 import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet_coins.dart';
 import 'package:frostsnap/wallet_stranded_coins.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 
@@ -81,6 +82,10 @@ class _WalletMoreState extends State<WalletMore> {
         );
         // One coin into one coin is a pure fee burn, so the action only exists past that.
         final showConsolidate = utxos > 1;
+        // The count above already leaves frozen coins out; the description has to as well.
+        final anyFrozen = walletCtx.superWallet
+            .listCoins(masterAppkey: walletCtx.masterAppkey)
+            .any((coin) => coin.frozen);
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16.0),
           child: Column(
@@ -124,7 +129,8 @@ class _WalletMoreState extends State<WalletMore> {
                         description:
                             'Merges all of this wallet\'s coins into one. This '
                             'links your coins together on-chain; everything '
-                            'returns to this wallet, minus the fee.',
+                            'returns to this wallet, minus the fee.'
+                            '${anyFrozen ? ' Frozen coins stay where they are.' : ''}',
                         planner: (feerate) =>
                             walletCtx.superWallet.planConsolidate(
                               masterAppkey: walletCtx.masterAppkey,
@@ -208,6 +214,29 @@ class _WalletMoreState extends State<WalletMore> {
                       ),
                     );
                   },
+          ),
+          StreamBuilder(
+            stream: walletCtx.txStream,
+            builder: (context, _) {
+              final coins = walletCtx.superWallet
+                  .listCoins(masterAppkey: walletCtx.masterAppkey)
+                  .length;
+              return ListTile(
+                contentPadding: contentPadding,
+                tileColor: tileColor,
+                shape: tileShape,
+                title: Text('Coins ($coins)'),
+                subtitle: Text('View coins and freeze any you want kept apart'),
+                leading: Icon(Icons.toll_rounded),
+                onTap: () => showBottomSheetOrDialog(
+                  context,
+                  title: Text('Coins'),
+                  builder: (context, scrollController) => walletCtx.wrap(
+                    CoinsPage(scrollController: scrollController),
+                  ),
+                ),
+              );
+            },
           ),
           ListTile(
             contentPadding: contentPadding,
