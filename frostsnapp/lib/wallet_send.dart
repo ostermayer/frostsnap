@@ -25,6 +25,9 @@ import 'package:frostsnap/wallet_tx_details.dart';
 
 enum SendPageIndex { recipient, amount, signers }
 
+const _selectedCoinsGone =
+    'A selected coin was spent or frozen. Choose coins again.';
+
 class WalletSendPage extends StatefulWidget {
   final SuperWallet superWallet;
   final MasterAppkey masterAppkey;
@@ -421,6 +424,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     // Under a manual choice the ceiling is the chosen coins, not the wallet, and the errors say so.
     final selectedCoins = state.selectedCoins()?.length;
+    // A chosen coin that went away makes any amount look wrong, so it is named instead.
+    final selectedCoinsGone =
+        selectedCoins != null && state.selectedCoinsUnavailable();
     Widget? amountErr;
     try {
       amount = state.amount(recipient: 0);
@@ -455,6 +461,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
         ),
       };
     }
+    if (selectedCoinsGone) amountErr = Text(_selectedCoinsGone);
 
     final amountInputCard = Card.outlined(
       color: cardColor,
@@ -489,6 +496,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
                 ),
               ),
             ),
+            // Send max hides the amount field and the error under it.
+            if (selectedCoinsGone && state.isSendMax(recipient: 0))
+              Text(
+                _selectedCoinsGone,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.error,
+                ),
+              ),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -515,7 +530,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   ),
                 ),
                 IconButton.filled(
-                  onPressed: amount == null ? null : () => amountDone(context),
+                  onPressed: amount == null || selectedCoinsGone
+                      ? null
+                      : () => amountDone(context),
                   icon: Icon(Icons.done),
                 ),
               ],
@@ -744,8 +761,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.missingFeerate => 'No feerate',
         TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
-        TryFinishTxError.selectedCoinsUnavailable =>
-          'A selected coin was spent or frozen. Choose coins again.',
+        TryFinishTxError.selectedCoinsUnavailable => _selectedCoinsGone,
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;

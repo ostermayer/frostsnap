@@ -431,6 +431,23 @@ impl BuildTxState {
         }
     }
 
+    /// Whether a coin this send is limited to can no longer be spent: spent since it was chosen,
+    /// or frozen. Always false when the wallet chooses.
+    ///
+    /// Asked while the form is still open. The spendable figure quietly skips such a coin, so
+    /// without this the amount step would blame the amount — "exceeds the selected coins" — for
+    /// what is really a coin gone missing.
+    #[frb(sync)]
+    pub fn selected_coins_unavailable(&self) -> bool {
+        let coins = self.inner.read().unwrap().coins.clone();
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .check_coin_choice(self.frost_key.master_appkey(), &coins)
+            .is_err()
+    }
+
     /// Coin-select the form into a [`SendPlan`] — the moment the amount is confirmed. The plan
     /// is a pure value the flow holds and interrogates; nothing about the wallet changes until
     /// it is passed back through `SuperWallet::commit_send`.
@@ -455,10 +472,7 @@ impl BuildTxState {
             .lock()
             .unwrap()
             .plan_send(self.frost_key.master_appkey(), recipients, feerate, &coins)
-            .map_err(|err| match err.downcast_ref::<UnspendableCoin>() {
-                Some(_) => TryFinishTxError::SelectedCoinsUnavailable,
-                None => TryFinishTxError::InsufficientBalance,
-            })?;
+            .map_err(|err| TryFinishTxError::from_plan_error(&err))?;
         Ok(SendPlan(plan))
     }
 
@@ -652,6 +666,17 @@ pub enum TryFinishTxError {
     SelectedCoinsUnavailable,
 }
 
+impl TryFinishTxError {
+    /// What a refusal from planning means for the form. Only a chosen coin that cannot be spent
+    /// arrives typed; every other refusal is a balance the outputs and the fee outrun.
+    fn from_plan_error(err: &anyhow::Error) -> Self {
+        match err.downcast_ref::<UnspendableCoin>() {
+            Some(_) => Self::SelectedCoinsUnavailable,
+            None => Self::InsufficientBalance,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmountDenomination {
     Bitcoin,
@@ -695,6 +720,31 @@ mod test {
 
     fn sat(text: &str) -> Result<u64, ParseAmountError> {
         parse_amount(text, AmountDenomination::Satoshi)
+    }
+
+    /// A chosen coin that went away sends the user back to choose coins; any other refusal from
+    /// planning is a balance that falls short. Telling them apart is the whole job of the typed
+    /// error, so a wrapped or stringified one must not slip through as a short balance.
+    #[test]
+    fn a_coin_problem_is_told_apart_from_a_short_balance() {
+        use bitcoin::hashes::Hash;
+        let coin = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+
+        for unspendable in [
+            UnspendableCoin::Frozen(coin),
+            UnspendableCoin::NotHeld(coin),
+        ] {
+            assert!(matches!(
+                TryFinishTxError::from_plan_error(&anyhow::Error::from(unspendable)),
+                TryFinishTxError::SelectedCoinsUnavailable
+            ));
+        }
+        assert!(matches!(
+            TryFinishTxError::from_plan_error(&anyhow::anyhow!(
+                "Insufficient balance: -100sats left for recipient 0"
+            )),
+            TryFinishTxError::InsufficientBalance
+        ));
     }
 
     #[test]

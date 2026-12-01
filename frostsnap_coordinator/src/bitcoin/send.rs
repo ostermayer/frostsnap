@@ -478,6 +478,25 @@ impl CoordSuperWallet {
         self.unfrozen_unspent(master_appkey).len()
     }
 
+    /// Whether every coin `coins` names can still be spent: an unspent coin of this key, and not
+    /// frozen. An automatic choice always can.
+    ///
+    /// For a form still being filled in. The spendable figure skips a chosen coin that has gone
+    /// away, so on its own the form would blame the amount; this says what actually happened, in
+    /// the terms planning would refuse it with.
+    pub fn check_coin_choice(
+        &mut self,
+        master_appkey: MasterAppkey,
+        coins: &CoinChoice,
+    ) -> Result<(), UnspendableCoin> {
+        match coins {
+            CoinChoice::Automatic => Ok(()),
+            CoinChoice::Manual(outpoints) => self
+                .owned_unspent(master_appkey, outpoints.iter().copied())
+                .map(|_| ()),
+        }
+    }
+
     /// Resolve outpoints the caller named into the identities a plan pins: derivation path and
     /// the value each carries right now. Every one must still be an unspent coin of this key —
     /// a caller planning against a coin the wallet does not hold is working from a stale list,
@@ -2507,6 +2526,44 @@ pub(crate) mod test {
             err.downcast_ref::<UnspendableCoin>(),
             Some(&UnspendableCoin::Frozen(frozen)),
             "got: {err}"
+        );
+    }
+
+    /// The send form's question while the user is still choosing: has a chosen coin gone away?
+    /// Asked before any amount is planned, so the form can say a coin was spent or frozen instead
+    /// of blaming an amount the remaining coins cannot cover — and named coin by coin, the same
+    /// refusal planning gives.
+    #[test]
+    fn a_coin_choice_is_checked_coin_by_coin() {
+        let mut f = Fixture::new();
+        let kept = f.fund(0, 1_000_000, 100);
+        let frozen = f.fund(1, 500_000, 101);
+        let spent = f.fund(2, 300_000, 102);
+        f.freeze(frozen);
+        let plan = f
+            .wallet
+            .plan_consolidate(f.master_appkey, [spent], 1.0)
+            .unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&plan, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx);
+
+        let check = |f: &mut Fixture, coins: CoinChoice| {
+            f.wallet.check_coin_choice(f.master_appkey, &coins)
+        };
+        let manual = |coins: &[OutPoint]| CoinChoice::Manual(coins.iter().copied().collect());
+        assert_eq!(check(&mut f, CoinChoice::Automatic), Ok(()));
+        assert_eq!(check(&mut f, manual(&[kept])), Ok(()));
+        assert_eq!(
+            check(&mut f, manual(&[kept, frozen])),
+            Err(UnspendableCoin::Frozen(frozen))
+        );
+        assert_eq!(
+            check(&mut f, manual(&[kept, spent])),
+            Err(UnspendableCoin::NotHeld(spent))
         );
     }
 
