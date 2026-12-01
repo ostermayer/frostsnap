@@ -2,7 +2,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
+import 'package:frostsnap/desktop/coins_table.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
+import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet_receive.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
@@ -41,8 +48,137 @@ class DesktopWalletView extends StatelessWidget {
         if (frostKey != null)
           BackupWarningBanner(frostKey: frostKey, shrink: false),
         const StrandedCoinsBanner(),
-        Expanded(child: _WalletTxTable(walletCtx: walletCtx)),
+        Expanded(child: _WalletViews(walletCtx: walletCtx)),
       ],
+    );
+  }
+}
+
+/// The strip and whichever view of the wallet it has chosen.
+class _WalletViews extends StatelessWidget {
+  final WalletContext walletCtx;
+
+  const _WalletViews({required this.walletCtx});
+
+  @override
+  Widget build(BuildContext context) {
+    final views = HomeContext.of(context)!.walletViews;
+    return ListenableBuilder(
+      listenable: views,
+      builder: (context, _) {
+        final view = views.of(walletCtx.keyId);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                // The same command as the menu and the keys.
+                child: WalletViewStrip(
+                  view: view,
+                  onChanged: (choice) =>
+                      Actions.maybeInvoke(context, choice.intent),
+                ),
+              ),
+            ),
+            Expanded(
+              child: switch (view) {
+                WalletView.transactions => _WalletTxTable(walletCtx: walletCtx),
+                WalletView.coins => _WalletCoinsTable(walletCtx: walletCtx),
+                WalletView.addresses => _WalletAddressesTable(
+                  walletCtx: walletCtx,
+                ),
+              },
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Feeds [CoinsTable] from the wallet, re-listing the coins on every update.
+class _WalletCoinsTable extends StatelessWidget {
+  final WalletContext walletCtx;
+
+  const _WalletCoinsTable({required this.walletCtx});
+
+  void _setFrozen(BuildContext context, List<Coin> coins, bool frozen) {
+    final failures = setCoinsFrozen(
+      coins,
+      frozen,
+      (coin) => walletCtx.superWallet.setCoinFrozen(
+        masterAppkey: walletCtx.masterAppkey,
+        outpoint: coin.outpoint,
+        frozen: frozen,
+      ),
+    );
+    if (failures.isEmpty) return;
+    final (_, error) = failures.first;
+    showErrorSnackbar(
+      context,
+      'Couldn\'t ${frozen ? 'freeze' : 'unfreeze'} ${failures.length} of '
+      '${coins.length} coins: ${displayExceptionMessage(error)}',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<TxState>(
+      stream: walletCtx.txStream,
+      builder: (context, _) => CoinsTable(
+        coins: walletCtx.superWallet.listCoins(
+          masterAppkey: walletCtx.masterAppkey,
+        ),
+        tipHeight: walletCtx.superWallet.height(),
+        onSpend: (coins) => showPickOutgoingTxDialog(
+          context,
+          walletCtx,
+          coins: [for (final coin in coins) coin.outpoint],
+        ),
+        onSetFrozen: (coins, frozen) => _setFrozen(context, coins, frozen),
+        onCopyAddress: (coin) => copyToClipboard(coin.address),
+        onCopyOutpoint: (coin) => copyToClipboard('${coin.outpoint}'),
+        onExplore: (coin) =>
+            explorerAction(context, txid: '${coin.outpoint}'.split(':').first),
+      ),
+    );
+  }
+}
+
+/// Feeds [AddressesTable] from the wallet.
+class _WalletAddressesTable extends StatelessWidget {
+  final WalletContext walletCtx;
+
+  const _WalletAddressesTable({required this.walletCtx});
+
+  void _showInReceive(BuildContext context, AddressRow row, bool verify) {
+    final address = walletCtx.wallet.getAddressInfo(row.index);
+    if (address == null) return;
+    showAddressInReceive(context, walletCtx, address, verify: verify);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final superWallet = walletCtx.superWallet;
+    final masterAppkey = walletCtx.masterAppkey;
+    return StreamBuilder<TxState>(
+      stream: walletCtx.txStream,
+      builder: (context, _) => AddressesTable(
+        receive: superWallet.addressRows(
+          masterAppkey: masterAppkey,
+          change: false,
+        ),
+        change: superWallet.addressRows(
+          masterAppkey: masterAppkey,
+          change: true,
+        ),
+        scanAhead: superWallet.addressScanAhead(),
+        onCopy: (row) => copyToClipboard(row.address),
+        onVerify: (row) => _showInReceive(context, row, true),
+        onShowInReceive: (row) => _showInReceive(context, row, false),
+      ),
     );
   }
 }

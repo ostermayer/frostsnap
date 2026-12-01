@@ -174,6 +174,8 @@ void main() {
     expect(calls.spent, [
       ['a', 'c'],
     ], reason: 'in table order');
+    // Opening Send, and so cancelling it, leaves the choice as it was.
+    expect(selected(tester), {'a', 'c'});
   }, variant: macOS);
 
   testWidgets('Spend selected is off while a frozen coin is selected', (

@@ -29,6 +29,14 @@ List<int?> runningBalances(
   return balances;
 }
 
+/// Counts up to the six confirmations that settle a payment; past that the
+/// count stops mattering in a table, and the details still have it.
+String confirmationsLabel(int confirmations) => switch (confirmations) {
+  1 => '1 confirmation',
+  < 6 => '$confirmations confirmations',
+  _ => 'Confirmed',
+};
+
 /// Relative for the last day, where "3 hours ago" reads faster than a time;
 /// a sortable local date and time after that.
 String txTimeLabel(DateTime? time, DateTime now) {
@@ -62,7 +70,9 @@ class TxTableRow {
       time = _timeOf(tx),
       type = _directionOf(tx),
       amount = tx.balanceDelta() ?? 0,
-      status = _confirmationsLabel(tx.confirmations),
+      status = tx.confirmations == 0
+          ? 'Pending'
+          : confirmationsLabel(tx.confirmations),
       needsAction = false;
 
   /// A transaction we are signing or have signed but not broadcast.
@@ -99,16 +109,6 @@ class TxTableRow {
     final selfTransfer = tx.recipients().every((output) => output.isMine);
     return selfTransfer ? 'Self-transfer' : 'Sent';
   }
-
-  /// Counts up to the six confirmations that settle a payment; past that
-  /// the count stops mattering, and the details sheet still has it.
-  static String _confirmationsLabel(int confirmations) =>
-      switch (confirmations) {
-        0 => 'Pending',
-        1 => '1 confirmation',
-        < 6 => '$confirmations confirmations',
-        _ => 'Confirmed',
-      };
 
   static String _signaturesLeftLabel(SigningState signing) {
     final left = signing.neededFrom.length - signing.gotShares.length;

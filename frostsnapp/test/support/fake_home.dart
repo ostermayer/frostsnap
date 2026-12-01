@@ -9,6 +9,7 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
@@ -35,6 +36,16 @@ class FakeHomeWallet {
   /// Signed but not broadcast, shown above the history.
   final List<Transaction> unbroadcasted;
 
+  final List<Coin> coins;
+
+  /// Coins whose freeze the wallet refuses, by `txid:vout`.
+  final Set<String> refuseFreezing;
+
+  /// Every freeze the app asked for, as `txid:vout frozen: bool`.
+  final frozenCalls = <String>[];
+  final List<AddressRow> receiveRows;
+  final List<AddressRow> changeRows;
+
   late final masterAppkey = MasterAppkey(
     field0: U8Array65(Uint8List(65)..[1] = name.hashCode & 0xff),
   );
@@ -48,6 +59,10 @@ class FakeHomeWallet {
     this.backupsUnfinished = false,
     this.strandedCoins = 0,
     this.unbroadcasted = const [],
+    this.coins = const [],
+    this.refuseFreezing = const {},
+    this.receiveRows = const [],
+    this.changeRows = const [],
   });
 
   BackupRun get backupRun => BackupRun(
@@ -96,6 +111,30 @@ class _FakeSuperWallet implements SuperWallet {
 
   @override
   int height() => 285123;
+
+  @override
+  List<Coin> listCoins({required MasterAppkey masterAppkey}) => wallet.coins;
+
+  @override
+  List<AddressRow> addressRows({
+    required MasterAppkey masterAppkey,
+    required bool change,
+  }) => change ? wallet.changeRows : wallet.receiveRows;
+
+  @override
+  int addressScanAhead() => 50;
+
+  @override
+  void setCoinFrozen({
+    required MasterAppkey masterAppkey,
+    required OutPoint outpoint,
+    required bool frozen,
+  }) {
+    if (wallet.refuseFreezing.contains('$outpoint')) {
+      throw StateError('that coin was just spent');
+    }
+    wallet.frozenCalls.add('$outpoint frozen: $frozen');
+  }
 
   @override
   Future<(int, int)> gapStrandedValue({
@@ -161,6 +200,19 @@ final plugged = ConnectedDevice(
   genuine: const GenuineStatus.unverified(firmwareSupportsCheck: true),
 );
 
+/// An outpoint the app keys by its `txid:vout` text, which is all it reads.
+class FakeOutPoint implements OutPoint {
+  final String key;
+
+  FakeOutPoint(this.key);
+
+  @override
+  String toString() => key;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeUnbroadcastedTx implements UnbroadcastedTx {
   @override
   final Transaction tx;
@@ -221,6 +273,7 @@ Widget fakeHome(List<FakeHomeWallet> wallets, {ThemeData? theme}) {
       child: SuperWalletContext(
         appCtx: appCtx,
         child: MaterialApp(
+          navigatorKey: rootNavKey,
           theme: theme,
           home: HomeContext(
             scaffoldKey: GlobalKey(),

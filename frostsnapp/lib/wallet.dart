@@ -903,10 +903,13 @@ Future<void> showUnbroadcastedTxDetails(
 
 /// Opens Send, or the outgoing transaction(s) still waiting to be signed or
 /// broadcast, so a second send cannot start over an unfinished one.
+///
+/// [coins], when given, are the coins the new send spends.
 Future<void> showPickOutgoingTxDialog(
   BuildContext context,
-  WalletContext walletCtx,
-) async {
+  WalletContext walletCtx, {
+  List<OutPoint>? coins,
+}) async {
   final unbroadcastedTxs = coord.unbroadcastedTxs(
     sWallet: walletCtx.wallet.superWallet,
     masterAppkey: walletCtx.masterAppkey,
@@ -922,6 +925,7 @@ Future<void> showPickOutgoingTxDialog(
           superWallet: walletCtx.superWallet,
           masterAppkey: walletCtx.masterAppkey,
           txStream: walletCtx.txStream,
+          initialCoins: coins,
         ),
       ),
     );

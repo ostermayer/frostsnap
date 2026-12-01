@@ -1,7 +1,10 @@
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
+import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_coins.dart';
@@ -194,12 +197,12 @@ class CoinsTableState extends State<CoinsTable> {
                 for (final coin in chosen)
                   if (coin.frozen != frozen) coin,
               ], frozen),
-            ),
-            CoinsSummary(
-              total: _sum(coins),
-              frozen: _sum(coins.where((coin) => coin.frozen)),
-              selectedCount: chosen.length,
-              selectedValue: _sum(chosen),
+              summary: CoinsSummary(
+                total: _sum(coins),
+                frozen: _sum(coins.where((coin) => coin.frozen)),
+                selectedCount: chosen.length,
+                selectedValue: _sum(chosen),
+              ),
             ),
             const _CoinHeaderRow(),
             const Divider(height: 1),
@@ -229,15 +232,19 @@ class CoinsTableState extends State<CoinsTable> {
       coins.fold(0, (sum, coin) => sum + coin.value);
 }
 
+/// The actions on the chosen coins beside the totals, over the freezing
+/// note: one band, so the table keeps its height.
 class _CoinActions extends StatelessWidget {
   final List<Coin> selected;
   final VoidCallback onSpend;
   final ValueChanged<bool> onSetFrozen;
+  final Widget summary;
 
   const _CoinActions({
     required this.selected,
     required this.onSpend,
     required this.onSetFrozen,
+    required this.summary,
   });
 
   @override
@@ -271,6 +278,8 @@ class _CoinActions extends StatelessWidget {
                   onPressed: () => onSetFrozen(false),
                   child: const Text('Unfreeze selected'),
                 ),
+              const Spacer(),
+              summary,
             ],
           ),
           Text(
@@ -314,29 +323,27 @@ class CoinsSummary extends StatelessWidget {
         SatoshiText(value: value, hideLeadingWhitespace: true),
       ],
     );
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      child: Wrap(
-        spacing: 24,
-        runSpacing: 4,
-        children: [
-          figure('Total', total),
-          figure('Frozen total', frozen),
-          if (selectedCount > 0)
-            figure('$selectedCount selected', selectedValue),
-        ],
-      ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        figure('Total', total),
+        figure('Frozen total', frozen),
+        if (selectedCount > 0) figure('$selectedCount selected', selectedValue),
+      ],
     );
   }
 }
 
 const _rowHeight = 40.0;
 const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
-const _checkWidth = 48.0;
-const _addressWidth = 200.0;
-const _originWidth = 120.0;
-const _confirmationsWidth = 140.0;
-const _statusWidth = 100.0;
+// Each fits its longest label in full at the minimum window; the window
+// tests check.
+const _checkWidth = 40.0;
+const _addressWidth = 180.0;
+const _originWidth = 115.0;
+const _confirmationsWidth = 135.0;
+const _statusWidth = 95.0;
 
 class _CoinColumns extends StatelessWidget {
   final Widget check, amount, address, origin, confirmations, status;
@@ -484,7 +491,7 @@ class _CoinRowState extends State<_CoinRow> {
                     address: Text(
                       shortAddress(coin.address),
                       style: monospaceTextStyle.copyWith(
-                        fontSize: text.fontSize,
+                        fontSize: theme.textTheme.bodySmall?.fontSize,
                         color: muted.color,
                       ),
                     ),
@@ -494,7 +501,7 @@ class _CoinRowState extends State<_CoinRow> {
                       style: muted,
                     ),
                     confirmations: Text(
-                      confirmationLabel(coin, widget.tipHeight),
+                      _confirmations(coin, widget.tipHeight),
                       style: muted,
                     ),
                     status: coin.frozen
@@ -509,6 +516,14 @@ class _CoinRowState extends State<_CoinRow> {
       ),
     );
   }
+}
+
+/// As the transactions table counts them, so the two tables agree.
+String _confirmations(Coin coin, int tipHeight) {
+  final height = coin.confirmationHeight;
+  if (height == null) return 'Unconfirmed';
+  // Confirmed has at least one, even while the tip we hold lags its block.
+  return confirmationsLabel(max(1, tipHeight - height + 1));
 }
 
 /// Says "frozen" with an icon and a word, never by colour alone.

@@ -4,12 +4,17 @@ import 'package:flutter/foundation.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/desktop/addresses_table.dart';
+import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
@@ -33,13 +38,44 @@ const btc = 100000000;
 
 /// The busiest screen a wallet shows: both banners, a pending incoming
 /// amount, a transaction waiting to broadcast, and amounts up to 99 BTC.
-FakeHomeWallet busiestWallet() => FakeHomeWallet(
+FakeHomeWallet busiestWallet({
+  Set<String> refuseFreezing = const {},
+}) => FakeHomeWallet(
   'Family savings',
+  refuseFreezing: refuseFreezing,
   backupsUnfinished: true,
   strandedCoins: 2,
   unbroadcasted: [
     FakeTx('unsent', delta: -(12 * btc + 34567890), seconds: null),
   ],
+  coins: [
+    for (var i = 0; i < 12; i++)
+      Coin(
+        outpoint: FakeOutPoint('${'ab' * 32}:$i'),
+        value: 12 * btc + 34567890 - i,
+        address:
+            'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr',
+        isChange: i.isOdd,
+        derivationIndex: 100 + i,
+        confirmationHeight: i == 0 ? null : 285123 - i * 1000,
+        confirmationTime: i == 0 ? null : 1700000000,
+        frozen: i == 1,
+      ),
+  ],
+  receiveRows: [
+    for (var i = 0; i <= 120; i++)
+      AddressRow(
+        index: i,
+        address:
+            'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr',
+        isChange: false,
+        used: i < 119,
+        txCount: i < 119 ? 12 : 0,
+        balance: i < 119 ? 12 * btc + 34567890 : 0,
+        isNext: i == 120,
+      ),
+  ],
+  changeRows: const [],
   txState: TxState(
     txs: [
       for (var i = 0; i < 12; i++)
@@ -72,6 +108,8 @@ Future<void> pumpHome(WidgetTester tester, Size window) async {
   tester.view.physicalSize = window;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
+  // A fresh app each time: a dialog left open would swallow the keys.
+  await tester.pumpWidget(const SizedBox());
   final quiet = TxState(txs: const [], balance: 0, untrustedPendingBalance: 0);
   await tester.pumpWidget(
     fakeHome([
@@ -88,7 +126,12 @@ Future<void> pumpHome(WidgetTester tester, Size window) async {
 
 /// The server URL may shorten: it is user-configurable and any length, and
 /// the server sheet it opens shows it in full.
-const _mayShorten = {'ssl://bitcoin-mainnet.blockstream.info:50002'};
+///
+/// A full address shows where it fits, and shortens where it does not.
+const _mayShorten = {
+  'ssl://bitcoin-mainnet.blockstream.info:50002',
+  'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr',
+};
 
 final _layoutErrors = <String>[];
 
@@ -130,18 +173,15 @@ List<String> cutOff(WidgetTester tester) {
   return problems;
 }
 
-/// Transaction rows shown in full.
-int visibleRows(WidgetTester tester) {
-  final list = tester.getRect(
-    find.descendant(of: find.byType(TxTable), matching: find.byType(ListView)),
+/// Rows of the shown table, transactions by default, shown in full.
+int visibleRows(WidgetTester tester, [Type table = TxTable]) {
+  final rows = find.descendant(
+    of: find.byType(table),
+    matching: find.byType(ListView),
   );
+  final list = tester.getRect(rows);
   return tester
-      .widgetList(
-        find.descendant(
-          of: find.byType(TxTable),
-          matching: find.byType(InkWell),
-        ),
-      )
+      .widgetList(find.descendant(of: rows, matching: find.byType(InkWell)))
       .map((row) => tester.getRect(find.byWidget(row)))
       .where((row) => row.top >= list.top && row.bottom <= list.bottom + 0.5)
       .length;
@@ -207,6 +247,42 @@ Future<void> showTallestPrompt(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+/// Switches the view with its key, as the user would.
+Future<void> press(WidgetTester tester, LogicalKeyboardKey digit) async {
+  final modifier = defaultTargetPlatform == TargetPlatform.macOS
+      ? LogicalKeyboardKey.metaLeft
+      : LogicalKeyboardKey.controlLeft;
+  await tester.sendKeyDownEvent(modifier);
+  await tester.sendKeyEvent(digit);
+  await tester.sendKeyUpEvent(modifier);
+  await settle(tester);
+}
+
+/// A view's table subscribes to the wallet's stream when it appears; let
+/// the replayed state land.
+Future<void> settle(WidgetTester tester) async {
+  await tester.pump();
+  for (var i = 0; i < 2; i++) {
+    await tester.pump(Duration.zero);
+  }
+}
+
+/// Every wallet view shows in full, each with enough rows.
+Future<bool> everyViewFits(WidgetTester tester) async {
+  if (!fitsAll(tester)) return false;
+  for (final (digit, table) in [
+    (LogicalKeyboardKey.digit2, CoinsTable),
+    (LogicalKeyboardKey.digit3, AddressesTable),
+  ]) {
+    await press(tester, digit);
+    if (cutOff(tester).isNotEmpty || visibleRows(tester, table) < minimumRows) {
+      return false;
+    }
+  }
+  await press(tester, LogicalKeyboardKey.digit1);
+  return true;
+}
+
 /// The whole desktop window shows in full.
 bool fitsAll(WidgetTester tester) =>
     cutOff(tester).isEmpty &&
@@ -252,7 +328,7 @@ void main() {
       1200,
       (h) => collectingOverflows(() async {
         await pumpHome(tester, Size(width, h));
-        if (!fitsAll(tester)) return false;
+        if (!await everyViewFits(tester)) return false;
         await showTallestPrompt(tester);
         return cutOff(tester).isEmpty;
       }),
@@ -342,4 +418,91 @@ void main() {
       'gtk_widget_set_size_request(GTK_WIDGET(view), ${min.width.toInt()}, ${min.height.toInt()});',
     );
   });
+
+  WalletView stripView(WidgetTester tester) => tester
+      .widget<SegmentedButton<WalletView>>(
+        find.byType(SegmentedButton<WalletView>),
+      )
+      .selected
+      .single;
+
+  testWidgets('⌘2 and ⌘3 switch the wallet view, and the strip agrees', (
+    tester,
+  ) async {
+    await loadAppFonts(tester);
+    await pumpHome(tester, desktopDefaultWindowSize);
+    expect(stripView(tester), WalletView.transactions);
+
+    await press(tester, LogicalKeyboardKey.digit2);
+    expect(find.byType(CoinsTable), findsOneWidget);
+    expect(stripView(tester), WalletView.coins);
+
+    await press(tester, LogicalKeyboardKey.digit3);
+    expect(find.byType(AddressesTable), findsOneWidget);
+    expect(stripView(tester), WalletView.addresses);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(SegmentedButton<WalletView>),
+        matching: find.text('Transactions'),
+      ),
+    );
+    await settle(tester);
+    expect(find.byType(TxTable), findsOneWidget);
+    expect(stripView(tester), WalletView.transactions);
+  }, variant: desktops);
+
+  testWidgets('every wallet view fits at the minimum size', (tester) async {
+    await loadAppFonts(tester);
+    for (final (digit, table) in [
+      (LogicalKeyboardKey.digit2, CoinsTable),
+      (LogicalKeyboardKey.digit3, AddressesTable),
+    ]) {
+      final (problems, rows) = await collectingOverflows(() async {
+        await pumpHome(tester, desktopMinWindowSize);
+        await press(tester, digit);
+        return (cutOff(tester), visibleRows(tester, table));
+      });
+      expect(problems, isEmpty, reason: '$table');
+      expect(rows, greaterThanOrEqualTo(minimumRows), reason: '$table');
+    }
+  }, variant: desktops);
+
+  testWidgets(
+    'freezing several reports the ones that failed',
+    (tester) async {
+      await loadAppFonts(tester);
+      final wallet = busiestWallet(refuseFreezing: {'${'ab' * 32}:3'});
+      tester.view.physicalSize = desktopDefaultWindowSize;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        fakeHome([wallet], theme: appTheme(darkColorScheme())),
+      );
+      await settle(tester);
+      await press(tester, LogicalKeyboardKey.digit2);
+
+      final modifier = defaultTargetPlatform == TargetPlatform.macOS
+          ? LogicalKeyboardKey.metaLeft
+          : LogicalKeyboardKey.controlLeft;
+      await tester.tap(find.byKey(ValueKey('coin ${'ab' * 32}:2')));
+      await tester.sendKeyDownEvent(modifier);
+      await tester.tap(find.byKey(ValueKey('coin ${'ab' * 32}:3')));
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pump();
+      await tester.tap(find.text('Freeze selected'));
+      await tester.pump();
+
+      expect(wallet.frozenCalls, ['${'ab' * 32}:2 frozen: true']);
+      expect(
+        find.textContaining("Couldn't freeze 1 of 2 coins"),
+        findsOneWidget,
+      );
+      // The table shows what the wallet says, not what was asked: the one
+      // coin frozen in the fixture is still the only one.
+      expect(find.text('Frozen'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }
