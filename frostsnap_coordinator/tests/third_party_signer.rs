@@ -683,3 +683,18 @@ fn upgrade_reads_what_is_waiting_before_it_starts() {
         Some(true)
     );
 }
+
+/// A port opened for its product string isn't Frostsnap hardware, so what it says can't make it a
+/// Frostsnap device, which a dev build would offer to flash.
+#[test]
+fn a_signer_port_cant_announce_frostsnap_firmware() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(signer_port("signer"), vec![frostsnap(id)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    assert!(connected(&changes, id).is_none(), "{changes:?}");
+    assert_eq!(acks(&ports, "signer"), 0);
+    assert_eq!(manager.identity_for_device(id), None);
+}

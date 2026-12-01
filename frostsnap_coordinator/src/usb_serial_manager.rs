@@ -65,6 +65,9 @@ pub struct UsbSerialManager {
     signers_seen: HashMap<DeviceId, SeenSigner>,
     /// Changes from frames read outside [`Self::poll_ports`], returned by its next call.
     deferred_changes: Vec<DeviceChange>,
+    /// Connected ports with Frostsnap's USB ids. Only these can carry Frostsnap firmware; the
+    /// others were opened for their product string.
+    frostsnap_id_ports: HashSet<String>,
 }
 
 struct SeenSigner {
@@ -82,8 +85,12 @@ pub struct DevicePort {
 /// Whether a port might carry a signer: Frostsnap's USB ids, or a product string that names the
 /// signer protocol exactly. Nothing else is ever opened.
 pub fn is_signer_port(desc: &PortDesc) -> bool {
-    (desc.vid, desc.pid) == (USB_VID, USB_PID)
+    has_frostsnap_usb_id(desc)
         || desc.product.as_deref() == Some(frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT)
+}
+
+fn has_frostsnap_usb_id(desc: &PortDesc) -> bool {
+    (desc.vid, desc.pid) == (USB_VID, USB_PID)
 }
 
 /// Why a signer's announcement is left unacked, if it is: it breaks the field rules, or it names a
@@ -138,6 +145,7 @@ impl UsbSerialManager {
             chained_signers: Default::default(),
             signers_seen: Default::default(),
             deferred_changes: Default::default(),
+            frostsnap_id_ports: Default::default(),
         }
     }
 
@@ -198,16 +206,21 @@ impl UsbSerialManager {
 
         // Disabled USB looks like every port was unplugged so the ports get closed and another
         // process on this host can open them.
-        let connected_now: HashSet<String> = if self.usb_enabled.load(Ordering::Relaxed) {
+        let ports_now: Vec<PortDesc> = if self.usb_enabled.load(Ordering::Relaxed) {
             self.serial_impl
                 .available_ports()
                 .into_iter()
                 .filter(is_signer_port)
-                .map(|desc| desc.id)
                 .collect()
         } else {
-            HashSet::new()
+            vec![]
         };
+        self.frostsnap_id_ports = ports_now
+            .iter()
+            .filter(|desc| has_frostsnap_usb_id(desc))
+            .map(|desc| desc.id.clone())
+            .collect();
+        let connected_now: HashSet<String> = ports_now.into_iter().map(|desc| desc.id).collect();
 
         let newly_connected_ports = connected_now
             .difference(&self.connected)
@@ -591,6 +604,17 @@ impl UsbSerialManager {
                                 }
                             }
                             DeviceSendBody::Announce { firmware_digest } => {
+                                if !self.frostsnap_id_ports.contains(port_name) {
+                                    event!(
+                                        Level::WARN,
+                                        port = port_name,
+                                        from = message.from.to_string(),
+                                        "ignoring a Frostsnap announcement on a port without \
+                                         Frostsnap's USB ids"
+                                    );
+                                    self.forget_device(message.from, device_changes);
+                                    return;
+                                }
                                 self.handle_announce(
                                     port_name,
                                     message.from,
