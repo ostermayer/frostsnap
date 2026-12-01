@@ -57,6 +57,10 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   late final StreamSubscription<void> _changesSub;
 
+  /// A sync can spend a chosen coin while the form is open, which only the wallet's stream
+  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then.
+  StreamSubscription<TxState>? _txSub;
+
   late final ScrollController scrollController;
   late final BuildTxState state;
 
@@ -140,6 +144,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     amountController.dispose();
     addrController.dispose();
     _changesSub.cancel();
+    _txSub?.cancel();
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
@@ -151,6 +156,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!mounted) return;
+    _txSub ??= WalletContext.of(
+      context,
+    )?.txStream.listen((_) => mounted ? setState(() {}) : null);
     if (state.confirmationEstimates() == null) {
       try {
         state.refreshConfirmationEstimates();
