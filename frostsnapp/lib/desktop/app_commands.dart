@@ -71,8 +71,11 @@ class DesktopCommandScope extends StatelessWidget {
               enabled: () => canRun(intent) && _isIdle(route),
             ),
         },
+        // Holds focus at start so the keys work before anything is clicked,
+        // without becoming a tab stop of its own.
         child: Focus(
           autofocus: true,
+          skipTraversal: true,
           child: AppMenuBar(
             platform: platform,
             showAppMenus: active,
