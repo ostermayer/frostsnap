@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/global.dart';
 import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/restoration/recovery_flow.dart';
 import 'package:frostsnap/restoration/recovery_flow_controller.dart';
@@ -11,6 +12,7 @@ import 'package:frostsnap/restoration/target_device.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api/recovery.dart';
@@ -28,6 +30,16 @@ DeviceId deviceId(int seed) {
   bytes[0] = seed;
   return DeviceId(field0: U8Array33(bytes));
 }
+
+EnterPhysicalBackupState backupState({
+  PhysicalBackupPhase? entered,
+  String? abort,
+}) => EnterPhysicalBackupState(
+  deviceId: deviceId(1),
+  entered: entered,
+  saved: false,
+  abort: abort,
+);
 
 final accessStructureRef = AccessStructureRef(
   keyId: KeyId(field0: U8Array32(Uint8List(32))),
@@ -60,6 +72,16 @@ class FakeSettings extends _Stub implements Settings {
 
   @override
   Stream<DisplaySettings> subDisplaySettings() => const Stream.empty();
+}
+
+/// Only what the backup prompt reads: no device is connected, so it never shows.
+class FakeCoordinator extends _Stub implements Coordinator {
+  @override
+  DeviceListState deviceListState() =>
+      const DeviceListState(devices: [], unlisted: [], stateId: 0);
+
+  @override
+  Stream<DeviceListUpdate> subDeviceEvents() => const Stream.empty();
 }
 
 class StubRestorePhysicalBackupError extends _Stub
@@ -109,6 +131,9 @@ class FakeProtocol extends RecoveryProtocol {
   Completer<RestorePhysicalBackupError?>? check;
   Completer<void>? save;
 
+  /// What the flow asked of the device, in order.
+  final sent = <String>[];
+
   @override
   bool noncesNeeded(DeviceId device) => needNonces;
 
@@ -123,8 +148,12 @@ class FakeProtocol extends RecoveryProtocol {
   void cancelProtocol() => cancelCalls++;
 
   @override
-  Stream<EnterPhysicalBackupState> enterPhysicalBackup(DeviceId device) {
+  Stream<EnterPhysicalBackupState> enterPhysicalBackup(
+    DeviceId device,
+    String deviceName,
+  ) {
     enterBackupCalls++;
+    sent.add('enter backup #${device.field0[0]} as $deviceName');
     backupEvents = StreamController<EnterPhysicalBackupState>();
     return backupEvents!.stream;
   }
@@ -198,6 +227,9 @@ const namedNewRestoration = RecoveryContext.newRestoration(
 );
 final addingToWallet = RecoveryContext.addingToWallet(
   accessStructureRef: accessStructureRef,
+);
+final continuingRestoration = RecoveryContext.continuingRestoration(
+  restorationId: RestorationId(field0: U8Array16(Uint8List(16))),
 );
 
 void main() {
@@ -356,6 +388,114 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       h.controller.dispose();
     });
+  });
+
+  // The device saves the name it was previewed once the backup is saved (or
+  // consolidated into a wallet). Reconnecting soft-resets the device, which
+  // drops that name, and a reconnect while generating nonces carries on to the
+  // backup without going back to the name stage. So the backup entry itself
+  // carries the name, and the coordinator previews it right before asking.
+  // Unplugging or reconnecting drops the backup the device entered, along with
+  // its name, so a save still to come would send it a stale phase.
+  group('backup dropped after entry', () {
+    test('an abort before the save starts ends the entry', () async {
+      final h = Harness(
+        context: namedNewRestoration,
+        initialStage: const RecoveryFlowStage.enterDeviceName(),
+      );
+      h.controller.submitDeviceName('frosty');
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await pumpEventQueue();
+      expect(h.controller.pendingBackupEntry, isA<BackupEntered>());
+
+      h.protocol.backupEvents!.add(backupState(abort: 'device was unplugged'));
+      await pumpEventQueue();
+      await h.controller.completeBackupEntry();
+      expect(h.controller.stage, isA<ErrorStage>());
+      expect(h.protocol.created, isEmpty);
+      expect(h.protocol.saves, isEmpty);
+      h.controller.dispose();
+    });
+  });
+
+  group('backup entry view', () {
+    testWidgets('takes up a retried entry while the old save still waits', (
+      tester,
+    ) async {
+      coord = FakeCoordinator();
+      final h = Harness(
+        context: namedNewRestoration,
+        initialStage: const RecoveryFlowStage.enterDeviceName(),
+      );
+      h.controller.submitDeviceName('frosty');
+      await tester.pumpWidget(
+        SettingsContext(
+          settings: FakeSettings(),
+          child: MaterialApp(
+            home: Material(child: RecoveryFlowSteps(controller: h.controller)),
+          ),
+        ),
+      );
+
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await tester.pump();
+      expect(h.protocol.created, hasLength(1));
+      final firstCheck = h.protocol.check!;
+
+      h.protocol.backupEvents!.add(backupState(abort: 'device was unplugged'));
+      await tester.pump();
+      expect(h.controller.stage, isA<ErrorStage>());
+
+      h.controller.retryFromError();
+      h.controller.submitDeviceName('frosty');
+      await tester.pump();
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await tester.pump();
+      expect(h.protocol.created, hasLength(2));
+
+      firstCheck.complete(null);
+      h.protocol.check!.complete(StubRestorePhysicalBackupError());
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      h.controller.dispose();
+    });
+  });
+
+  group('device name', () {
+    for (final (label, context) in [
+      ('a new restoration', namedNewRestoration),
+      ('a continuing restoration', continuingRestoration),
+      ('adding to a wallet', addingToWallet),
+    ]) {
+      test('$label asks for the backup with the submitted name, even after '
+          'a reconnect', () async {
+        final h = Harness(
+          context: context,
+          initialStage: const RecoveryFlowStage.enterDeviceName(),
+        );
+        final ctrl = h.controller;
+        h.protocol.needNonces = true;
+
+        ctrl.submitDeviceName('frosty');
+        expect(h.protocol.sent, isEmpty);
+        h.device.setConnected(false);
+        await pumpEventQueue();
+        h.device.setConnected(true);
+        await pumpEventQueue();
+        expect(ctrl.stage, isA<GeneratingNoncesStage>());
+
+        ctrl.onNonceTerminal(const NonceReplenishCompleted());
+        expect(ctrl.stage, isA<EnterBackupStage>());
+        expect(h.protocol.sent, ['enter backup #1 as frosty']);
+        ctrl.dispose();
+      });
+    }
   });
 
   group('back stack', () {
@@ -567,6 +707,19 @@ void main() {
         h.controller.dispose();
       },
     );
+
+    test('an abort while the backup is checked stops the save', () async {
+      final (h, saving) = await startSave();
+      h.protocol.backupEvents!.add(backupState(abort: 'device was unplugged'));
+      await pumpEventQueue();
+      expect(h.controller.stage, isA<ErrorStage>());
+
+      h.protocol.check!.complete(null);
+      await saving;
+      expect(h.protocol.saves, isEmpty);
+      expect(h.protocol.cancelled, h.protocol.created);
+      h.controller.dispose();
+    });
 
     test('a refused backup cancels the restoration and shows why', () async {
       final (h, saving) = await startSave();

@@ -14,7 +14,7 @@ use frostsnap_coordinator::firmware_upgrade::{
     FirmwareUpgradeConfirmState, FirmwareUpgradeProtocol,
 };
 use frostsnap_coordinator::frostsnap_comms::{
-    CoordinatorSendBody, CoordinatorSendMessage, Destination, Sha256Digest,
+    CoordinatorSendBody, CoordinatorSendMessage, Destination, DeviceName, Sha256Digest,
 };
 use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
@@ -1211,8 +1211,23 @@ impl FfiCoordinator {
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
+        device_name: &str,
         sink: impl Sink<EnterPhysicalBackupState>,
     ) -> Result<()> {
+        let device_name = match DeviceName::try_from(device_name) {
+            Ok(device_name) => device_name,
+            Err(e) => {
+                // An error returned here never reaches the Dart stream, so report it as an abort,
+                // which the restoration flow already handles.
+                sink.send(EnterPhysicalBackupState {
+                    device_id,
+                    entered: None,
+                    saved: false,
+                    abort: Some(format!("invalid device name: {e}")),
+                });
+                return Ok(());
+            }
+        };
         let device_list = self.device_list.clone();
         let coordinator = self.coordinator.clone();
         let key_event_stream = self.key_event_stream.clone();
@@ -1234,7 +1249,7 @@ impl FfiCoordinator {
                 }
             }
         });
-        let proto = EnterPhysicalBackup::new(sink, device_id);
+        let proto = EnterPhysicalBackup::new(sink, device_id, device_name);
         self.start_protocol(proto);
         Ok(())
     }
@@ -1691,5 +1706,35 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    /// A Rust error from a stream call never reaches the Dart stream, so a name the device can't
+    /// take comes back as an abort, which the restoration flow already handles.
+    #[test]
+    fn enter_physical_backup_reports_an_invalid_name_as_an_abort() {
+        #[derive(Clone, Default)]
+        struct Collect(Arc<Mutex<Vec<EnterPhysicalBackupState>>>);
+        impl Sink<EnterPhysicalBackupState> for Collect {
+            fn send(&self, state: EnterPhysicalBackupState) {
+                self.0.lock().unwrap().push(state);
+            }
+        }
+
+        let ffi = ffi_coordinator();
+        let states = Collect::default();
+        let too_long =
+            "x".repeat(frostsnap_coordinator::frostsnap_comms::DEVICE_NAME_MAX_LENGTH + 1);
+        ffi.tell_device_to_enter_physical_backup(DeviceId([1; 33]), &too_long, states.clone())
+            .unwrap();
+
+        let states = states.0.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(states[0].abort.is_some());
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .is_none());
     }
 }
