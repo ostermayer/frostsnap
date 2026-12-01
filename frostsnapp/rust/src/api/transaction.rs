@@ -667,12 +667,17 @@ pub enum TryFinishTxError {
 }
 
 impl TryFinishTxError {
-    /// What a refusal from planning means for the form. Only a chosen coin that cannot be spent
-    /// arrives typed; every other refusal is a balance the outputs and the fee outrun.
+    /// What a refusal from planning means for the form. Only a coin choice that cannot be spent
+    /// arrives typed; every other refusal is a balance the outputs and the fee outrun. The whole
+    /// chain is searched, so context or a wrapping error added later cannot hide the type.
     fn from_plan_error(err: &anyhow::Error) -> Self {
-        match err.downcast_ref::<UnspendableCoin>() {
-            Some(_) => Self::SelectedCoinsUnavailable,
-            None => Self::InsufficientBalance,
+        if err
+            .chain()
+            .any(|cause| cause.downcast_ref::<UnspendableCoin>().is_some())
+        {
+            Self::SelectedCoinsUnavailable
+        } else {
+            Self::InsufficientBalance
         }
     }
 }
@@ -743,6 +748,88 @@ mod test {
             TryFinishTxError::from_plan_error(&anyhow::anyhow!(
                 "Insufficient balance: -100sats left for recipient 0"
             )),
+            TryFinishTxError::InsufficientBalance
+        ));
+    }
+
+    /// The typed refusal is found wherever it sits in the error's chain: wrapped in context, or as
+    /// the source of another error, it is still a coin to choose again.
+    #[test]
+    fn a_coin_problem_is_found_under_context_and_as_a_source() {
+        use bitcoin::hashes::Hash;
+        #[derive(Debug)]
+        struct Wrapper(UnspendableCoin);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "planning failed")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let coin = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+
+        let in_context = anyhow::Error::from(UnspendableCoin::Frozen(coin)).context("planning");
+        let as_source = anyhow::Error::from(Wrapper(UnspendableCoin::Frozen(coin)));
+        for err in [in_context, as_source] {
+            assert!(
+                matches!(
+                    TryFinishTxError::from_plan_error(&err),
+                    TryFinishTxError::SelectedCoinsUnavailable
+                ),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// The same classification from what `plan_send` actually returns, not from errors built to
+    /// look like it.
+    #[test]
+    fn planning_refusals_are_classified_as_the_wallet_gives_them() {
+        use crate::test_wallet::TestWallet;
+        use bitcoin::hashes::Hash;
+        use std::str::FromStr;
+        let w = TestWallet::new();
+        let kept = w.fund(3, 500_000);
+        let frozen = w.fund(4, 200_000);
+        w.set_frozen(frozen, true);
+        let stale = OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), 0);
+        let recipient = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let refusal = |coins: CoinChoice, sats: u64| {
+            let err = w
+                .super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .plan_send(
+                    w.master_appkey,
+                    [(recipient.clone(), Some(sats))],
+                    1.0,
+                    &coins,
+                )
+                .expect_err("each case is refused");
+            TryFinishTxError::from_plan_error(&err)
+        };
+        let manual = |coins: &[OutPoint]| CoinChoice::Manual(coins.iter().copied().collect());
+
+        assert!(matches!(
+            refusal(manual(&[kept, frozen]), 10_000),
+            TryFinishTxError::SelectedCoinsUnavailable
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept, stale]), 10_000),
+            TryFinishTxError::SelectedCoinsUnavailable
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept]), 600_000),
+            TryFinishTxError::InsufficientBalance
+        ));
+        assert!(matches!(
+            refusal(CoinChoice::Automatic, 600_000),
             TryFinishTxError::InsufficientBalance
         ));
     }

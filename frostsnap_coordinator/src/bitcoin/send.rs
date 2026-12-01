@@ -144,13 +144,16 @@ impl SendPlan {
     }
 }
 
-/// Why a coin a caller named cannot go into a plan.
+/// Why the coins a caller named cannot go into a plan.
 ///
 /// Typed rather than a message because a caller that let the user pick coins has to tell this
 /// apart from a balance that falls short: here the choice itself needs fixing, and which coin is
 /// what the user needs to hear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnspendableCoin {
+    /// No coin was named. Spending nothing is not a send, and reading it as "let the wallet
+    /// choose" would spend coins nobody chose.
+    NoneChosen,
     /// Named more than once.
     NamedTwice(OutPoint),
     /// Not an unspent coin of this key: spent since the caller listed it, or never this key's.
@@ -162,6 +165,7 @@ pub enum UnspendableCoin {
 impl fmt::Display for UnspendableCoin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoneChosen => write!(f, "no coins were chosen to spend"),
             Self::NamedTwice(outpoint) => {
                 write!(f, "{outpoint} was named twice, and a coin spends once")
             }
@@ -202,7 +206,7 @@ impl CoordSuperWallet {
         let chosen = match coins {
             CoinChoice::Automatic => None,
             CoinChoice::Manual(outpoints) if outpoints.is_empty() => {
-                return Err(anyhow!("no coins were chosen to spend"));
+                return Err(UnspendableCoin::NoneChosen.into());
             }
             CoinChoice::Manual(outpoints) => {
                 Some(self.owned_unspent(master_appkey, outpoints.iter().copied())?)
@@ -491,6 +495,9 @@ impl CoordSuperWallet {
     ) -> Result<(), UnspendableCoin> {
         match coins {
             CoinChoice::Automatic => Ok(()),
+            CoinChoice::Manual(outpoints) if outpoints.is_empty() => {
+                Err(UnspendableCoin::NoneChosen)
+            }
             CoinChoice::Manual(outpoints) => self
                 .owned_unspent(master_appkey, outpoints.iter().copied())
                 .map(|_| ()),
@@ -2836,6 +2843,11 @@ pub(crate) mod test {
         assert_eq!(check(&mut f, CoinChoice::Automatic), Ok(()));
         assert_eq!(check(&mut f, manual(&[kept])), Ok(()));
         assert_eq!(
+            check(&mut f, manual(&[])),
+            Err(UnspendableCoin::NoneChosen),
+            "the same refusal planning gives an empty choice"
+        );
+        assert_eq!(
             check(&mut f, manual(&[kept, frozen])),
             Err(UnspendableCoin::Frozen(frozen))
         );
@@ -2854,7 +2866,11 @@ pub(crate) mod test {
         f.fund(0, 1_000_000, 100);
 
         let err = f.plan_from([], Some(10_000), 1.0).unwrap_err();
-        assert!(err.to_string().contains("no coins"), "got: {err}");
+        assert_eq!(
+            err.downcast_ref::<UnspendableCoin>(),
+            Some(&UnspendableCoin::NoneChosen),
+            "a choice to fix, like any other, not a short balance: {err}"
+        );
     }
 
     /// Coins that cannot pay are a short balance, not a bad choice: the refusal is the ordinary
