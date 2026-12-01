@@ -29,8 +29,20 @@ const _manualCommandsDisplay =
     '\$ $_writeRulesCommand\n'
     '\$ sudo udevadm control --reload-rules';
 
+/// Whether [contents], the installed rules file, has every rule this build needs. A file installed
+/// before signers from other makers were supported lacks the signer rule, so it reads as not
+/// installed and installing again replaces it.
+bool udevRulesComplete(String contents) =>
+    contents.contains(_frostsnapRule) && contents.contains(_signerRule);
+
 Future<bool> _areRulesInstalled() async {
-  return File(_rulesPath).exists();
+  final file = File(_rulesPath);
+  if (!await file.exists()) return false;
+  try {
+    return udevRulesComplete(await file.readAsString());
+  } on FileSystemException {
+    return false;
+  }
 }
 
 Future<bool> _installUdevRules() async {
