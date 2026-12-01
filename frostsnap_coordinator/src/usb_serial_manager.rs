@@ -2,7 +2,9 @@
 const USB_VID: u16 = 12346;
 const USB_PID: u16 = 4097;
 
-use crate::firmware::ValidatedFirmwareBin;
+use crate::firmware::{FirmwareVersion, ValidatedFirmwareBin};
+use crate::firmware_upgrade::chained_signer_reason;
+use crate::signer_identity::SignerIdentity;
 use crate::PortOpenError;
 use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
@@ -28,7 +30,7 @@ use tracing::{event, span, Level};
 /// system API.
 pub struct UsbSerialManager {
     serial_impl: Box<dyn Serial>,
-    /// Matches VID and PID
+    /// Ports that pass [`is_signer_port`]
     connected: HashSet<String>,
     /// Initial state
     pending: HashSet<String>,
@@ -55,11 +57,13 @@ pub struct UsbSerialManager {
     /// The firmware binary provided to devices who are doing an upgrade
     firmware_bin: Option<ValidatedFirmwareBin>,
     usb_enabled: Arc<AtomicBool>,
+    /// What [`Self::chained_signers`] said at the end of the last poll, for [`UsbSender`].
+    chained_signers: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 pub struct DevicePort {
     port: String,
-    firmware_digest: Sha256Digest,
+    identity: SignerIdentity,
 }
 
 /// Whether a port might carry a signer: Frostsnap's USB ids, or a product string that names the
@@ -101,6 +105,7 @@ impl UsbSerialManager {
             outbox_sender: sender,
             firmware_bin: None,
             usb_enabled: Arc::new(AtomicBool::new(true)),
+            chained_signers: Default::default(),
         }
     }
 
@@ -113,6 +118,7 @@ impl UsbSerialManager {
         UsbSender {
             sender: self.outbox_sender.clone(),
             usb_enabled: self.usb_enabled.clone(),
+            chained_signers: self.chained_signers.clone(),
         }
     }
 
@@ -358,8 +364,14 @@ impl UsbSerialManager {
                             );
 
                             match decoded {
-                                DeviceSendBody::NeedName => device_changes
-                                    .push(DeviceChange::NeedsName { id: message.from }),
+                                // Only an announced device can be named. A signer that asks
+                                // before it is acked was never registered.
+                                DeviceSendBody::NeedName => {
+                                    if self.device_ports.contains_key(&message.from) {
+                                        device_changes
+                                            .push(DeviceChange::NeedsName { id: message.from })
+                                    }
+                                }
                                 DeviceSendBody::DisconnectDownstream => {
                                     if let Some(device_list) =
                                         self.reverse_device_ports.get_mut(&port_name)
@@ -395,7 +407,9 @@ impl UsbSerialManager {
                                     self.handle_announce(
                                         &port_name,
                                         message.from,
-                                        firmware_digest,
+                                        SignerIdentity::Frostsnap(FirmwareVersion::new(
+                                            firmware_digest,
+                                        )),
                                         &mut device_changes,
                                     );
                                 }
@@ -438,13 +452,23 @@ impl UsbSerialManager {
                                         message: genuine,
                                     })
                                 }
-                                DeviceSendBody::AnnounceSigner(_) => {
-                                    // Not acked, so the signer stays out, as with an older app.
-                                    event!(
-                                        Level::WARN,
-                                        from = message.from.to_string(),
-                                        "ignoring a third-party signer: not supported yet"
-                                    );
+                                DeviceSendBody::AnnounceSigner(announcement) => {
+                                    match announcement.validate() {
+                                        Ok(()) => self.handle_announce(
+                                            &port_name,
+                                            message.from,
+                                            SignerIdentity::ThirdParty(announcement),
+                                            &mut device_changes,
+                                        ),
+                                        // Not acked, so the signer stays out.
+                                        Err(e) => event!(
+                                            Level::WARN,
+                                            port = port_name,
+                                            from = message.from.to_string(),
+                                            error = e.to_string(),
+                                            "ignoring an invalid signer announcement"
+                                        ),
+                                    }
                                 }
                             }
                         }
@@ -479,11 +503,22 @@ impl UsbSerialManager {
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
             let mut ports_to_send_on = HashSet::new();
+            // Upgrades and the genuine check are for Frostsnap firmware only.
+            let frostsnap_only = matches!(
+                send.message_body,
+                CoordinatorSendBody::Upgrade(_)
+                    | CoordinatorSendBody::GenuineCheck(_)
+                    | CoordinatorSendBody::_LegacyChallenge(_)
+            );
+            let reachable = |device_port: &DevicePort| {
+                !frostsnap_only || !device_port.identity.is_third_party()
+            };
             let wire_destinations = match &mut send.target_destinations {
                 Destination::All => {
                     ports_to_send_on.extend(
                         self.device_ports
                             .values()
+                            .filter(|device_port| reachable(device_port))
                             .map(|device_port| &device_port.port)
                             .cloned(),
                     );
@@ -497,12 +532,12 @@ impl UsbSerialManager {
                     // messages for sanity.
                     let mut destinations_available_now = BTreeSet::default();
                     devices.retain(|destination| match self.device_ports.get(destination) {
-                        Some(device_port) => {
+                        Some(device_port) if reachable(device_port) => {
                             ports_to_send_on.insert(device_port.port.clone());
                             destinations_available_now.insert(*destination);
                             false
                         }
-                        None => true,
+                        _ => true,
                     });
 
                     if !devices.is_empty() {
@@ -565,6 +600,7 @@ impl UsbSerialManager {
             }
         }
 
+        *self.chained_signers.lock().unwrap() = self.chained_signers();
         device_changes
     }
 
@@ -572,7 +608,7 @@ impl UsbSerialManager {
         &mut self,
         port_name: &str,
         from: DeviceId,
-        firmware_digest: Sha256Digest,
+        identity: SignerIdentity,
         device_changes: &mut Vec<DeviceChange>,
     ) {
         // A device announces once per handshake, so this is a new connection even under a known
@@ -581,7 +617,7 @@ impl UsbSerialManager {
             from,
             DevicePort {
                 port: port_name.to_string(),
-                firmware_digest,
+                identity: identity.clone(),
             },
         ) {
             self.reverse_device_ports
@@ -593,7 +629,7 @@ impl UsbSerialManager {
         }
         device_changes.push(DeviceChange::Connected {
             id: from,
-            firmware_digest,
+            identity,
             latest_firmware_digest: self.firmware_bin.map(|firmware_bin| firmware_bin.digest()),
         });
 
@@ -637,11 +673,41 @@ impl UsbSerialManager {
         &self.reverse_device_ports
     }
 
-    /// The firmware digest the device has declared it has
-    pub fn firmware_digest_for_device(&self, device_id: DeviceId) -> Option<Sha256Digest> {
+    /// What the device announced itself as.
+    pub fn identity_for_device(&self, device_id: DeviceId) -> Option<SignerIdentity> {
         self.device_ports
             .get(&device_id)
-            .map(|device_port| device_port.firmware_digest)
+            .map(|device_port| device_port.identity.clone())
+    }
+
+    /// Ports with a Frostsnap device on them. Only these take part in firmware upgrades.
+    fn frostsnap_ports(&self) -> HashSet<String> {
+        self.device_ports
+            .values()
+            .filter(|device_port| !device_port.identity.is_third_party())
+            .map(|device_port| device_port.port.clone())
+            .collect()
+    }
+
+    /// Names of the third-party signers that share a port with a Frostsnap device. An upgrade
+    /// would stream firmware through the chain to them, so it can't go ahead while they are there.
+    pub fn chained_signers(&self) -> Vec<String> {
+        let frostsnap_ports = self.frostsnap_ports();
+        let mut chained: Vec<String> = self
+            .device_ports
+            .iter()
+            .filter(|(_, device_port)| frostsnap_ports.contains(&device_port.port))
+            .filter_map(|(id, device_port)| match &device_port.identity {
+                SignerIdentity::ThirdParty(announcement) => {
+                    Some(self.device_names.get(id).cloned().unwrap_or_else(|| {
+                        format!("{} {}", announcement.maker, announcement.model)
+                    }))
+                }
+                SignerIdentity::Frostsnap(_) => None,
+            })
+            .collect();
+        chained.sort();
+        chained
     }
 
     pub fn upgrade_bin(&self) -> Option<ValidatedFirmwareBin> {
@@ -654,12 +720,22 @@ impl UsbSerialManager {
         let firmware_bin = self.firmware_bin.ok_or(anyhow!(
             "App wasn't compiled with BUNDLE_FIRMWARE=1 so it can't do firmware upgrades"
         ))?;
+        // Checked again here: a signer could have been chained on since the upgrade was confirmed.
+        if let Some(name) = self.chained_signers().first() {
+            return Err(anyhow!(chained_signer_reason(name)));
+        }
+        let frostsnap_ports = self.frostsnap_ports();
+        let ports = self
+            .ready
+            .iter_mut()
+            .filter(|(port, _)| frostsnap_ports.contains(*port))
+            .collect::<Vec<_>>();
         let n_chunks = firmware_bin.size().div_ceil(FIRMWARE_UPGRADE_CHUNK_LEN);
-        let total_chunks = n_chunks * self.ready.len() as u32;
+        let total_chunks = n_chunks * ports.len() as u32;
 
         let mut iters = vec![];
 
-        for (port_index, (port, io)) in self.ready.iter_mut().enumerate() {
+        for (port_index, (port, io)) in ports.into_iter().enumerate() {
             let res = io.raw_send(ReceiveSerial::Message(CoordinatorSendMessage {
                 target_destinations: Destination::All,
                 message_body: CoordinatorSendBody::Upgrade(
@@ -737,9 +813,15 @@ impl UsbSerialManager {
 pub struct UsbSender {
     sender: std::sync::mpsc::Sender<CoordinatorSendMessage>,
     usb_enabled: Arc<AtomicBool>,
+    chained_signers: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl UsbSender {
+    /// [`UsbSerialManager::chained_signers`] as of the manager's last poll.
+    pub fn chained_signers(&self) -> Vec<String> {
+        self.chained_signers.lock().unwrap().clone()
+    }
+
     pub fn set_usb_enabled(&self, enabled: bool) {
         self.usb_enabled.store(enabled, Ordering::Relaxed);
     }
@@ -827,7 +909,7 @@ impl UsbSender {
 pub enum DeviceChange {
     Connected {
         id: DeviceId,
-        firmware_digest: Sha256Digest,
+        identity: SignerIdentity,
         latest_firmware_digest: Option<Sha256Digest>,
     },
     NeedsName {
@@ -866,7 +948,6 @@ pub enum AppMessageBody {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::firmware::FirmwareVersion;
     use crate::genuine_check::test::{self as genuine_test, TestDevice, FACTORY};
     use crate::genuine_check::GenuineCheck;
     use rand::{rngs::StdRng, SeedableRng};
@@ -963,10 +1044,10 @@ mod test {
             match change {
                 DeviceChange::Connected {
                     id,
-                    firmware_digest,
+                    identity: SignerIdentity::Frostsnap(firmware),
                     ..
                 } => {
-                    let mut next = check.connected(id, FirmwareVersion::new(firmware_digest), rng);
+                    let mut next = check.connected(id, firmware, rng);
                     while let (Some(request), Some(device)) = (next, device) {
                         next = check
                             .recv(id, device.answer(&request), &mut VecDeque::new(), rng)
@@ -985,15 +1066,15 @@ mod test {
         let mut manager = UsbSerialManager::new(Box::new(NoPorts));
         let mut check = GenuineCheck::new(FACTORY.public_key());
         let mut rng = StdRng::seed_from_u64(0);
-        let digest = genuine_test::supported().digest;
+        let identity = SignerIdentity::Frostsnap(genuine_test::supported());
 
         let mut changes = vec![];
-        manager.handle_announce("port-1", device.id, digest, &mut changes);
+        manager.handle_announce("port-1", device.id, identity.clone(), &mut changes);
         apply(&mut check, changes, Some(&device), &mut rng);
         assert!(genuine_test::is_genuine(&check, device.id));
 
         let mut changes = vec![];
-        manager.handle_announce("port-2", device.id, digest, &mut changes);
+        manager.handle_announce("port-2", device.id, identity, &mut changes);
         assert!(matches!(
             changes.as_slice(),
             [

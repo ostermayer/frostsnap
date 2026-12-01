@@ -1,3 +1,4 @@
+use crate::signer_identity::SignerIdentity;
 use crate::{
     Completion, FirmwareUpgradeEligibility, FirmwareVersion, Sink, UiProtocol, ValidatedFirmwareBin,
 };
@@ -22,14 +23,27 @@ pub struct FirmwareUpgradeProtocol {
 }
 
 impl FirmwareUpgradeProtocol {
+    /// `chained_signers` names the third-party signers that share a port with a Frostsnap device
+    /// (see [`crate::UsbSerialManager::chained_signers`]).
     pub fn new(
-        devices: HashMap<DeviceId, FirmwareVersion>,
-        need_upgrade: BTreeSet<DeviceId>,
+        devices: HashMap<DeviceId, SignerIdentity>,
+        mut need_upgrade: BTreeSet<DeviceId>,
+        chained_signers: Vec<String>,
         firmware_bin: ValidatedFirmwareBin,
         sink: impl Sink<FirmwareUpgradeConfirmState> + 'static,
     ) -> Self {
+        // Third-party signers take no part: they aren't prepared, acked or waited for.
+        let devices: HashMap<DeviceId, FirmwareVersion> = devices
+            .into_iter()
+            .filter_map(|(id, identity)| match identity {
+                SignerIdentity::Frostsnap(firmware) => Some((id, firmware)),
+                SignerIdentity::ThirdParty(_) => None,
+            })
+            .collect();
+        need_upgrade.retain(|id| devices.contains_key(id));
+
         // Check if any device has incompatible firmware
-        let abort_reason = devices.values().find_map(|fw| {
+        let incompatible = devices.values().find_map(|fw| {
             match firmware_bin.firmware_version().check_upgrade_eligibility(&fw.digest) {
                 FirmwareUpgradeEligibility::CannotUpgrade { reason } => {
                     Some(format!("One of the devices is incompatible with the upgrade. Unplug it to continue or try upgrading the app. Problem: {reason}"))
@@ -37,6 +51,10 @@ impl FirmwareUpgradeProtocol {
                 _ => None,
             }
         });
+        let chained = chained_signers
+            .first()
+            .map(|name| chained_signer_reason(name));
+        let abort_reason = incompatible.or(chained);
 
         Self {
             state: FirmwareUpgradeConfirmState {
@@ -57,6 +75,12 @@ impl FirmwareUpgradeProtocol {
     pub fn emit_state(&self) {
         self.sink.send(self.state.clone());
     }
+}
+
+/// Why an upgrade can't go ahead while the signer called `name` is chained behind a Frostsnap
+/// device: the device would forward the firmware to it.
+pub(crate) fn chained_signer_reason(name: &str) -> String {
+    format!("Unplug {name} before upgrading: it is chained behind a Frostsnap device.")
 }
 
 impl UiProtocol for FirmwareUpgradeProtocol {

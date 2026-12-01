@@ -1,0 +1,394 @@
+mod fake_ports;
+
+use fake_ports::{FakeDevice, FakePorts};
+use frostsnap_coordinator::firmware::FirmwareFeatures;
+use frostsnap_coordinator::firmware_upgrade::{
+    FirmwareUpgradeConfirmState, FirmwareUpgradeProtocol,
+};
+use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
+    SignerAnnouncement, SignerProtocolVersion, SIGNER_PROTOCOL_V1,
+};
+use frostsnap_coordinator::frostsnap_comms::{
+    genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage,
+    CoordinatorUpgradeMessage, DeviceSendBody, GenuineChallenge, Sha256Digest,
+};
+use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
+use frostsnap_coordinator::frostsnap_core::DeviceId;
+use frostsnap_coordinator::signer_identity::SignerIdentity;
+use frostsnap_coordinator::{
+    Completion, DeviceChange, FirmwareBin, FirmwareUpgradeEligibility, PortDesc, Sink, UiProtocol,
+    UsbSerialManager, ValidatedFirmwareBin,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+const FROSTSNAP_VID: u16 = 12346;
+const FROSTSNAP_PID: u16 = 4097;
+const DEV_DIGEST: Sha256Digest = Sha256Digest([0xab; 32]);
+const CHAINED: &str = "Unplug Acme S1 before upgrading: it is chained behind a Frostsnap device.";
+
+fn frostsnap_port(id: &str) -> PortDesc {
+    PortDesc {
+        id: id.into(),
+        vid: FROSTSNAP_VID,
+        pid: FROSTSNAP_PID,
+        product: None,
+    }
+}
+
+fn signer_port(id: &str) -> PortDesc {
+    PortDesc {
+        id: id.into(),
+        vid: 0x1209,
+        pid: 0x0001,
+        product: Some("FROST Signer".into()),
+    }
+}
+
+fn new_id() -> DeviceId {
+    DeviceId::new(Point::random(&mut rand::thread_rng()))
+}
+
+fn acme(protocol: SignerProtocolVersion) -> SignerAnnouncement {
+    SignerAnnouncement {
+        protocol,
+        maker: "Acme".into(),
+        model: "S1".into(),
+        software_version: "0.1.0".into(),
+    }
+}
+
+/// Announces, waits for the ack, then asks for a name, as a v1 signer must.
+fn signer(id: DeviceId, announcement: SignerAnnouncement) -> FakeDevice {
+    FakeDevice {
+        id,
+        says_first: vec![DeviceSendBody::AnnounceSigner(announcement)],
+        says_after_ack: vec![DeviceSendBody::NeedName],
+    }
+}
+
+fn frostsnap(id: DeviceId) -> FakeDevice {
+    FakeDevice {
+        id,
+        says_first: vec![
+            DeviceSendBody::Announce {
+                firmware_digest: DEV_DIGEST,
+            },
+            DeviceSendBody::NeedName,
+        ],
+        says_after_ack: vec![],
+    }
+}
+
+fn poll(manager: &mut UsbSerialManager) -> Vec<DeviceChange> {
+    (0..10).flat_map(|_| manager.poll_ports()).collect()
+}
+
+fn connected(changes: &[DeviceChange], device: DeviceId) -> Option<SignerIdentity> {
+    changes.iter().find_map(|change| match change {
+        DeviceChange::Connected { id, identity, .. } if *id == device => Some(identity.clone()),
+        _ => None,
+    })
+}
+
+fn position(changes: &[DeviceChange], wanted: impl Fn(&DeviceChange) -> bool) -> Option<usize> {
+    changes.iter().position(wanted)
+}
+
+fn acks(ports: &FakePorts, port: &str) -> usize {
+    ports
+        .received(port)
+        .iter()
+        .filter(|body| matches!(body, Some(CoordinatorSendBody::AnnounceAck)))
+        .count()
+}
+
+fn upgrade_messages(ports: &FakePorts, port: &str) -> Vec<CoordinatorUpgradeMessage> {
+    ports
+        .received(port)
+        .into_iter()
+        .filter_map(|body| match body {
+            Some(CoordinatorSendBody::Upgrade(message)) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A build of firmware no release names, so the app counts as a dev build that can upgrade a
+/// device on other dev firmware.
+fn dev_firmware() -> ValidatedFirmwareBin {
+    let mut bytes = include_bytes!("v0.0.1-firmware-unsigned.bin").to_vec();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    let firmware = FirmwareBin::new(Box::leak(bytes.into_boxed_slice()))
+        .validate()
+        .unwrap();
+    assert_eq!(firmware.version(), None);
+    firmware
+}
+
+#[derive(Clone, Default)]
+struct States(Arc<Mutex<Vec<FirmwareUpgradeConfirmState>>>);
+
+impl Sink<FirmwareUpgradeConfirmState> for States {
+    fn send(&self, state: FirmwareUpgradeConfirmState) {
+        self.0.lock().unwrap().push(state);
+    }
+}
+
+impl States {
+    fn last(&self) -> FirmwareUpgradeConfirmState {
+        self.0.lock().unwrap().last().cloned().unwrap()
+    }
+}
+
+fn upgrade(
+    manager: &UsbSerialManager,
+    devices: &[DeviceId],
+    need_upgrade: &[DeviceId],
+    firmware_bin: ValidatedFirmwareBin,
+) -> (FirmwareUpgradeProtocol, States) {
+    let identities: HashMap<_, _> = devices
+        .iter()
+        .map(|id| (*id, manager.identity_for_device(*id).unwrap()))
+        .collect();
+    let states = States::default();
+    let protocol = FirmwareUpgradeProtocol::new(
+        identities,
+        need_upgrade.iter().copied().collect::<BTreeSet<_>>(),
+        manager.usb_sender().chained_signers(),
+        firmware_bin,
+        states.clone(),
+    );
+    protocol.emit_state();
+    (protocol, states)
+}
+
+#[test]
+fn third_party_signer_registers_after_ack() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    let identity = SignerIdentity::ThirdParty(acme(SIGNER_PROTOCOL_V1));
+    assert_eq!(connected(&changes, id), Some(identity.clone()));
+    assert_eq!(acks(&ports, "signer"), 1);
+    let connected_at = position(&changes, |c| matches!(c, DeviceChange::Connected { .. }));
+    let needs_name_at = position(
+        &changes,
+        |c| matches!(c, DeviceChange::NeedsName { id: n } if *n == id),
+    );
+    assert!(connected_at < needs_name_at && needs_name_at.is_some());
+    assert_eq!(manager.identity_for_device(id), Some(identity));
+
+    manager.accept_device_name(id, "Bob".into());
+    let changes = poll(&mut manager);
+    assert!(changes.iter().any(
+        |c| matches!(c, DeviceChange::Registered { id: r, name } if *r == id && name == "Bob")
+    ));
+}
+
+#[test]
+fn invalid_announcement_is_not_acked() {
+    let bad = [
+        SignerAnnouncement {
+            maker: "".into(),
+            ..acme(SIGNER_PROTOCOL_V1)
+        },
+        SignerAnnouncement {
+            model: "a".repeat(33),
+            ..acme(SIGNER_PROTOCOL_V1)
+        },
+        SignerAnnouncement {
+            software_version: "a\nb".into(),
+            ..acme(SIGNER_PROTOCOL_V1)
+        },
+    ];
+    let ports = FakePorts::default();
+    let mut ids = vec![];
+    for (i, announcement) in bad.into_iter().enumerate() {
+        let id = new_id();
+        // Doesn't wait for an ack before asking for a name, which a v1 signer must not do.
+        let impatient = FakeDevice {
+            id,
+            says_first: vec![
+                DeviceSendBody::AnnounceSigner(announcement),
+                DeviceSendBody::NeedName,
+            ],
+            says_after_ack: vec![],
+        };
+        ports.plug(signer_port(&format!("signer-{i}")), vec![impatient]);
+        ids.push(id);
+    }
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    assert!(changes.is_empty(), "{changes:?}");
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(acks(&ports, &format!("signer-{i}")), 0);
+        assert_eq!(manager.identity_for_device(id), None);
+    }
+}
+
+#[test]
+fn unsupported_protocol_registers_as_incompatible() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    let v2 = acme(SignerProtocolVersion(2));
+    ports.plug(signer_port("signer"), vec![signer(id, v2.clone())]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    let identity = connected(&changes, id).expect("it registers");
+    assert_eq!(identity, SignerIdentity::ThirdParty(v2));
+    assert_eq!(acks(&ports, "signer"), 1);
+    assert_eq!(identity.features(), FirmwareFeatures::default());
+    assert_eq!(
+        identity.upgrade_eligibility(Some(&dev_firmware().firmware_version())),
+        FirmwareUpgradeEligibility::CannotUpgrade {
+            reason: "This signer speaks protocol v2; this app supports v1.".into()
+        }
+    );
+}
+
+#[test]
+fn third_party_gets_no_genuine_challenge() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(signer_id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    let changes = poll(&mut manager);
+    let identity = connected(&changes, signer_id).unwrap();
+    assert!(!identity.features().genuine_check);
+
+    for id in [device, signer_id] {
+        let challenge = genuine_check::CoordinatorMessage::RequestFactoryAttestation {
+            challenge: GenuineChallenge([1; 32]),
+        };
+        manager
+            .usb_sender()
+            .send(CoordinatorSendMessage::to(id, challenge.into()));
+    }
+    poll(&mut manager);
+
+    let challenged = |port| {
+        ports
+            .received(port)
+            .iter()
+            .any(|body| matches!(body, Some(CoordinatorSendBody::GenuineCheck(_))))
+    };
+    assert!(challenged("frostsnap"));
+    assert!(!challenged("signer"));
+}
+
+#[test]
+fn upgrade_skips_third_party_port() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, supported, unsupported) = (new_id(), new_id(), new_id());
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(supported, acme(SIGNER_PROTOCOL_V1))],
+    );
+    ports.plug(
+        signer_port("old-app-signer"),
+        vec![signer(unsupported, acme(SignerProtocolVersion(2)))],
+    );
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+    assert!(manager.usb_sender().chained_signers().is_empty());
+
+    let (mut protocol, states) = upgrade(
+        &manager,
+        &[device, supported, unsupported],
+        &[device],
+        firmware_bin,
+    );
+    let state = states.last();
+    assert_eq!(state.abort, None);
+    assert_eq!(state.devices, [device]);
+    assert_eq!(state.need_upgrade, [device]);
+
+    // The signer's v1 features lack upgrade_digest_no_sig, which would force the legacy message.
+    let messages = protocol.poll();
+    assert!(matches!(
+        messages.as_slice(),
+        [CoordinatorSendMessage {
+            message_body: CoordinatorSendBody::Upgrade(
+                CoordinatorUpgradeMessage::PrepareUpgrade2 { .. }
+            ),
+            ..
+        }]
+    ));
+    for message in messages {
+        manager.usb_sender().send(message);
+    }
+    poll(&mut manager);
+    assert_eq!(upgrade_messages(&ports, "frostsnap").len(), 1);
+    assert!(upgrade_messages(&ports, "signer").is_empty());
+    assert!(upgrade_messages(&ports, "old-app-signer").is_empty());
+
+    assert!(!protocol.process_comms_message(supported, CommsMisc::AckUpgradeMode));
+    assert!(protocol.process_comms_message(device, CommsMisc::AckUpgradeMode));
+    assert!(matches!(protocol.is_complete(), Some(Completion::Success)));
+
+    let progress: Vec<f32> = manager
+        .run_firmware_upgrade()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(progress.last(), Some(&1.0));
+    assert_eq!(
+        ports.firmware_bytes("frostsnap"),
+        Some(firmware_bin.size() as usize)
+    );
+    assert_eq!(ports.firmware_bytes("signer"), None);
+    assert_eq!(ports.firmware_bytes("old-app-signer"), None);
+}
+
+#[test]
+fn upgrade_refuses_when_signer_is_chained() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(signer_id, acme(SIGNER_PROTOCOL_V1)),
+        ],
+    );
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+    assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
+
+    let (mut protocol, states) = upgrade(&manager, &[device, signer_id], &[device], firmware_bin);
+    assert_eq!(states.last().abort.as_deref(), Some(CHAINED));
+    assert!(protocol.poll().is_empty());
+    assert!(matches!(
+        protocol.is_complete(),
+        Some(Completion::Abort { .. })
+    ));
+
+    match manager.run_firmware_upgrade() {
+        Ok(_) => panic!("an upgrade must not stream firmware past a chained signer"),
+        Err(e) => assert_eq!(e.to_string(), CHAINED),
+    }
+    assert!(upgrade_messages(&ports, "chain").is_empty());
+    assert_eq!(ports.firmware_bytes("chain"), None);
+
+    manager.accept_device_name(signer_id, "Bob".into());
+    poll(&mut manager);
+    assert_eq!(manager.usb_sender().chained_signers(), ["Bob"]);
+}
