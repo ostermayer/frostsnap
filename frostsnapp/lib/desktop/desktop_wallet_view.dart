@@ -148,15 +148,40 @@ class _WalletCoinsTable extends StatelessWidget {
 }
 
 /// Feeds [AddressesTable] from the wallet.
-class _WalletAddressesTable extends StatelessWidget {
+class _WalletAddressesTable extends StatefulWidget {
   final WalletContext walletCtx;
 
   const _WalletAddressesTable({required this.walletCtx});
 
-  void _showInReceive(BuildContext context, AddressRow row, bool verify) {
+  @override
+  State<_WalletAddressesTable> createState() => _WalletAddressesTableState();
+}
+
+class _WalletAddressesTableState extends State<_WalletAddressesTable> {
+  WalletContext get walletCtx => widget.walletCtx;
+
+  /// Handing an address out moves Next on without a wallet update, so the
+  /// table re-reads itself afterwards.
+  void _reread() {
+    if (mounted) setState(() {});
+  }
+
+  /// Copying a receive address hands it out, as copying it in Receive does,
+  /// so Receive offers a fresh one next. Change is never handed out.
+  Future<void> _copy(AddressRow row) async {
+    final copied = copyToClipboard(row.address);
+    if (!row.isChange) {
+      await walletCtx.wallet.markAddressShared(row.index);
+      _reread();
+    }
+    await copied;
+  }
+
+  Future<void> _showInReceive(AddressRow row, bool verify) async {
     final address = walletCtx.wallet.getAddressInfo(row.index);
     if (address == null) return;
-    showAddressInReceive(context, walletCtx, address, verify: verify);
+    await showAddressInReceive(context, walletCtx, address, verify: verify);
+    _reread();
   }
 
   @override
@@ -166,18 +191,12 @@ class _WalletAddressesTable extends StatelessWidget {
     return StreamBuilder<TxState>(
       stream: walletCtx.txStream,
       builder: (context, _) => AddressesTable(
-        receive: superWallet.addressRows(
-          masterAppkey: masterAppkey,
-          change: false,
-        ),
-        change: superWallet.addressRows(
-          masterAppkey: masterAppkey,
-          change: true,
-        ),
+        rowsFor: (change) =>
+            superWallet.addressRows(masterAppkey: masterAppkey, change: change),
         scanAhead: superWallet.addressScanAhead(),
-        onCopy: (row) => copyToClipboard(row.address),
-        onVerify: (row) => _showInReceive(context, row, true),
-        onShowInReceive: (row) => _showInReceive(context, row, false),
+        onCopy: _copy,
+        onVerify: (row) => _showInReceive(row, true),
+        onShowInReceive: (row) => _showInReceive(row, false),
       ),
     );
   }

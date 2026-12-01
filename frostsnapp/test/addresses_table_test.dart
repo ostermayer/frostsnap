@@ -38,6 +38,7 @@ final change = [
 
 class Calls {
   final log = <String>[];
+  final read = <bool>[];
 }
 
 Widget table(Calls calls) => MaterialApp(
@@ -45,8 +46,10 @@ Widget table(Calls calls) => MaterialApp(
     settings: FakeSettings(),
     child: Scaffold(
       body: AddressesTable(
-        receive: receive,
-        change: change,
+        rowsFor: (wantChange) {
+          calls.read.add(wantChange);
+          return wantChange ? change : receive;
+        },
         scanAhead: 50,
         onCopy: (r) => calls.log.add('copy ${r.address}'),
         onVerify: (r) => calls.log.add('verify ${r.address}'),
@@ -126,5 +129,16 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(calls.log, ['verify receive-address-3', 'copy change-address-0']);
+  });
+
+  testWidgets('only the shown keychain is read', (tester) async {
+    await setWindow(tester);
+    final calls = Calls();
+    await tester.pumpWidget(table(calls));
+    expect(calls.read.toSet(), {false});
+
+    await tester.tap(find.text('Change'));
+    await tester.pumpAndSettle();
+    expect(calls.read.last, isTrue);
   });
 }

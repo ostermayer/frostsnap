@@ -43,6 +43,12 @@ class FakeHomeWallet {
 
   /// Every freeze the app asked for, as `txid:vout frozen: bool`.
   final frozenCalls = <String>[];
+
+  /// Receive indices the app marked as handed out.
+  final shared = <int>[];
+
+  /// How often the address list was read.
+  var addressReads = 0;
   final List<AddressRow> receiveRows;
   final List<AddressRow> changeRows;
 
@@ -119,7 +125,19 @@ class _FakeSuperWallet implements SuperWallet {
   List<AddressRow> addressRows({
     required MasterAppkey masterAppkey,
     required bool change,
-  }) => change ? wallet.changeRows : wallet.receiveRows;
+  }) {
+    wallet.addressReads++;
+    return change ? wallet.changeRows : wallet.receiveRows;
+  }
+
+  @override
+  Future<bool> markAddressShared({
+    required MasterAppkey masterAppkey,
+    required int derivationIndex,
+  }) async {
+    wallet.shared.add(derivationIndex);
+    return false;
+  }
 
   @override
   int addressScanAhead() => 50;

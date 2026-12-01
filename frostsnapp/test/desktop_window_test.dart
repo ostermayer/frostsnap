@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -502,6 +503,43 @@ void main() {
       // coin frozen in the fixture is still the only one.
       expect(find.text('Frozen'), findsOneWidget);
       await tester.pump(const Duration(seconds: 5));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'copying a receive address hands it out, like Receive does',
+    (tester) async {
+      await loadAppFonts(tester);
+      final wallet = busiestWallet();
+      tester.view.physicalSize = desktopDefaultWindowSize;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        fakeHome([wallet], theme: appTheme(darkColorScheme())),
+      );
+      await settle(tester);
+      await press(tester, LogicalKeyboardKey.digit3);
+      final reads = wallet.addressReads;
+
+      // The last row is the next address.
+      await tester.dragUntilVisible(
+        find.text('120'),
+        find.byType(ListView).last,
+        const Offset(0, -400),
+      );
+      await tester.tap(find.text('120'), buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Copy address'));
+      await settle(tester);
+
+      expect(wallet.shared, [120]);
+      expect(
+        wallet.addressReads,
+        greaterThan(reads),
+        reason: 'the table re-reads, so Next moves on',
+      );
+      await tester.pump(const Duration(seconds: 3));
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );

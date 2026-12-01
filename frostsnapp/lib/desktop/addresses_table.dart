@@ -7,8 +7,9 @@ import 'package:frostsnap/wallet.dart';
 /// The wallet's receive or change addresses, up to the next one it will
 /// use, with what each has seen and where the unused gap begins.
 class AddressesTable extends StatefulWidget {
-  final List<AddressRow> receive;
-  final List<AddressRow> change;
+  /// The receive or change rows. Only the keychain on show is read: each
+  /// read walks the wallet's history.
+  final List<AddressRow> Function(bool change) rowsFor;
 
   /// How many addresses past the next one the wallet asks its server about.
   final int scanAhead;
@@ -21,8 +22,7 @@ class AddressesTable extends StatefulWidget {
 
   const AddressesTable({
     super.key,
-    required this.receive,
-    required this.change,
+    required this.rowsFor,
     required this.scanAhead,
     required this.onCopy,
     required this.onVerify,
@@ -38,14 +38,10 @@ class _AddressesTableState extends State<AddressesTable> {
   final _menu = MenuController();
   (bool, int)? _menuRow;
 
-  List<AddressRow> get _rows => _change ? widget.change : widget.receive;
-
-  AddressRow? get _currentMenuRow {
+  AddressRow? _currentMenuRow(List<AddressRow> rows) {
     final target = _menuRow;
-    if (target == null) return null;
-    final (change, index) = target;
-    final rows = change ? widget.change : widget.receive;
-    return rows.where((row) => row.index == index).firstOrNull;
+    if (target == null || target.$1 != _change) return null;
+    return rows.where((row) => row.index == target.$2).firstOrNull;
   }
 
   void _showMenu(AddressRow row, Offset globalPosition) {
@@ -54,17 +50,17 @@ class _AddressesTableState extends State<AddressesTable> {
     _menu.open(position: box.globalToLocal(globalPosition));
   }
 
-  void _onMenuRow(ValueChanged<AddressRow> action) {
-    final row = _currentMenuRow;
-    if (row != null) action(row);
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final rows = _rows;
+    final rows = widget.rowsFor(_change);
     final lastUsed = rows.lastIndexWhere((row) => row.used);
-    final menuRow = _currentMenuRow;
+    final menuRow = _currentMenuRow(rows);
+    // Applies a menu choice to the row as the list has it now.
+    void onMenuRow(ValueChanged<AddressRow> action) {
+      if (menuRow != null) action(menuRow);
+    }
+
     final receiveRow = menuRow != null && !menuRow.isChange;
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
@@ -75,18 +71,18 @@ class _AddressesTableState extends State<AddressesTable> {
       menuChildren: [
         MenuItemButton(
           leadingIcon: const Icon(Icons.copy_rounded),
-          onPressed: () => _onMenuRow(widget.onCopy),
+          onPressed: () => onMenuRow(widget.onCopy),
           child: const Text('Copy address'),
         ),
         if (receiveRow) ...[
           MenuItemButton(
             leadingIcon: const Icon(Icons.verified_user_outlined),
-            onPressed: () => _onMenuRow(widget.onVerify),
+            onPressed: () => onMenuRow(widget.onVerify),
             child: const Text('Verify on device'),
           ),
           MenuItemButton(
             leadingIcon: const Icon(Icons.qr_code_rounded),
-            onPressed: () => _onMenuRow(widget.onShowInReceive),
+            onPressed: () => onMenuRow(widget.onShowInReceive),
             child: const Text('Show in Receive'),
           ),
         ],
