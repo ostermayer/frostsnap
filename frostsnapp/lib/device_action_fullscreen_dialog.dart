@@ -19,6 +19,28 @@ const String deviceSvg = '''
 </svg>
 ''';
 
+/// Takes [route] off [navigator] without closing anything stacked on top of
+/// it. On top, it is popped. Under another route, such as the warning a back
+/// gesture brings up, a pop would close that route instead and leave this one
+/// up for good, so it is removed from underneath. Either way the future that
+/// pushed it completes.
+@visibleForTesting
+void dismissRoute(NavigatorState navigator, Route<dynamic> route) {
+  if (route.isCurrent) {
+    navigator.pop();
+  } else if (route.isActive) {
+    navigator.removeRoute(route);
+  }
+}
+
+/// Leaves [route], closing anything still stacked on top of it, such as the
+/// warning a back gesture brings up over an action dialog.
+void leaveRoute(NavigatorState navigator, Route<dynamic> route) {
+  if (!route.isActive) return;
+  navigator.popUntil((current) => current == route);
+  navigator.pop();
+}
+
 class FullscreenActionDialogController<T> extends ChangeNotifier {
   String? title;
   Function(BuildContext)? body;
@@ -294,11 +316,8 @@ Future<T?> showFullscreenActionDialog<T>(
             popScheduled = false;
             return;
           }
-          // Only pop if we're still the current route. If a caller has
-          // stacked another dialog on top, popping blindly would whack
-          // that one instead.
           final route = ModalRoute.of(context);
-          if (route?.isCurrent == true) Navigator.of(context).pop();
+          if (route != null) dismissRoute(Navigator.of(context), route);
         });
       }
       final isCompact =
