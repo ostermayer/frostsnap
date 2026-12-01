@@ -53,6 +53,33 @@ void EnableFullDpiSupportIfAvailable(HWND hwnd) {
   FreeLibrary(user32_module);
 }
 
+using AdjustWindowRectExForDpiFn = BOOL __stdcall(LPRECT rect,
+                                                  DWORD style,
+                                                  BOOL menu,
+                                                  DWORD ex_style,
+                                                  UINT dpi);
+
+// Grows |client| to the window rect around it at |dpi|. Loaded from User32 at
+// run time, as above, since older Windows lacks the DPI-aware call; the
+// fallback measures the frame at the system DPI instead.
+void AdjustWindowRectForDpi(RECT* client, DWORD style, DWORD ex_style,
+                            UINT dpi) {
+  HMODULE user32_module = LoadLibraryA("User32.dll");
+  auto adjust_for_dpi =
+      user32_module == nullptr
+          ? nullptr
+          : reinterpret_cast<AdjustWindowRectExForDpiFn*>(
+                GetProcAddress(user32_module, "AdjustWindowRectExForDpi"));
+  if (adjust_for_dpi != nullptr) {
+    adjust_for_dpi(client, style, FALSE, ex_style, dpi);
+  } else {
+    AdjustWindowRectEx(client, style, FALSE, ex_style);
+  }
+  if (user32_module != nullptr) {
+    FreeLibrary(user32_module);
+  }
+}
+
 }  // namespace
 
 // Manages the Win32Window's window class registration.
@@ -228,10 +255,9 @@ Win32Window::MessageHandler(HWND hwnd,
       double scale_factor = dpi / 96.0;
       RECT frame = {0, 0, Scale(minimum_size_.width, scale_factor),
                     Scale(minimum_size_.height, scale_factor)};
-      AdjustWindowRectEx(&frame,
-                         static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE)),
-                         FALSE,
-                         static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE)));
+      AdjustWindowRectForDpi(
+          &frame, static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE)),
+          static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE)), dpi);
       auto info = reinterpret_cast<MINMAXINFO*>(lparam);
       info->ptMinTrackSize.x = frame.right - frame.left;
       info->ptMinTrackSize.y = frame.bottom - frame.top;
