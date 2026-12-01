@@ -217,11 +217,19 @@ app too old for any signer and one too old for the signer's protocol version.
 ### Naming
 
 `NeedName` is `07 01 05`. `SetName` with the name "Bob" is `07 05 03 03 42 6f 62`. A name is a
-`frostsnap_comms::DeviceName`, at most 14 characters.
+`frostsnap_comms::DeviceName`. A third-party signer's name MUST follow the announcement's rule,
+with 14 bytes as the limit: printable ASCII only, and no space at either end
+(`validate_signer_name`). The app ignores a name that breaks it, and doesn't register the signer
+under it. Names the app gives meet it already: its name field takes only letters, digits,
+spaces, `_`, `-` and apostrophes, and trims the ends.
 
-The app lists a signer once it asks for a name or gives one. It registers a signer only under
-the name the signer gives on this connection: a name the app kept from an earlier connection
-isn't used, and `NeedName` clears it. A registered signer is ready to sign.
+The app lists a signer once it asks for a name or gives one. It registers a signer only once it
+has accepted the name the signer gave on this connection, and under exactly that name: a name
+the app kept from an earlier connection isn't used, and `NeedName` clears it. A registered
+signer is ready to sign.
+
+A signer sends `NeedName` only at the start of a connection, right after the ack. Once it has
+given a name, the app ignores `NeedName` from it until the next connection.
 
 While the user names a signer, the app sends `Naming(NameCommand::Preview(name))` for it to show.
 A signer MUST keep the latest preview as its pending name, and drop it on `Cancel` and whenever
@@ -355,13 +363,24 @@ Paths below are relative to those crates: `comms::` is `frostsnap_comms` and `co
 | -------- | ------------ | ----------------------------------------------------------------------- | ------------------------------------ |
 | `Cancel` | app → signer | Dismiss whatever is in progress or on screen, and the pending name.     | `comms::CoordinatorSendBody::Cancel` |
 
-The app sends `Cancel`, to one signer or to all, when the user cancels keygen, signing, nonce
-generation, address verification, showing or checking a backup, naming a new signer, or an erase
-not yet confirmed. During a restoration it sends `Cancel` to all when the user closes the
-restoration's dialog, if a request such as entering a backup is still open. Going back from the
-backup-entry step, or from the restoration to choosing a device, sends nothing: the signer is
-asked to enter a backup again if the user returns to that step. A signer MUST dismiss whatever it
-has in progress or on screen when `Cancel` comes, and drop its pending name.
+The app sends `Cancel` at these times, and only these:
+
+- **To every device,** when it cancels the request it has running: keygen, signing, nonce
+  generation, address verification, or showing, checking or entering a backup. That happens when
+  the user cancels or closes that screen, and when a restoration's dialog closes. If no request
+  is running at that moment, for example because waiting for the device has already finished,
+  nothing is sent.
+- **To particular signers by id,** during wallet creation when the user clears a signer's name
+  or leaves wallet creation, when the user closes a restoration while it is naming the signer,
+  and when the user cancels an erase before confirming it on the signer.
+- **Not at all** when the user goes back within a restoration: from naming the signer, from
+  entering a backup, or to choosing a device. A name preview, or a request to enter a backup, can
+  then stay pending on the signer.
+
+A signer MUST dismiss whatever it has in progress or on screen when `Cancel` comes, and drop its
+pending name. Because `Cancel` doesn't always come, a signer MUST also replace its pending name
+with each new preview, and save a pending name only when one of the operations in section 3
+finishes.
 
 ### Keygen
 
