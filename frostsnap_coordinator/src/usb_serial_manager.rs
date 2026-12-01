@@ -588,10 +588,12 @@ impl UsbSerialManager {
                                 }
                             }
                             DeviceSendBody::DisconnectDownstream => {
-                                // A v1 signer has no downstream port, so every signer on
-                                // this port was behind the Frostsnap device that reports its
-                                // downstream gone. This is how unplugging a chained signer, as
-                                // a refused upgrade asks, shows up.
+                                // This relies on v1: a third-party signer has no downstream
+                                // port, so every signer on this port was behind the Frostsnap
+                                // device that reports its downstream gone, and the whole record
+                                // goes. A version that gives signers a downstream port must
+                                // revisit this. It is how unplugging a chained signer, as a
+                                // refused upgrade asks, shows up.
                                 let from_frostsnap =
                                     self.device_ports.get(&message.from).is_some_and(
                                         |device_port| !device_port.identity.is_third_party(),

@@ -33,8 +33,11 @@ Platform notes:
   filter (`frostsnapp/android/app/src/main/res/xml/device_filter.xml`).
 - **Linux** needs the app's udev rule to open the port. It matches
   `ATTRS{product}=="FROST Signer"`. The desktop app reads the product string from sysfs through
-  the `serialport` library, which trims surrounding whitespace, so on Linux `FROST Signer ` is
-  opened too. A signer's string MUST be exactly `FROST Signer`.
+  the `serialport` library, which trims whitespace at both ends, and udev ignores trailing
+  whitespace when it matches. So `FROST Signer ` with a trailing space is found and opened.
+  ` FROST Signer` with a leading space is found, but the udev rule doesn't match it, so an
+  unprivileged app can't open it and keeps retrying. A signer's string MUST be exactly
+  `FROST Signer`.
 - **macOS** reads the IOKit `USB Product Name`.
 - **Windows: known limitation.** The serial port library the app uses (`serialport` 4.9) reports
   the port's Windows friendly name, such as `USB Serial Device (COM3)`, in place of the USB
@@ -100,9 +103,12 @@ device forwards its messages as it would any other device's. But the app won't u
 firmware until it is unplugged, because the image would be forwarded to it, and Frostsnap
 firmware waits for every device behind it to take each chunk. That holds for any signer that has
 announced behind a Frostsnap device, including one the app refused. The app keeps a record of the
-signers each port has carried until the port goes, or until a Frostsnap device on it reports its
-downstream gone, which is what unplugging the signer from it does. It checks that record when
-the upgrade starts, while the user confirms, and again just before it sends the image, and says:
+signers each port has carried, at most 16 per port. An announcement on another port never
+changes it, and a full record still counts. The record is cleared when the port goes, or when a
+Frostsnap device on it reports its downstream gone, which is what unplugging the signer from it
+does. That clears the whole record for the port: v1 third-party signers have no downstream port,
+so every signer on it was behind the device that reported. The app checks the record when the
+upgrade starts, while the user confirms, and again just before it sends the image, and says:
 "Unplug {name} before upgrading: it is chained behind a Frostsnap device."
 
 **Known limitation:** a signer chained on in the last moments before the image is sent may not
@@ -173,7 +179,9 @@ breaks these rules, or that names a protocol version the app doesn't support (se
 it, ignores any name the signer sends, and the signer stays out.
 
 An announcement starts a new connection, even under an id the app knows. If the app refuses an
-announcement from an id it had registered, that registration ends as if the port had gone.
+announcement from an id registered on the port it arrived on, that registration ends as if the
+device had gone, and whatever the app had queued for it is dropped. A registration on another
+port is left alone: anything can claim an id.
 
 The announcement of protocol v1, maker "Acme", model "S1" and software version "0.1.0" is this
 `WireDeviceSendBody`:
@@ -295,7 +303,8 @@ the version and features, as before (`frostsnap_comms/src/firmware_version.rs`).
 number the signer protocol from here on. They don't renumber Frostsnap's releases.
 
 A third-party signer MUST NOT send `Announce`. The app ignores `Announce` on a port it opened
-only for its product string, so such a port can't be taken for Frostsnap hardware.
+only for its product string, so such a port can't be taken for Frostsnap hardware. If the id
+was registered on that same port, the registration ends, as for a refused announcement.
 
 **Known limitation:** announcements aren't authenticated. A signer using Frostsnap's own USB ids
 could send `Announce` with a Frostsnap digest and be taken for Frostsnap firmware. The genuine
@@ -306,8 +315,10 @@ check is what tells real Frostsnap hardware apart: such a signer would fail it a
 
 The app never addresses one of these to a third-party signer's id, and never sends one on a port
 where third-party signers are the only devices. A signer chained behind a Frostsnap device can
-still receive one, forwarded by that device as a broadcast, so a signer MUST ignore any of these
-it receives. They are:
+still receive one: the Frostsnap device forwards what it receives with the destinations it came
+with, less its own id, so a message for every device, or for devices further down the chain,
+reaches the signer as it was. A signer MUST ignore any of these it receives, even one for every
+device. They are:
 
 - **Firmware upgrade:** `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`, `PrepareUpgrade2`,
   `EnterUpgradeMode`) and the firmware image that follows;
@@ -346,10 +357,11 @@ Paths below are relative to those crates: `comms::` is `frostsnap_comms` and `co
 
 The app sends `Cancel`, to one signer or to all, when the user cancels keygen, signing, nonce
 generation, address verification, showing or checking a backup, naming a new signer, or an erase
-not yet confirmed, and when the user closes a restoration. Going back from the backup-entry step
-inside a restoration doesn't send it: the signer is asked to enter a backup again when the user
-returns to that step. A signer MUST dismiss whatever it has in progress or on screen when
-`Cancel` comes, and drop its pending name.
+not yet confirmed. During a restoration it sends `Cancel` to all when the user closes the
+restoration's dialog, if a request such as entering a backup is still open. Going back from the
+backup-entry step, or from the restoration to choosing a device, sends nothing: the signer is
+asked to enter a backup again if the user returns to that step. A signer MUST dismiss whatever it
+has in progress or on screen when `Cancel` comes, and drop its pending name.
 
 ### Keygen
 
