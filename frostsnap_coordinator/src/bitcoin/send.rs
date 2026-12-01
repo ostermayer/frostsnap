@@ -2265,6 +2265,27 @@ pub(crate) mod test {
             .expect("and again once it is unfrozen");
     }
 
+    /// Starting to sign is the last step before the device does, and a transaction can be built —
+    /// committed here, or read from a PSBT — before a coin it spends is frozen. So starting asks
+    /// the same question of the finished transaction: which of its coins, if any, is frozen now.
+    #[test]
+    fn a_built_transaction_names_a_coin_frozen_after_it_was_built() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+        let plan = f.plan_from([coin], Some(10_000), 1.0).unwrap();
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        assert_eq!(f.wallet.frozen_input(&template), None);
+
+        f.freeze(coin);
+        assert_eq!(f.wallet.frozen_input(&template), Some(coin));
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .unwrap();
+        assert_eq!(f.wallet.frozen_input(&template), None);
+    }
+
     /// Automatic selection never reaches for a frozen coin, even when it is the only coin that
     /// could pay: the user is told the balance is short rather than having the coin spent.
     #[test]

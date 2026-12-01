@@ -272,14 +272,31 @@ impl Coordinator {
     /// caller still needs this one — the same transaction answers for the review screen and
     /// receives the signatures when they arrive. Nothing here wants ownership; the template is
     /// cloned onto the wire either way.
+    ///
+    /// Refuses to start when the transaction spends a coin of `super_wallet` frozen since the
+    /// transaction was built: once the devices have it, nothing else stands between the freeze
+    /// and a signature. A session already started is not stopped by a later freeze.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
         unsigned_tx: &UnsignedTx,
+        super_wallet: &SuperWallet,
         devices: Vec<DeviceId>,
         sink: StreamSink<SigningState>,
     ) -> Result<()> {
         report_start_failure(sink, |sink| {
+            // The wallet lock is released before `start_signing` takes the coordinator's.
+            let frozen = super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .frozen_input(&unsigned_tx.template_tx);
+            if let Some(outpoint) = frozen {
+                return Err(anyhow!(
+                    "This transaction spends a frozen coin ({outpoint}). Unfreeze it on the \
+                     Coins page to sign it."
+                ));
+            }
             self.0.start_signing(
                 access_structure_ref,
                 devices.into_iter().collect(),

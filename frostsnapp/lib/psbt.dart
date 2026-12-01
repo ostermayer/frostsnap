@@ -100,6 +100,7 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
                   .accessStructureRef(),
               unsignedTx: unsignedTx,
               devices: selectedDevices.toList(),
+              superWallet: wallet.superWallet,
             ),
           ),
         ),

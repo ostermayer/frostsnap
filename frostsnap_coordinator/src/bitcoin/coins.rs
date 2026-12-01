@@ -6,9 +6,9 @@
 //! links them on-chain, irreversibly. So a frozen coin is not spent until the user unfreezes it:
 //! automatic coin selection, the gap-stranded rescue and whole-wallet consolidation all leave it
 //! where it is, a plan that names it is refused, and so is a PSBT that spends it (see
-//! [`CoordSuperWallet::template_from_psbt`]). A signing session already under way when a coin is
-//! frozen is left as it is: its transaction was committed before the freeze, and the user can
-//! cancel it.
+//! [`CoordSuperWallet::template_from_psbt`]) or a built transaction about to start signing (see
+//! [`CoordSuperWallet::frozen_input`]). A signing session already under way when a coin is frozen
+//! is left as it is: the devices have its transaction, and the user can cancel it.
 //!
 //! Freezing is a preference of this app's database and nothing else. It is not part of a key's
 //! backup and is not shared with another coordinator holding the same key: restore the key
@@ -207,18 +207,27 @@ impl CoordSuperWallet {
         master_appkey: MasterAppkey,
     ) -> Result<TransactionTemplate, PsbtValidationError> {
         let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
-        let frozen = template
-            .inputs()
-            .iter()
-            .map(|input| input.outpoint())
-            .find(|outpoint| self.is_frozen(outpoint));
-        match frozen {
+        match self.frozen_input(&template) {
             Some(outpoint) => Err(PsbtValidationError::Other(format!(
                 "This PSBT spends a frozen coin ({outpoint}). Unfreeze it on the Coins page to \
                  sign it."
             ))),
             None => Ok(template),
         }
+    }
+
+    /// The first coin `template` spends that is frozen now, if any.
+    ///
+    /// For a transaction already built — committed by [`Self::commit_send`] or read from a PSBT —
+    /// and about to be signed: it was checked when it was built, but a coin can be frozen between
+    /// building and signing. Every input is checked, for the reason
+    /// [`Self::template_from_psbt`] gives.
+    pub fn frozen_input(&self, template: &TransactionTemplate) -> Option<OutPoint> {
+        template
+            .inputs()
+            .iter()
+            .map(|input| input.outpoint())
+            .find(|outpoint| self.is_frozen(outpoint))
     }
 
     /// Every unspent coin of the key, frozen or not, in the indexer's terms — the one query each
