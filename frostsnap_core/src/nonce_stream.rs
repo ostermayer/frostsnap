@@ -56,9 +56,18 @@ impl NonceStreamSegment {
         changed
     }
 
+    /// Drops the nonces before `index`, so the segment starts at `index` or later.
+    fn drop_before(&mut self, index: u32) {
+        if index > self.index {
+            let to_drop = ((index - self.index) as usize).min(self.nonces.len());
+            self.nonces.drain(..to_drop);
+            self.index = index;
+        }
+    }
+
     fn _extend(
         &self,
-        other: NonceStreamSegment,
+        mut other: NonceStreamSegment,
     ) -> Result<NonceStreamSegment, NonceSegmentIncompatible> {
         let mut curr = self.clone();
         if self.stream_id != other.stream_id {
@@ -67,6 +76,9 @@ impl NonceStreamSegment {
         other
             .index_after_last()
             .ok_or(NonceSegmentIncompatible::Overflows)?;
+        // Never take back the nonces before our index: we've handed them out or used them. A device
+        // whose state was rolled back can offer them again, and signing with them would reuse them.
+        other.drop_before(self.index);
 
         let connect = if other.index > curr.index {
             curr.index + self.nonces.len() as u32 >= other.index
@@ -184,4 +196,71 @@ pub struct CoordNonceStreamState {
     pub stream_id: NonceStreamId,
     pub index: u32,
     pub remaining: u32,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use schnorr_fun::frost::NonceKeyPair;
+
+    /// The public nonce at `index`, different for every index.
+    fn nonce(index: u32) -> binonce::Nonce {
+        let byte = u8::try_from(index + 1).expect("small index");
+        let secret = binonce::SecretNonce::from_bytes([byte; 64]).unwrap();
+        NonceKeyPair::from_secret(secret).public()
+    }
+
+    /// The segment of the `len` nonces from `index`.
+    fn segment((index, len): (u32, u32)) -> NonceStreamSegment {
+        NonceStreamSegment {
+            stream_id: NonceStreamId([1; 16]),
+            nonces: (index..index + len).map(nonce).collect(),
+            index,
+        }
+    }
+
+    /// Extends the segment `curr` with `other`, both given as (start, length), and returns the
+    /// start and length of the result.
+    fn extend(curr: (u32, u32), other: (u32, u32)) -> (u32, u32) {
+        let mut curr = segment(curr);
+        let other = segment(other);
+        curr.check_can_extend(&other).unwrap();
+        curr.extend(other).unwrap();
+        let extended = (curr.index, curr.nonces.len() as u32);
+        assert_eq!(curr, segment(extended), "every nonce is at its own index");
+        extended
+    }
+
+    #[test]
+    fn a_segment_never_takes_back_nonces_before_its_index() {
+        assert_eq!(extend((50, 10), (10, 60)), (50, 20));
+        assert_eq!(extend((50, 10), (10, 50)), (50, 10));
+        assert_eq!(extend((50, 10), (10, 10)), (50, 10));
+    }
+
+    #[test]
+    fn a_used_up_segment_never_takes_back_nonces_before_its_index() {
+        assert_eq!(extend((50, 0), (10, 45)), (50, 5));
+        assert_eq!(extend((50, 0), (10, 10)), (50, 0));
+    }
+
+    #[test]
+    fn a_new_segment_takes_the_nonces_it_is_given() {
+        assert_eq!(extend((0, 0), (0, 10)), (0, 10));
+        assert_eq!(extend((0, 0), (30, 10)), (30, 10));
+    }
+
+    #[test]
+    fn a_segment_is_replenished_from_its_end() {
+        assert_eq!(extend((50, 3), (50, 10)), (50, 10));
+        assert_eq!(extend((50, 3), (53, 10)), (50, 13));
+        assert_eq!(extend((50, 0), (50, 10)), (50, 10));
+    }
+
+    #[test]
+    fn a_segment_behind_the_device_takes_its_nonces() {
+        assert_eq!(extend((10, 10), (15, 10)), (10, 15));
+        assert_eq!(extend((10, 2), (50, 10)), (50, 10));
+        assert_eq!(extend((10, 0), (50, 10)), (50, 10));
+    }
 }
