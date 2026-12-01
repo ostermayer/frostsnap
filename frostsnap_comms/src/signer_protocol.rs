@@ -102,8 +102,9 @@ impl SignerAnnouncement {
 mod test {
     use super::*;
     use crate::{
-        CoordinatorSendBody, CoordinatorSendMessage, DeviceName, DeviceSendBody, DeviceSendMessage,
-        Downstream, ReceiveSerial, Sha256Digest, Upstream, WireDeviceSendBody, BINCODE_CONFIG,
+        CoordinatorSendBody, CoordinatorSendMessage, Destination, DeviceName, DeviceSendBody,
+        DeviceSendMessage, Downstream, NameCommand, ReceiveSerial, Sha256Digest, Upstream,
+        WireDeviceSendBody, BINCODE_CONFIG,
     };
     use bincode::error::DecodeError;
     use frostsnap_core::DeviceId;
@@ -204,6 +205,38 @@ mod test {
 
         assert_eq!(frame(ReceiveSerial::<Downstream>::Conch), [0x02]);
         assert_eq!(frame(ReceiveSerial::<Downstream>::Reset), [0x03]);
+    }
+
+    /// The other frames docs/signer-protocol.md quotes: naming, and cancel.
+    #[test]
+    fn naming_and_cancel_frames() {
+        let id = DeviceId([0x02; 33]);
+        let message = |body: DeviceSendBody| frame(WireDeviceSendBody::from(body));
+        assert_eq!(message(DeviceSendBody::NeedName), [0x07, 0x01, 0x05]);
+        let bob = DeviceName::try_from("Bob").unwrap();
+        assert_eq!(
+            message(DeviceSendBody::SetName { name: bob.clone() }),
+            [0x07, 0x05, 0x03, 0x03, b'B', b'o', b'b']
+        );
+
+        let preview = frame(ReceiveSerial::<Upstream>::Message(
+            CoordinatorSendMessage::to(id, CoordinatorSendBody::Naming(NameCommand::Preview(bob)))
+                .into(),
+        ));
+        let mut expected = vec![0x01, 0x01, 0x01];
+        expected.extend(id.0);
+        // EncapsV0, 6 bytes: Naming, Preview, "Bob"
+        expected.extend([0x05, 0x06, 0x01, 0x00, 0x03, b'B', b'o', b'b']);
+        assert_eq!(preview, expected);
+
+        let cancel_all = frame(ReceiveSerial::<Upstream>::Message(
+            CoordinatorSendMessage {
+                target_destinations: Destination::All,
+                message_body: CoordinatorSendBody::Cancel,
+            }
+            .into(),
+        ));
+        assert_eq!(cancel_all, [0x01, 0x00, 0x03]);
     }
 
     /// `DeviceSendBody` as master (cd9de48) has it, before `AnnounceSigner`. Payloads an older
