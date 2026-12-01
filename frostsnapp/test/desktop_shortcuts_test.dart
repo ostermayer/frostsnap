@@ -261,17 +261,18 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 
-  testWidgets('no shortcuts on a narrow desktop window', (tester) async {
+  testWidgets('a small desktop window keeps its keys and menus', (
+    tester,
+  ) async {
+    // Smaller than the app allows, in case a window manager ignores that.
     await setWindow(tester, const Size(390, 844));
     final menu = NativeMenu(tester);
     final log = CommandLog();
     await tester.pumpWidget(harness(log.commands()));
 
     await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyS);
-    expect(log.counts, isEmpty);
-    // The app keeps its standard menu so it can always be quit.
-    expect(menu.item('Send…'), isNull);
-    expect(menu.item('Frostsnap'), isNotNull);
+    expect(log['send'], 1);
+    expect(menu.item('Send…'), isNotNull);
   }, variant: macOS);
 
   testWidgets('menu items are disabled without a wallet and show their keys', (
@@ -350,12 +351,5 @@ void main() {
     for (final label in ['Undo', 'Redo', 'Cut', 'Copy', 'Paste']) {
       expect(menu.item(label), isNotNull, reason: label);
     }
-  }, variant: macOS);
-
-  testWidgets('narrow macOS windows keep the Edit menu', (tester) async {
-    await setWindow(tester, const Size(390, 844));
-    final menu = NativeMenu(tester);
-    await tester.pumpWidget(harness(CommandLog().commands()));
-    expect(menu.item('Paste'), isNotNull);
   }, variant: macOS);
 }

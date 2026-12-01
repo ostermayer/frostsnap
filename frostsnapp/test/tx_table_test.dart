@@ -1,18 +1,14 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
-import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
-import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/lib.dart';
-import 'package:frostsnap/wallet.dart';
 
 import 'support/fakes.dart';
 
@@ -120,6 +116,18 @@ void main() {
     expect(find.text('Ready to broadcast'), findsOneWidget);
     expect(find.text('1 signature left'), findsOneWidget);
     expect(find.text('Pending'), findsNWidgets(2));
+  });
+
+  test('confirmations count up to six, then read Confirmed', () {
+    String status(int confirmations) => TxTableRow.canonical(
+      FakeTx('tx', delta: 5, confirmations: confirmations),
+      balance: 5,
+    ).status;
+    expect(status(0), 'Pending');
+    expect(status(1), '1 confirmation');
+    expect(status(5), '5 confirmations');
+    expect(status(6), 'Confirmed');
+    expect(status(123456), 'Confirmed');
   });
 
   test('self-transfer shows the fee only', () {
@@ -235,80 +243,6 @@ void main() {
     },
   );
 
-  // At 840 px the permanent drawer leaves about 536 px for the wallet.
-  const narrowestContent = 536.0;
-
-  testWidgets('amounts stay readable at the narrowest desktop width', (
-    tester,
-  ) async {
-    await setWindow(tester, const Size(1280, 800));
-    await tester.pumpWidget(
-      app(
-        Align(
-          alignment: Alignment.topLeft,
-          child: SizedBox(
-            width: narrowestContent,
-            height: 400,
-            child: TxTable(
-              rows: [
-                TxTableRow.canonical(FakeTx('abc', delta: -12345), balance: 5),
-              ],
-              onOpen: (_) {},
-              onCopyTxid: (_) {},
-              onExplore: (_) {},
-            ),
-          ),
-        ),
-      ),
-    );
-    final amounts = find.descendant(
-      of: find.byType(SatoshiText),
-      matching: find.byType(RichText),
-    );
-    expect(amounts, findsNWidgets(2));
-    for (final amount in tester.renderObjectList<RenderParagraph>(amounts)) {
-      // A faded edge means digits were cut off.
-      expect(amount.debugHasOverflowShader, isFalse);
-    }
-  });
-
-  testWidgets('the header fits the narrowest desktop width', (tester) async {
-    await setWindow(tester, const Size(1280, 800));
-    Widget header(double width) => app(
-      Align(
-        alignment: Alignment.topLeft,
-        child: SizedBox(
-          width: width,
-          child: DesktopWalletHeader(
-            name: 'Savings',
-            // The largest balance there can be, with incoming on top.
-            balance: DesktopBalance(
-              txStream: Stream.value(
-                const TxState(
-                  txs: [],
-                  balance: 2099999997690000,
-                  untrustedPendingBalance: 2100000000,
-                ),
-              ),
-            ),
-            outgoing: 1,
-            onMore: () {},
-          ),
-        ),
-      ),
-    );
-
-    await tester.pumpWidget(header(narrowestContent));
-    await tester.pump();
-    expect(tester.takeException(), isNull);
-    // The keys move into the tooltips to make room for the balance.
-    expect(find.text('⌘S'), findsNothing);
-    expect(find.byTooltip('Continue (⌘S)'), findsOneWidget);
-
-    await tester.pumpWidget(header(1000));
-    expect(find.text('⌘S'), findsOneWidget);
-  }, variant: macOS);
-
   testWidgets('header actions show their keys and run the same commands', (
     tester,
   ) async {
@@ -354,39 +288,5 @@ void main() {
       expect(find.text('Send'), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.linux),
-  );
-
-  testWidgets('mobile layout still uses TxList', (tester) async {
-    Widget body() => MaterialApp(
-      home: DesktopLayoutBuilder(
-        desktop: (_) => const Text('TxTable'),
-        mobile: (_) => const Text('TxList'),
-      ),
-    );
-
-    await setWindow(tester, const Size(390, 844));
-    await tester.pumpWidget(body());
-    expect(find.text('TxList'), findsOneWidget);
-
-    await setWindow(tester, const Size(1280, 800));
-    await tester.pumpWidget(body());
-    expect(find.text('TxTable'), findsOneWidget);
-  }, variant: macOS);
-
-  testWidgets(
-    'phones keep TxList at any width',
-    (tester) async {
-      await setWindow(tester, const Size(1280, 800));
-      await tester.pumpWidget(
-        MaterialApp(
-          home: DesktopLayoutBuilder(
-            desktop: (_) => const Text('TxTable'),
-            mobile: (_) => const Text('TxList'),
-          ),
-        ),
-      );
-      expect(find.text('TxList'), findsOneWidget);
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 }

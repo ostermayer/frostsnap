@@ -38,12 +38,8 @@ List<AppMenu> appMenus(TargetPlatform platform) => [
 
 /// The menu bar: native on macOS, a Material row above the window content
 /// elsewhere. Each item invokes the same intent its key does.
-///
-/// With [showAppMenus] off (a narrow window) macOS keeps only its standard
-/// menus, so the app can still be hidden and quit; other platforms show none.
 class AppMenuBar extends StatelessWidget {
   final TargetPlatform platform;
-  final bool showAppMenus;
 
   /// Whether an intent can run now; a disabled item is greyed out.
   final bool Function(Intent intent) isEnabled;
@@ -52,7 +48,6 @@ class AppMenuBar extends StatelessWidget {
   const AppMenuBar({
     super.key,
     required this.platform,
-    required this.showAppMenus,
     required this.isEnabled,
     required this.child,
   });
@@ -63,7 +58,7 @@ class AppMenuBar extends StatelessWidget {
     // wherever keyboard focus happens to be.
     VoidCallback? onSelected(Intent intent) =>
         isEnabled(intent) ? () => Actions.maybeInvoke(context, intent) : null;
-    final menus = showAppMenus ? appMenus(platform) : const <AppMenu>[];
+    final menus = appMenus(platform);
 
     if (platform == TargetPlatform.macOS) {
       return PlatformMenuBar(menus: _macMenus(menus, onSelected), child: child);
@@ -71,23 +66,22 @@ class AppMenuBar extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (menus.isNotEmpty)
-          MenuBar(
-            children: [
-              for (final menu in menus)
-                SubmenuButton(
-                  menuChildren: [
-                    for (final item in menu.items)
-                      MenuItemButton(
-                        shortcut: shortcutFor(item.intent, platform),
-                        onPressed: onSelected(item.intent),
-                        child: Text(item.label),
-                      ),
-                  ],
-                  child: Text(menu.label),
-                ),
-            ],
-          ),
+        MenuBar(
+          children: [
+            for (final menu in menus)
+              SubmenuButton(
+                menuChildren: [
+                  for (final item in menu.items)
+                    MenuItemButton(
+                      shortcut: shortcutFor(item.intent, platform),
+                      onPressed: onSelected(item.intent),
+                      child: Text(item.label),
+                    ),
+                ],
+                child: Text(menu.label),
+              ),
+          ],
+        ),
         Expanded(child: child),
       ],
     );
@@ -179,10 +173,9 @@ class AppMenuBar extends StatelessWidget {
                 ),
             ],
           ),
-          if (showAppMenus)
-            PlatformMenuItemGroup(
-              members: [item('Settings…', const OpenSettingsIntent())],
-            ),
+          PlatformMenuItemGroup(
+            members: [item('Settings…', const OpenSettingsIntent())],
+          ),
           PlatformMenuItemGroup(
             members: [
               for (final type in const [
@@ -214,7 +207,6 @@ class AppMenuBar extends StatelessWidget {
         ),
         if (index == 0) _editMenu(),
       ],
-      if (menus.isEmpty) _editMenu(),
       PlatformMenu(
         label: 'Window',
         menus: [

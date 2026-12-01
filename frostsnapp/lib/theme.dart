@@ -20,6 +20,14 @@ ColorScheme lightColorScheme() =>
 ColorScheme darkColorScheme() =>
     ColorScheme.fromSeed(seedColor: seedColor, brightness: Brightness.dark);
 
+/// The app's theme for [colorScheme], in the app's font.
+ThemeData appTheme(ColorScheme colorScheme) {
+  final baseTheme = ThemeData(useMaterial3: true, colorScheme: colorScheme);
+  return baseTheme.copyWith(
+    textTheme: GoogleFonts.notoSansTextTheme(baseTheme.textTheme),
+  );
+}
+
 ThemeMode themeModeFor(Appearance? chosen, {required bool isDesktop}) =>
     switch (resolveAppearance(chosen, isDesktop: isDesktop)) {
       Appearance.system => ThemeMode.system,

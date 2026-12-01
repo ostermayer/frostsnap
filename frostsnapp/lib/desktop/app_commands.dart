@@ -38,10 +38,7 @@ class AppCommands {
 }
 
 /// Binds the app's keys and menu bar to [commands] in the desktop layout.
-///
-/// On phones it adds nothing. On a narrow desktop window it binds no keys
-/// but keeps the tree the same shape, so resizing never rebuilds [child]
-/// and macOS keeps a menu bar.
+/// On phones it adds nothing.
 class DesktopCommandScope extends StatelessWidget {
   final AppCommands commands;
   final Widget child;
@@ -54,15 +51,13 @@ class DesktopCommandScope extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!isDesktopLayout()) return child;
     final platform = defaultTargetPlatform;
-    if (!isDesktopPlatform(platform)) return child;
-
-    final active = isDesktopLayout(context);
     final route = ModalRoute.of(context);
-    bool canRun(Intent intent) => active && commands[intent] != null;
+    bool canRun(Intent intent) => commands[intent] != null;
 
     return Shortcuts(
-      shortcuts: active ? appShortcuts(platform) : const {},
+      shortcuts: appShortcuts(platform),
       child: Actions(
         actions: {
           for (final (intent, _) in appKeyBindings(platform))
@@ -78,7 +73,6 @@ class DesktopCommandScope extends StatelessWidget {
           skipTraversal: true,
           child: AppMenuBar(
             platform: platform,
-            showAppMenus: active,
             isEnabled: canRun,
             child: child,
           ),

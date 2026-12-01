@@ -218,13 +218,6 @@ class _MyAppState extends State<MyApp> {
     _setColorTheme();
   }
 
-  static ThemeData _themeFor(ColorScheme colorScheme) {
-    final baseTheme = ThemeData(useMaterial3: true, colorScheme: colorScheme);
-    return baseTheme.copyWith(
-      textTheme: GoogleFonts.notoSansTextTheme(baseTheme.textTheme),
-    );
-  }
-
   // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
@@ -246,8 +239,8 @@ class _MyAppState extends State<MyApp> {
             navigatorKey: rootNavKey,
             scaffoldMessengerKey: rootScaffoldMessengerKey,
             title: 'Frostsnap',
-            theme: _themeFor(lightScheme),
-            darkTheme: _themeFor(darkScheme),
+            theme: appTheme(lightScheme),
+            darkTheme: appTheme(darkScheme),
             themeMode: themeModeFor(appearance.data, isDesktop: isDesktop),
             home: widget.startupError == null
                 ? const MyHomePage()

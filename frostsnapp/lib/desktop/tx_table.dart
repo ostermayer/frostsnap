@@ -100,11 +100,14 @@ class TxTableRow {
     return selfTransfer ? 'Self-transfer' : 'Sent';
   }
 
+  /// Counts up to the six confirmations that settle a payment; past that
+  /// the count stops mattering, and the details sheet still has it.
   static String _confirmationsLabel(int confirmations) =>
       switch (confirmations) {
         0 => 'Pending',
         1 => '1 confirmation',
-        final n => '$n confirmations',
+        < 6 => '$confirmations confirmations',
+        _ => 'Confirmed',
       };
 
   static String _signaturesLeftLabel(SigningState signing) {
@@ -184,40 +187,25 @@ class _TxTableState extends State<TxTable> {
           child: const Text('View in block explorer'),
         ),
       ],
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final table = Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const _TxHeaderRow(),
-              const Divider(height: 1),
-              Expanded(
-                child: rows.isEmpty
-                    ? const Center(child: Text('No transactions yet'))
-                    : ListView.builder(
-                        itemCount: rows.length,
-                        itemBuilder: (context, index) => _TxRow(
-                          row: rows[index],
-                          now: now,
-                          onOpen: () => widget.onOpen(rows[index]),
-                          onMenu: (position) => _showMenu(index, position),
-                        ),
-                      ),
-              ),
-            ],
-          );
-          if (constraints.maxWidth >= _minTableWidth) return table;
-          // Too narrow for every amount to show in full: scroll sideways
-          // rather than cut the digits that matter.
-          return SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SizedBox(
-              width: _minTableWidth,
-              height: constraints.maxHeight,
-              child: table,
-            ),
-          );
-        },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const _TxHeaderRow(),
+          const Divider(height: 1),
+          Expanded(
+            child: rows.isEmpty
+                ? const Center(child: Text('No transactions yet'))
+                : ListView.builder(
+                    itemCount: rows.length,
+                    itemBuilder: (context, index) => _TxRow(
+                      row: rows[index],
+                      now: now,
+                      onOpen: () => widget.onOpen(rows[index]),
+                      onMenu: (position) => _showMenu(index, position),
+                    ),
+                  ),
+          ),
+        ],
       ),
     );
   }
@@ -225,14 +213,10 @@ class _TxTableState extends State<TxTable> {
 
 const _rowHeight = 40.0;
 const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
+// Each fits its longest label in full; desktop_window_test.dart checks.
 const _dateWidth = 150.0;
-const _typeWidth = 120.0;
+const _typeWidth = 110.0;
 const _statusWidth = 160.0;
-
-/// Room for a full amount such as "- 0.00 012 345 ₿".
-const _amountMinWidth = 150.0;
-const _minTableWidth =
-    _dateWidth + _typeWidth + _statusWidth + 2 * _amountMinWidth;
 
 /// Lays the five columns out the same way for the header and every row.
 class _Columns extends StatelessWidget {

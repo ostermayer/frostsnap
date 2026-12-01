@@ -127,7 +127,8 @@ class WalletHome extends StatelessWidget {
     );
 
     final mediaSize = MediaQuery.sizeOf(context);
-    final isNarrowDisplay = mediaSize.width < 840;
+    // The desktop layout always keeps the drawer open beside the content.
+    final isNarrowDisplay = !isDesktopLayout() && mediaSize.width < 840;
     final drawer = WalletDrawer(
       scaffoldKey: scaffoldKey,
       isRounded: isNarrowDisplay,
@@ -148,13 +149,9 @@ class WalletHome extends StatelessWidget {
               WalletItemKey item => item.tryWrapInWalletContext(
                 key: Key('wrapped-${item.frostKey.keyId().toHex()}'),
                 context: context,
-                child: DesktopLayoutBuilder(
-                  desktop: (_) => DesktopWalletView(
-                    key: Key(item.frostKey.keyId().toHex()),
-                  ),
-                  mobile: (_) =>
-                      TxList(key: Key(item.frostKey.keyId().toHex())),
-                ),
+                child: isDesktopLayout()
+                    ? DesktopWalletView(key: Key(item.frostKey.keyId().toHex()))
+                    : TxList(key: Key(item.frostKey.keyId().toHex())),
               ),
               WalletItemRestoration item => WalletRecoveryPage(
                 key: Key(item.restorationState.restorationId.toHex()),
@@ -225,7 +222,7 @@ class WalletHome extends StatelessWidget {
             ],
           ),
           // The desktop header carries these actions instead.
-          bottomNavigationBar: MobileOnly(child: bottomBar),
+          bottomNavigationBar: isDesktopLayout() ? null : bottomBar,
         );
       },
     );

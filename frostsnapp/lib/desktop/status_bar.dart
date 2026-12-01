@@ -9,9 +9,6 @@ import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/wallet.dart';
 
 /// The window content, with [statusBar] under it in the desktop layout.
-///
-/// One shape for both layouts, so resizing across the breakpoint never
-/// rebuilds [child].
 class DesktopFrame extends StatelessWidget {
   final Widget statusBar;
   final Widget child;
@@ -19,13 +16,15 @@ class DesktopFrame extends StatelessWidget {
   const DesktopFrame({super.key, required this.statusBar, required this.child});
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Expanded(child: child),
-      if (isDesktopLayout(context)) statusBar,
-    ],
-  );
+  Widget build(BuildContext context) => isDesktopLayout()
+      ? Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: child),
+            statusBar,
+          ],
+        )
+      : child;
 }
 
 /// The status bar's colours: each M3 "on" role clears 4.5:1 on the

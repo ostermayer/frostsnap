@@ -62,41 +62,32 @@ class DesktopWalletHeader extends StatelessWidget {
     required this.onMore,
   });
 
-  /// Below this the key hints move into tooltips, leaving the balance room.
-  static const _compactWidth = 760.0;
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 20, 16, 12),
-      child: LayoutBuilder(
-        builder: (context, constraints) => Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          spacing: 16,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                spacing: 4,
-                children: [
-                  Text(
-                    name,
-                    style: theme.textTheme.titleMedium,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  balance,
-                ],
-              ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        spacing: 16,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 4,
+              children: [
+                Text(
+                  name,
+                  style: theme.textTheme.titleMedium,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                balance,
+              ],
             ),
-            DesktopWalletActions(
-              outgoing: outgoing,
-              onMore: onMore,
-              compact: constraints.maxWidth < _compactWidth,
-            ),
-          ],
-        ),
+          ),
+          DesktopWalletActions(outgoing: outgoing, onMore: onMore),
+        ],
       ),
     );
   }
@@ -109,14 +100,10 @@ class DesktopWalletActions extends StatelessWidget {
   final int outgoing;
   final VoidCallback onMore;
 
-  /// Leave the key hints to the tooltips.
-  final bool compact;
-
   const DesktopWalletActions({
     super.key,
     required this.outgoing,
     required this.onMore,
-    this.compact = false,
   });
 
   @override
@@ -129,7 +116,6 @@ class DesktopWalletActions extends StatelessWidget {
           icon: Icons.south_east,
           label: 'Receive',
           intent: const ReceiveIntent(),
-          showKey: !compact,
         ),
         Badge.count(
           count: outgoing,
@@ -138,7 +124,6 @@ class DesktopWalletActions extends StatelessWidget {
             icon: Icons.north_east,
             label: outgoing > 0 ? 'Continue' : 'Send',
             intent: const SendIntent(),
-            showKey: !compact,
           ),
         ),
         IconButton(
@@ -155,13 +140,11 @@ class _IntentButton extends StatelessWidget {
   final IconData icon;
   final String label;
   final Intent intent;
-  final bool showKey;
 
   const _IntentButton({
     required this.icon,
     required this.label,
     required this.intent,
-    required this.showKey,
   });
 
   @override
@@ -171,27 +154,24 @@ class _IntentButton extends StatelessWidget {
     final keyLabel = key == null
         ? null
         : shortcutLabel(key, defaultTargetPlatform);
-    return Tooltip(
-      message: keyLabel == null ? label : '$label ($keyLabel)',
-      child: FilledButton.tonalIcon(
-        onPressed: () => Actions.maybeInvoke(context, intent),
-        icon: Icon(icon),
-        label: Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 8,
-          children: [
-            Text(label),
-            if (keyLabel != null && showKey)
-              Text(
-                keyLabel,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: theme.colorScheme.onSecondaryContainer.withValues(
-                    alpha: 0.72,
-                  ),
+    return FilledButton.tonalIcon(
+      onPressed: () => Actions.maybeInvoke(context, intent),
+      icon: Icon(icon),
+      label: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 8,
+        children: [
+          Text(label),
+          if (keyLabel != null)
+            Text(
+              keyLabel,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSecondaryContainer.withValues(
+                  alpha: 0.72,
                 ),
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }
@@ -214,15 +194,16 @@ class DesktopBalance extends StatelessWidget {
       builder: (context, snapshot) {
         final txState = snapshot.data;
         final pending = txState?.untrustedPendingBalance ?? 0;
-        // Scaled down rather than cut off when the window is narrow.
+        // The minimum window fits a two-digit bitcoin balance; a larger one
+        // scales down rather than lose digits.
         return FittedBox(
           fit: BoxFit.scaleDown,
           alignment: AlignmentDirectional.centerStart,
-          child: Row(
+          // Pending sits under the balance, as on phones, so the header
+          // needs no more width for it.
+          child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            spacing: 12,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               InkWell(
                 borderRadius: const BorderRadius.all(Radius.circular(8)),
