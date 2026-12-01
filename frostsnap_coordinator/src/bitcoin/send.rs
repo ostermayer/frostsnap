@@ -2165,9 +2165,10 @@ pub(crate) mod test {
         );
     }
 
-    /// A freeze whose write failed is written by the retry. The in-memory set changes whether or
-    /// not the write lands, so a retry that wrote only what memory lacked would report success
-    /// with nothing on disk — and the next launch would spend the coin.
+    /// A freeze whose write failed is written by the retry. The failed attempt changed nothing,
+    /// so the retry is a freeze like any other and must write its row: taken for a repeat with
+    /// nothing to write, it would report success with nothing on disk, and the next launch would
+    /// spend the coin.
     #[test]
     fn a_freeze_whose_write_failed_is_written_by_the_retry() {
         let mut f = Fixture::on_disk();
@@ -2530,11 +2531,13 @@ pub(crate) mod test {
         assert_eq!(template.fee(), Some(fee), "the fee signed is the fee shown");
     }
 
-    /// A fixed amount from a manual choice, right at the change threshold. Change is made only
-    /// when it is worth more than it costs: 430 sats to add the output at 10 sat/vB, and 575 to
-    /// spend it later at the 10 sat/vB long-term rate this fixture's graph implies — 1,005 sats.
-    /// At that figure the remainder goes to the fee instead of into change nobody could spend at
-    /// a profit; one sat more and it comes back as change. Either way only the chosen coin goes.
+    /// A fixed amount from a manual choice, right at the change threshold. The wallet's change
+    /// policy (bdk_coin_select's `min_value_and_waste`) makes change only when, after paying for
+    /// its own output, it would hold more than the output's waste: 430 sats to add the output at
+    /// 10 sat/vB plus 575 to spend it later at the 10 sat/vB long-term rate this fixture's graph
+    /// implies — 1,005 sats. At exactly that figure the remainder goes to the fee; one sat more
+    /// and it comes back as change. This pins the manual path to that policy, not the policy's
+    /// economics. Either way only the chosen coin is spent.
     #[test]
     fn a_manual_send_at_the_change_threshold() {
         const CHANGE_THRESHOLD: u64 = 1_005;
