@@ -101,6 +101,15 @@ class WalletCreateController extends ChangeNotifier {
   final _nameController = TextEditingController();
   String? _nameError;
   late final StreamSubscription _deviceListSub;
+
+  /// Bumped on every step change and on dispose, so a keygen start can tell the
+  /// user has left the threshold step since it began.
+  int _stepEntry = 0;
+
+  /// The last protocol cancel this page started. [startKeygen] waits for it,
+  /// or its Cancel could reach the devices after the name previews and drop
+  /// them again.
+  Future<void> _lastCancel = Future.value();
   late DeviceListState _deviceList;
 
   bool _hasAutoAdvanced = false;
@@ -165,8 +174,8 @@ class WalletCreateController extends ChangeNotifier {
           if (state == null) return const SizedBox();
 
           final sessionHash = state.sessionHash;
-          final n = form.selectedDevices.length;
-          final tOfN = '${form.threshold}-of-$n';
+          final n = state.devices.length;
+          final tOfN = '${state.threshold}-of-$n';
           return Column(
             crossAxisAlignment: CrossAxisAlignment.center,
             spacing: 12,
@@ -281,6 +290,7 @@ class WalletCreateController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _stepEntry++;
     _nameController.dispose();
     _deviceListSub.cancel();
     for (final device in _deviceList.devices) {
@@ -300,8 +310,10 @@ class WalletCreateController extends ChangeNotifier {
   }
 
   void _onCancel() async {
-    await coord.cancelProtocol();
+    await _cancelProtocol();
   }
+
+  Future<void> _cancelProtocol() => _lastCancel = coord.cancelProtocol();
 
   /// Shows an in-app explainer for the security check. Deliberately an
   /// in-app dialog rather than an external link (url_launcher): this screen is
@@ -408,6 +420,58 @@ class WalletCreateController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Starts keygen on the selected devices, first sending each one its name
+  /// again.
+  ///
+  /// A device saves its pending name when keygen finalizes and panics if it
+  /// has none, but any `Cancel` it gets on the way drops that name: going back
+  /// from "Preparing devices", an aborted nonce or firmware-upgrade protocol, a
+  /// cancelled keygen. The form still holds every name, so sending them here,
+  /// queued ahead of the keygen's own messages, covers all of those at once.
+  /// A device without a name would panic the same way, so that stops keygen
+  /// here instead.
+  ///
+  /// Keygen uses the form as it was when this was called, because the page
+  /// stays live while the previews go out.
+  Future<Stream<KeyGenState>> startKeygen() async {
+    final entry = _stepEntry;
+    final threshold = _form.threshold!;
+    final devices = _form.selectedDevices.toList();
+    final names = Map.of(_form.deviceNames);
+    final keyName = _form.name!;
+    final network = _form.network;
+    // Only its order matters here, so a failed cancel doesn't stop keygen.
+    await _lastCancel.catchError((_) {});
+    for (final id in devices) {
+      _requireKeygenCanStart(entry);
+      final name = names[id];
+      if (name != null) await coord.updateNamePreview(id: id, name: name);
+    }
+    _requireKeygenCanStart(entry);
+    return coord.generateNewKey(
+      threshold: threshold,
+      devices: devices,
+      keyName: keyName,
+      network: network,
+    );
+  }
+
+  /// Checked before each preview and again before keygen. Leaving the threshold
+  /// step, closing the page or clearing a name each stop keygen.
+  void _requireKeygenCanStart(int entry) {
+    if (entry != _stepEntry) {
+      throw WalletCreateException('left the threshold step before keygen');
+    }
+    if (!_form.allDevicesNamed) {
+      throw WalletCreateException('every device needs a name before keygen');
+    }
+  }
+
+  void _setStep(WalletCreateStep step) {
+    _step = step;
+    _stepEntry++;
+  }
+
   WalletCreateForm get form => _form;
   WalletCreateStep get step => _step;
   KeyGenState? get keygenState => _keygenState;
@@ -476,6 +540,7 @@ class WalletCreateController extends ChangeNotifier {
     WalletCreateStep.nonceReplenish => false, // Auto-advances, no manual next
     WalletCreateStep.threshold =>
       allWalletDevicesConnected &&
+          _form.allDevicesNamed &&
           _form.threshold != null &&
           _form.threshold! > 0 &&
           _form.threshold! <= _form.selectedDevices.length,
@@ -590,7 +655,7 @@ class WalletCreateController extends ChangeNotifier {
         // the device count below the previously chosen threshold.
         _form.ensureValidThreshold();
       }
-      _step = nextStep;
+      _setStep(nextStep);
       notifyListeners();
     }
   }
@@ -613,7 +678,7 @@ class WalletCreateController extends ChangeNotifier {
       // and shouldn't be re-shown. Clear the stream so it can be re-generated.
       prevStep = WalletCreateStep.devices;
       if (_step == WalletCreateStep.nonceReplenish && _nonceStream != null) {
-        coord.cancelProtocol();
+        _cancelProtocol();
       }
       _nonceStream = null;
       _hasAutoAdvanced = false;
@@ -623,7 +688,7 @@ class WalletCreateController extends ChangeNotifier {
     }
 
     if (prevStep != null) {
-      _step = prevStep;
+      _setStep(prevStep);
       notifyListeners();
     }
   }
@@ -943,23 +1008,27 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
     setState(() => _keygenInFlight = true);
     try {
-      final selectedDevices = form.selectedDevices.toList();
-      final stream = coord
-          .generateNewKey(
-            threshold: form.threshold!,
-            devices: selectedDevices,
-            keyName: form.name!,
-            network: form.network,
-          )
-          .toBehaviorSubject();
-
       // Dismiss any leftover keygen dialog from a previous attempt before
       // spinning up a new one. Awaits the dismissal animation so the new
-      // dialog doesn't stack on top of the old one.
+      // dialog doesn't stack on top of the old one. Done before keygen starts
+      // so a page closed meanwhile never starts one.
       final previous = _controller._keygenController;
       _controller._keygenController = null;
       await previous?.clearAllActionsNeeded();
       previous?.dispose();
+      if (!context.mounted) return;
+
+      final selectedDevices = form.selectedDevices.toList();
+      final Stream<KeyGenState> keygen;
+      try {
+        keygen = await _controller.startKeygen();
+      } catch (e) {
+        if (context.mounted) {
+          showErrorSnackbar(context, 'Failed to start keygen: $e');
+        }
+        return;
+      }
+      final stream = keygen.toBehaviorSubject();
 
       final keygenController = _controller._buildKeygenController(
         context,
@@ -1057,7 +1126,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           Text(
-                                            '${form.threshold}-of-${form.selectedDevices.length}',
+                                            '${state.threshold}-of-${state.devices.length}',
                                             style: theme.textTheme.labelLarge,
                                           ),
                                           Text(
@@ -1174,9 +1243,9 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
   );
 
   void _resetNonceReplenishStep() {
-    coord.cancelProtocol();
+    _controller._cancelProtocol();
     _controller._nonceStream = null;
-    _controller._step = WalletCreateStep.devices;
+    _controller._setStep(WalletCreateStep.devices);
     _controller.notifyListeners();
   }
 
