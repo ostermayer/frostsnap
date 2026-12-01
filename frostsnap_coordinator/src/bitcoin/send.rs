@@ -2251,10 +2251,24 @@ pub(crate) mod test {
             .wallet
             .template_from_psbt(&psbt, f.master_appkey)
             .unwrap_err();
+        // Named by what the coin list shows, value and the ends of the address, since the list
+        // never shows an outpoint.
+        let address = bitcoin::Address::from_script(
+            &crate::bitcoin::peek_spk(f.master_appkey, path),
+            NETWORK,
+        )
+        .unwrap()
+        .to_string();
+        let n = address.len();
         assert_eq!(
             err.to_string(),
             format!(
-                "This PSBT spends a frozen coin ({coin}). Unfreeze it on the Coins page to sign it."
+                "This PSBT spends a frozen coin: 500,000 sats at {} {} … {} {}. Unfreeze it on \
+                 the Coins page to sign it.",
+                &address[..4],
+                &address[4..8],
+                &address[n - 8..n - 4],
+                &address[n - 4..],
             )
         );
 
@@ -2279,12 +2293,55 @@ pub(crate) mod test {
         assert_eq!(f.wallet.frozen_input(&template), None);
 
         f.freeze(coin);
-        assert_eq!(f.wallet.frozen_input(&template), Some(coin));
+        let frozen = f
+            .wallet
+            .frozen_input(&template)
+            .expect("the coin is frozen");
+        assert_eq!(frozen.outpoint, coin);
+        assert_eq!(
+            frozen.shown_as.map(|(value, _)| value),
+            Some(500_000),
+            "named by the wallet's own record of the coin"
+        );
 
         f.wallet
             .set_coin_frozen(f.master_appkey, coin, false)
             .unwrap();
         assert_eq!(f.wallet.frozen_input(&template), None);
+    }
+
+    /// A refusal names the coin the way the coin list does — its value and the two ends of its
+    /// address — because that list is where the user goes to unfreeze it, and it never shows an
+    /// outpoint. Only a coin whose transaction the wallet has lost falls back to its outpoint.
+    #[test]
+    fn a_frozen_coin_is_named_the_way_the_coin_list_shows_it() {
+        use crate::bitcoin::coins::FrozenSpend;
+        let outpoint = OutPoint {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            vout: 1,
+        };
+        let address = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .require_network(NETWORK)
+            .unwrap();
+        let named = |value| FrozenSpend {
+            outpoint,
+            shown_as: Some((value, address.clone())),
+        };
+
+        assert_eq!(
+            named(1_234_567).to_string(),
+            "1,234,567 sats at bc1q w508 … 7kv8 f3t4"
+        );
+        assert_eq!(named(330).to_string(), "330 sats at bc1q w508 … 7kv8 f3t4");
+        assert_eq!(
+            FrozenSpend {
+                outpoint,
+                shown_as: None
+            }
+            .to_string(),
+            outpoint.to_string()
+        );
     }
 
     /// Automatic selection never reaches for a frozen coin, even when it is the only coin that

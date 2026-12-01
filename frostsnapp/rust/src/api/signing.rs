@@ -291,10 +291,15 @@ impl Coordinator {
                 .lock()
                 .unwrap()
                 .frozen_input(&unsigned_tx.template_tx);
-            if let Some(outpoint) = frozen {
+            if let Some(frozen) = frozen {
+                event!(
+                    Level::DEBUG,
+                    outpoint = frozen.outpoint.to_string(),
+                    "refusing to sign a transaction that spends a frozen coin"
+                );
                 return Err(anyhow!(
-                    "This transaction spends a frozen coin ({outpoint}). Unfreeze it on the \
-                     Coins page to sign it."
+                    "This transaction spends a frozen coin: {frozen}. Unfreeze it on the Coins \
+                     page to sign it."
                 ));
             }
             self.0.start_signing(

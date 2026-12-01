@@ -28,7 +28,8 @@ use frostsnap_core::{
     MasterAppkey,
 };
 use rusqlite::params;
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{cmp::Reverse, collections::BTreeSet, fmt};
+use tracing::{event, Level};
 
 /// One unspent coin of a key, described for the coin list.
 #[derive(Clone, Debug)]
@@ -40,6 +41,65 @@ pub struct Coin {
     /// `None` while the coin's transaction is unconfirmed.
     pub confirmation: Option<ConfirmationTime>,
     pub frozen: bool,
+}
+
+/// A frozen coin a transaction would spend, as a refusal names it to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenSpend {
+    pub outpoint: OutPoint,
+    /// The coin's value and address, the two things the coin list shows it by. Taken from the
+    /// wallet's own record of the coin, not from the transaction that claims to spend it. `None`
+    /// only if the wallet no longer has the coin's transaction.
+    pub shown_as: Option<(u64, bitcoin::Address)>,
+}
+
+/// "1,234,567 sats at bc1q w508 … 7kv8 f3t4": the value, and the address shortened as the coin
+/// list shortens it — the user finds the coin on that list to unfreeze it, and the list never
+/// shows an outpoint. A coin the wallet has lost the transaction of is named by its outpoint.
+impl fmt::Display for FrozenSpend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.shown_as {
+            Some((value, address)) => write!(
+                f,
+                "{} sats at {}",
+                group_thousands(*value),
+                short_address(&address.to_string())
+            ),
+            None => write!(f, "{}", self.outpoint),
+        }
+    }
+}
+
+fn group_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The app's `shortAddress`: eight characters from each end, in groups of four.
+fn short_address(address: &str) -> String {
+    const KEEP: usize = 8;
+    let grouped = |part: &str| {
+        part.as_bytes()
+            .chunks(4)
+            .map(|group| String::from_utf8_lossy(group).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if address.len() <= KEEP * 2 {
+        return grouped(address);
+    }
+    format!(
+        "{} … {}",
+        grouped(&address[..KEEP]),
+        grouped(&address[address.len() - KEEP..])
+    )
 }
 
 /// The outpoints the user has frozen.
@@ -208,10 +268,17 @@ impl CoordSuperWallet {
     ) -> Result<TransactionTemplate, PsbtValidationError> {
         let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
         match self.frozen_input(&template) {
-            Some(outpoint) => Err(PsbtValidationError::Other(format!(
-                "This PSBT spends a frozen coin ({outpoint}). Unfreeze it on the Coins page to \
-                 sign it."
-            ))),
+            Some(frozen) => {
+                event!(
+                    Level::DEBUG,
+                    outpoint = frozen.outpoint.to_string(),
+                    "refusing a PSBT that spends a frozen coin"
+                );
+                Err(PsbtValidationError::Other(format!(
+                    "This PSBT spends a frozen coin: {frozen}. Unfreeze it on the Coins page to \
+                     sign it."
+                )))
+            }
             None => Ok(template),
         }
     }
@@ -222,12 +289,17 @@ impl CoordSuperWallet {
     /// and about to be signed: it was checked when it was built, but a coin can be frozen between
     /// building and signing. Every input is checked, for the reason
     /// [`Self::template_from_psbt`] gives.
-    pub fn frozen_input(&self, template: &TransactionTemplate) -> Option<OutPoint> {
-        template
+    pub fn frozen_input(&self, template: &TransactionTemplate) -> Option<FrozenSpend> {
+        let outpoint = template
             .inputs()
             .iter()
             .map(|input| input.outpoint())
-            .find(|outpoint| self.is_frozen(outpoint))
+            .find(|outpoint| self.is_frozen(outpoint))?;
+        let shown_as = self.get_txout(outpoint).and_then(|txout| {
+            let address = bitcoin::Address::from_script(&txout.script_pubkey, self.network).ok()?;
+            Some((txout.value.to_sat(), address))
+        });
+        Some(FrozenSpend { outpoint, shown_as })
     }
 
     /// Every unspent coin of the key, frozen or not, in the indexer's terms — the one query each
