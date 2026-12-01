@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/home_commands.dart';
 import 'package:frostsnap/device_list.dart';
 import 'package:frostsnap/firmware_upgrade_bubble.dart';
@@ -144,7 +146,13 @@ class WalletHome extends StatelessWidget {
               WalletItemKey item => item.tryWrapInWalletContext(
                 key: Key('wrapped-${item.frostKey.keyId().toHex()}'),
                 context: context,
-                child: TxList(key: Key(item.frostKey.keyId().toHex())),
+                child: DesktopLayoutBuilder(
+                  desktop: (_) => DesktopWalletView(
+                    key: Key(item.frostKey.keyId().toHex()),
+                  ),
+                  mobile: (_) =>
+                      TxList(key: Key(item.frostKey.keyId().toHex())),
+                ),
               ),
               WalletItemRestoration item => WalletRecoveryPage(
                 key: Key(item.restorationState.restorationId.toHex()),
@@ -214,7 +222,8 @@ class WalletHome extends StatelessWidget {
               const FirmwareUpgradeBubble(),
             ],
           ),
-          bottomNavigationBar: bottomBar,
+          // The desktop header carries these actions instead.
+          bottomNavigationBar: isDesktopLayout(context) ? null : bottomBar,
         );
       },
     );
@@ -344,7 +353,6 @@ class _TxListState extends State<TxList> {
     final walletCtx = WalletContext.of(context);
     if (walletCtx == null) return SizedBox();
     final settingsCtx = SettingsContext.of(context)!;
-    final fsCtx = FrostsnapContext.of(context)!;
     final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
 
     // TODO: This is a hack to scroll to top every time we switch wallets.
@@ -409,63 +417,15 @@ class _TxListState extends State<TxList> {
                     tx: unbroadcastedTx.tx,
                     now: now,
                   );
-                  final session = unbroadcastedTx.activeSession;
-                  if (session != null) {
-                    final signingState = session.state();
-                    return TxSentOrReceivedTile(
-                      onTap: () => showBottomSheetOrDialog(
-                        context,
-                        title: Text('Transaction Details'),
-                        builder: (context, scrollController) => walletCtx.wrap(
-                          TxDetailsPage(
-                            scrollController: scrollController,
-                            txStates: walletCtx.txStream,
-                            txDetails: txDetails,
-                            psbtMan: fsCtx.psbtManager,
-                            signingParams: RestoreSigning.of(
-                              sessionId: signingState.sessionId,
-                              masterAppkey: walletCtx.masterAppkey,
-                            ),
-                          ),
-                        ),
-                      ),
-                      txDetails: txDetails,
-                      signingState: signingState,
-                    );
-                  } else {
-                    return TxSentOrReceivedTile(
-                      onTap: () => showBottomSheetOrDialog(
-                        context,
-                        title: Text('Transaction Details'),
-                        builder: (context, scrollController) {
-                          // Null only if the session was forgotten between listing this
-                          // tile and tapping it; then there is nothing to broadcast and
-                          // the plain view is the honest screen.
-                          final params = SigningFinished.of(
-                            sessionId: unbroadcastedTx.sessionId,
-                            masterAppkey: walletCtx.masterAppkey,
-                          );
-                          return walletCtx.wrap(
-                            params == null
-                                ? TxDetailsPage(
-                                    scrollController: scrollController,
-                                    txStates: walletCtx.txStream,
-                                    txDetails: txDetails,
-                                    psbtMan: fsCtx.psbtManager,
-                                  )
-                                : TxDetailsPage.needsBroadcast(
-                                    scrollController: scrollController,
-                                    txStates: walletCtx.txStream,
-                                    txDetails: txDetails,
-                                    signingParams: params,
-                                    psbtMan: fsCtx.psbtManager,
-                                  ),
-                          );
-                        },
-                      ),
-                      txDetails: txDetails,
-                    );
-                  }
+                  return TxSentOrReceivedTile(
+                    onTap: () => showUnbroadcastedTxDetails(
+                      context,
+                      walletCtx,
+                      unbroadcastedTx,
+                    ),
+                    txDetails: txDetails,
+                    signingState: unbroadcastedTx.activeSession?.state(),
+                  );
                 });
 
             return SliverVisibility(
@@ -496,18 +456,7 @@ class _TxListState extends State<TxList> {
                   );
                   return TxSentOrReceivedTile(
                     txDetails: txDetails,
-                    onTap: () => showBottomSheetOrDialog(
-                      context,
-                      title: Text('Transaction Details'),
-                      builder: (context, scrollController) => walletCtx.wrap(
-                        TxDetailsPage(
-                          scrollController: scrollController,
-                          txStates: walletCtx.txStream,
-                          txDetails: txDetails,
-                          psbtMan: fsCtx.psbtManager,
-                        ),
-                      ),
-                    ),
+                    onTap: () => showTxDetails(context, walletCtx, txDetails),
                   );
                 },
               );
@@ -788,12 +737,7 @@ class WalletBottomBar extends StatelessWidget {
     );
 
     final moreButton = IconButton(
-      onPressed: () => showBottomSheetOrDialog(
-        context,
-        title: Text('More Actions'),
-        builder: (context, scrollController) =>
-            walletCtx.wrap(WalletMore(scrollController: scrollController)),
-      ),
+      onPressed: () => showWalletMore(context, walletCtx),
       icon: Icon(Icons.more_vert_rounded),
       style: iconButtonStyle,
       tooltip: 'More',
@@ -860,7 +804,30 @@ Future<void> showReceive(BuildContext context, WalletContext walletCtx) async {
   );
 }
 
-Future<void> showTxDetailsDialog(
+/// Opens a transaction from the wallet's history.
+Future<void> showTxDetails(
+  BuildContext context,
+  WalletContext walletCtx,
+  TxDetailsModel txDetails,
+) {
+  final fsCtx = FrostsnapContext.of(context)!;
+  return showBottomSheetOrDialog(
+    context,
+    title: Text('Transaction Details'),
+    builder: (context, scrollController) => walletCtx.wrap(
+      TxDetailsPage(
+        scrollController: scrollController,
+        txStates: walletCtx.txStream,
+        txDetails: txDetails,
+        psbtMan: fsCtx.psbtManager,
+      ),
+    ),
+  );
+}
+
+/// Opens a transaction still being signed, or signed and not yet broadcast,
+/// where the user can carry on.
+Future<void> showUnbroadcastedTxDetails(
   BuildContext context,
   WalletContext walletCtx,
   UnbroadcastedTx unbroadcastedTx,
@@ -943,7 +910,11 @@ Future<void> showPickOutgoingTxDialog(
   }
 
   if (unbroadcastedTxs.length == 1) {
-    await showTxDetailsDialog(context, walletCtx, unbroadcastedTxs.first);
+    await showUnbroadcastedTxDetails(
+      context,
+      walletCtx,
+      unbroadcastedTxs.first,
+    );
     return;
   }
 
@@ -970,7 +941,11 @@ Future<void> showPickOutgoingTxDialog(
                   signingState: uncanonicalTx.activeSession?.state(),
                   onTap: () {
                     Navigator.popUntil(context, (r) => r.isFirst);
-                    showTxDetailsDialog(parentCtx, walletCtx, uncanonicalTx);
+                    showUnbroadcastedTxDetails(
+                      parentCtx,
+                      walletCtx,
+                      uncanonicalTx,
+                    );
                   },
                 );
               },
