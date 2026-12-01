@@ -95,13 +95,6 @@ impl SuperWallet {
             .all_unspent_outpoints(master_appkey, feerate)
     }
 
-    /// How many coins the wallet holds that are not frozen — the "Consolidate (n)" menu action's
-    /// badge and gate.
-    #[frb(sync)]
-    pub fn utxo_count(&self, master_appkey: frostsnap_core::MasterAppkey) -> u32 {
-        self.inner.lock().unwrap().utxo_count(master_appkey) as u32
-    }
-
     /// Turn a plan into a signable transaction — the single point that allocates the change
     /// address. The change index skips every index reserved by an in-flight signing session
     /// (active AND finished-but-unbroadcast, queried live from the coordinator — the wallet
