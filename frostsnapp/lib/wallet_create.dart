@@ -434,6 +434,7 @@ class WalletCreateController extends ChangeNotifier {
     final eligibility = dev.firmwareUpgradeEligibility();
     return eligibility.when(
       upToDate: () => false,
+      notApplicable: () => false,
       canUpgrade: () => true,
       cannotUpgrade: (_) => false,
     );
@@ -443,6 +444,7 @@ class WalletCreateController extends ChangeNotifier {
     final eligibility = dev.firmwareUpgradeEligibility();
     return eligibility.when(
       upToDate: () => false,
+      notApplicable: () => false,
       canUpgrade: () => false,
       cannotUpgrade: (_) => true,
     );
@@ -1528,7 +1530,8 @@ class AddDeviceRow extends StatelessWidget {
     }
 
     return switch (eligibility) {
-      FirmwareUpgradeEligibility_UpToDate() => DeviceArtCard(
+      FirmwareUpgradeEligibility_UpToDate() ||
+      FirmwareUpgradeEligibility_NotApplicable() => DeviceArtCard(
         focusable: false,
         art: art,
         main: nameEditor(context),
