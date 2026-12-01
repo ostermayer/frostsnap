@@ -581,13 +581,8 @@ impl CoordSuperWallet {
                     is_segwit: true,
                 };
                 (candidate.effective_value(FeeRate::from_sat_per_vb(feerate)) > 0.0).then(|| {
-                    let ((_, account_keychain), index) = keychain_indices[position];
                     (
-                        BitcoinBip32Path {
-                            account_keychain,
-                            index: NormalIndex::new(index)
-                                .expect("bdk never derives a hardened index"),
-                        },
+                        bip32_path(keychain_indices[position]),
                         utxos[position].outpoint,
                         candidate.value,
                     )
@@ -2462,6 +2457,108 @@ pub(crate) mod test {
             (100_300 - fee) as i64,
             "the amount field offers what the plan pays"
         );
+    }
+
+    /// The plan is what the user reviews; the committed template is what the device signs. Between
+    /// the two the inputs are looked up again, so the template is checked here directly: exactly
+    /// the chosen coins, each once, paying exactly the fee the plan showed.
+    #[test]
+    fn a_committed_manual_choice_spends_exactly_the_named_coins() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let a = f.fund(1, 60_000, 101);
+        let b = f.fund(2, 50_000, 102);
+
+        let plan = f.plan_from([a, b], Some(20_000), 1.0).unwrap();
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+
+        let spent: Vec<OutPoint> = template
+            .inputs()
+            .iter()
+            .map(|input| input.outpoint())
+            .collect();
+        assert_eq!(spent.len(), 2, "each chosen coin once");
+        assert_eq!(
+            spent.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b])
+        );
+
+        // Two inputs, the recipient and change at 1 sat/vB, priced from the shape alone.
+        let fee = {
+            let candidates = [60_000, 50_000].map(|value| Candidate {
+                input_count: 1,
+                value,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            });
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::from_sat(20_000),
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(1.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 20_000)]),
+                },
+                DrainWeights::TR_KEYSPEND,
+            )
+        };
+        assert_eq!(plan.fee(), fee);
+        assert_eq!(template.fee(), Some(fee), "the fee signed is the fee shown");
+    }
+
+    /// A fixed amount from a manual choice, right at the change threshold. Change is made only
+    /// when it is worth more than it costs: 430 sats to add the output at 10 sat/vB, and 575 to
+    /// spend it later at the 10 sat/vB long-term rate this fixture's graph implies — 1,005 sats.
+    /// At that figure the remainder goes to the fee instead of into change nobody could spend at
+    /// a profit; one sat more and it comes back as change. Either way only the chosen coin goes.
+    #[test]
+    fn a_manual_send_at_the_change_threshold() {
+        const CHANGE_THRESHOLD: u64 = 1_005;
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 100_000, 101);
+
+        // One input, the recipient and a change output at 10 sat/vB.
+        let fee_with_change = {
+            let candidates = [Candidate {
+                input_count: 1,
+                value: 100_000,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            }];
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::ZERO,
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(10.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 0)]),
+                },
+                DrainWeights::TR_KEYSPEND,
+            )
+        };
+
+        // Change here would be exactly the threshold, and the policy wants more than that.
+        let at_threshold = 100_000 - fee_with_change - CHANGE_THRESHOLD;
+        let plan = f.plan_from([coin], Some(at_threshold), 10.0).unwrap();
+        assert_eq!(plan.selected_outpoints().collect::<Vec<_>>(), vec![coin]);
+        assert_eq!(plan.change_value(), None);
+        assert_eq!(
+            plan.fee(),
+            100_000 - at_threshold,
+            "the remainder is absorbed into the fee"
+        );
+
+        let plan = f.plan_from([coin], Some(at_threshold - 1), 10.0).unwrap();
+        assert_eq!(plan.selected_outpoints().collect::<Vec<_>>(), vec![coin]);
+        assert_eq!(plan.change_value(), Some(CHANGE_THRESHOLD + 1));
+        assert_eq!(plan.fee(), fee_with_change);
     }
 
     /// The gap-stranded rescue is something the wallet does on its own initiative, so it rides
