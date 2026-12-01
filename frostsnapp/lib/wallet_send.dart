@@ -31,12 +31,17 @@ const _selectedCoinsGone =
 class WalletSendPage extends StatefulWidget {
   final SuperWallet superWallet;
   final MasterAppkey masterAppkey;
+
+  /// The transaction stream of the wallet [superWallet] and [masterAppkey] name. Passed in beside
+  /// them rather than looked up, so the page cannot follow one wallet while building for another.
+  final Stream<TxState> txStream;
   final double initialFeerate;
   final ScrollController? scrollController;
   const WalletSendPage({
     super.key,
     required this.superWallet,
     required this.masterAppkey,
+    required this.txStream,
     this.initialFeerate = 3.0,
     this.scrollController,
   });
@@ -58,10 +63,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
   late final StreamSubscription<void> _changesSub;
 
   /// A sync can spend a chosen coin while the form is open, which only the wallet's stream
-  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then. Kept
-  /// with the stream it follows, so a different wallet's stream is followed instead.
-  Stream<TxState>? _txStream;
-  StreamSubscription<TxState>? _txSub;
+  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then.
+  late final StreamSubscription<TxState> _txSub;
 
   /// Whether a return to the amount step is already waiting for the frame to end.
   bool _amountReturnPending = false;
@@ -99,6 +102,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     _changesSub = state.changes().watch().listen(
       (_) => mounted ? setState(() {}) : null,
     );
+    _txSub = widget.txStream.listen((_) => mounted ? setState(() {}) : null);
 
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
@@ -149,7 +153,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     amountController.dispose();
     addrController.dispose();
     _changesSub.cancel();
-    _txSub?.cancel();
+    _txSub.cancel();
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
@@ -161,12 +165,6 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!mounted) return;
-    final txStream = WalletContext.of(context)?.txStream;
-    if (txStream != _txStream) {
-      _txSub?.cancel();
-      _txStream = txStream;
-      _txSub = txStream?.listen((_) => mounted ? setState(() {}) : null);
-    }
     if (state.confirmationEstimates() == null) {
       try {
         state.refreshConfirmationEstimates();
