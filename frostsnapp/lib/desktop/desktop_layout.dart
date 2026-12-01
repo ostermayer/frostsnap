@@ -37,3 +37,19 @@ class DesktopLayoutBuilder extends StatelessWidget {
   Widget build(BuildContext context) =>
       isDesktopLayout(context) ? desktop(context) : mobile(context);
 }
+
+/// Shows [child] outside the desktop layout only, but keeps it mounted:
+/// a flow it started holds its context, and widening the window must not
+/// pull that context out from under it.
+class MobileOnly extends StatelessWidget {
+  final Widget child;
+
+  const MobileOnly({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) => Visibility(
+    visible: !isDesktopLayout(context),
+    maintainState: true,
+    child: child,
+  );
+}

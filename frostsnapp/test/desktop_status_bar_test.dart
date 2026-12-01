@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -200,6 +201,44 @@ void main() {
     },
     variant: macOS,
   );
+
+  testWidgets('the phone bottom bar stays mounted while the window is wide', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(390, 844));
+    var mounts = 0;
+    late BuildContext barContext;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          bottomNavigationBar: MobileOnly(
+            child: _MountCounter(
+              onMount: () => mounts++,
+              child: Builder(
+                builder: (context) {
+                  barContext = context;
+                  return const Text('bottom bar');
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('bottom bar'), findsOneWidget);
+
+    // A flow the bar started (a picker, a backup reminder) still holds its
+    // context, so widening the window must not unmount it.
+    await setWindow(tester, const Size(1280, 800));
+    await tester.pumpAndSettle();
+    expect(find.text('bottom bar'), findsNothing);
+    expect(barContext.mounted, isTrue);
+
+    await setWindow(tester, const Size(390, 844));
+    await tester.pumpAndSettle();
+    expect(find.text('bottom bar'), findsOneWidget);
+    expect(mounts, 1);
+  }, variant: macOS);
 }
 
 class _MountCounter extends StatefulWidget {

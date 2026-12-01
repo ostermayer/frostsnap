@@ -225,7 +225,7 @@ class WalletHome extends StatelessWidget {
             ],
           ),
           // The desktop header carries these actions instead.
-          bottomNavigationBar: isDesktopLayout(context) ? null : bottomBar,
+          bottomNavigationBar: MobileOnly(child: bottomBar),
         );
       },
     );
