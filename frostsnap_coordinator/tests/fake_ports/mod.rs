@@ -112,6 +112,11 @@ impl FakePorts {
             .insert(desc.id.clone(), (desc, Arc::new(Mutex::new(state))));
     }
 
+    /// Takes `port` out of the list, as unplugging it would.
+    pub fn unplug(&self, port: &str) {
+        self.ports.lock().unwrap().remove(port);
+    }
+
     /// Has `from` on `port` send `body` next.
     pub fn say(&self, port: &str, from: DeviceId, body: DeviceSendBody) {
         self.state(port).lock().unwrap().push_message(from, body);

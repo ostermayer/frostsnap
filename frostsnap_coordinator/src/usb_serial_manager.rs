@@ -60,6 +60,14 @@ pub struct UsbSerialManager {
     usb_enabled: Arc<AtomicBool>,
     /// What [`Self::chained_signers`] said at the end of the last poll, for [`UsbSender`].
     chained_signers: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Every signer that has sent `AnnounceSigner`, refused or not, and its port. A refused
+    /// signer is still on the wire, so a firmware upgrade has to know about it.
+    signers_seen: HashMap<DeviceId, SeenSigner>,
+}
+
+struct SeenSigner {
+    port: String,
+    announcement: SignerAnnouncement,
 }
 
 pub struct DevicePort {
@@ -121,6 +129,7 @@ impl UsbSerialManager {
             firmware_bin: None,
             usb_enabled: Arc::new(AtomicBool::new(true)),
             chained_signers: Default::default(),
+            signers_seen: Default::default(),
         }
     }
 
@@ -145,6 +154,7 @@ impl UsbSerialManager {
         self.ready.remove(port);
         self.ignored.remove(port);
         self.busy_retry_at.remove(port);
+        self.signers_seen.retain(|_, seen| seen.port != port);
         if let Some(device_ids) = self.reverse_device_ports.remove(port) {
             for device_id in device_ids {
                 if self.device_ports.remove(&device_id).is_some() {
@@ -388,6 +398,9 @@ impl UsbSerialManager {
                                     }
                                 }
                                 DeviceSendBody::DisconnectDownstream => {
+                                    // A v1 signer has no downstream port, so every signer on
+                                    // this port was behind the device that reports it gone.
+                                    self.signers_seen.retain(|_, seen| seen.port != port_name);
                                     if let Some(device_list) =
                                         self.reverse_device_ports.get_mut(&port_name)
                                     {
@@ -470,6 +483,13 @@ impl UsbSerialManager {
                                     })
                                 }
                                 DeviceSendBody::AnnounceSigner(announcement) => {
+                                    self.signers_seen.insert(
+                                        message.from,
+                                        SeenSigner {
+                                            port: port_name.clone(),
+                                            announcement: announcement.clone(),
+                                        },
+                                    );
                                     match announcement_rejection(&announcement) {
                                         None => self.handle_announce(
                                             &port_name,
@@ -634,6 +654,9 @@ impl UsbSerialManager {
         identity: SignerIdentity,
         device_changes: &mut Vec<DeviceChange>,
     ) {
+        if !identity.is_third_party() {
+            self.signers_seen.remove(&from);
+        }
         // A device announces once per handshake, so this is a new connection even under a known
         // id: whatever the old connection proved, this one has to prove again.
         if let Some(old_port) = self.device_ports.insert(
@@ -724,25 +747,34 @@ impl UsbSerialManager {
             .collect()
     }
 
-    /// Names of the third-party signers that share a port with a Frostsnap device. An upgrade
-    /// would stream firmware through the chain to them, so it can't go ahead while they are there.
+    /// Names of the signers, registered or refused, that share a port with a Frostsnap device. An
+    /// upgrade would stream firmware through the chain to them, so it can't go ahead while they
+    /// are there.
     pub fn chained_signers(&self) -> Vec<String> {
         let frostsnap_ports = self.frostsnap_ports();
         let mut chained: Vec<String> = self
-            .device_ports
+            .signers_seen
             .iter()
-            .filter(|(_, device_port)| frostsnap_ports.contains(&device_port.port))
-            .filter_map(|(id, device_port)| match &device_port.identity {
-                SignerIdentity::ThirdParty(announcement) => {
-                    Some(self.device_names.get(id).cloned().unwrap_or_else(|| {
-                        format!("{} {}", announcement.maker, announcement.model)
-                    }))
-                }
-                SignerIdentity::Frostsnap(_) => None,
-            })
+            .filter(|(_, seen)| frostsnap_ports.contains(&seen.port))
+            .map(|(id, seen)| self.signer_label(*id, &seen.announcement))
             .collect();
         chained.sort();
         chained
+    }
+
+    /// What to call a signer to the user: its name once registered, else what it announced if
+    /// that can be shown.
+    fn signer_label(&self, id: DeviceId, announcement: &SignerAnnouncement) -> String {
+        let name = self
+            .registered_devices
+            .contains(&id)
+            .then(|| self.device_names.get(&id))
+            .flatten();
+        match (name, announcement.validate()) {
+            (Some(name), _) => name.clone(),
+            (None, Ok(())) => format!("{} {}", announcement.maker, announcement.model),
+            (None, Err(_)) => "an unsupported signer".to_string(),
+        }
     }
 
     pub fn upgrade_bin(&self) -> Option<ValidatedFirmwareBin> {

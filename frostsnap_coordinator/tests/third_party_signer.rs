@@ -441,3 +441,80 @@ fn upgrade_refuses_when_signer_is_chained() {
     poll(&mut manager);
     assert_eq!(manager.usb_sender().chained_signers(), ["Bob"]);
 }
+
+/// A refused signer behind a Frostsnap device would still be sent the image, and Frostsnap
+/// firmware waits for every downstream device's ready byte, so the upgrade would hang.
+#[test]
+fn a_refused_signer_chained_behind_frostsnap_blocks_the_upgrade() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, unsupported, invalid) = (new_id(), new_id(), new_id());
+    let unreadable = SignerAnnouncement {
+        maker: "".into(),
+        ..acme(SIGNER_PROTOCOL_V1)
+    };
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(unsupported, acme(SignerProtocolVersion(2))),
+            signer(invalid, unreadable),
+        ],
+    );
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+    assert_eq!(manager.identity_for_device(unsupported), None);
+    assert_eq!(
+        manager.usb_sender().chained_signers(),
+        ["Acme S1", "an unsupported signer"]
+    );
+
+    let (_protocol, states) = upgrade(&manager, &[device], &[device], firmware_bin);
+    assert_eq!(states.last().abort.as_deref(), Some(CHAINED));
+    match manager.run_firmware_upgrade() {
+        Ok(_) => panic!("an upgrade must not stream firmware past a refused signer"),
+        Err(e) => assert_eq!(e.to_string(), CHAINED),
+    }
+    assert_eq!(ports.firmware_bytes("chain"), None);
+}
+
+#[test]
+fn a_refused_signer_is_forgotten_when_its_port_goes() {
+    let ports = FakePorts::default();
+    let (device, unsupported) = (new_id(), new_id());
+    let chain = || {
+        vec![
+            frostsnap(device),
+            signer(unsupported, acme(SignerProtocolVersion(2))),
+        ]
+    };
+    ports.plug(frostsnap_port("chain"), chain());
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
+
+    ports.unplug("chain");
+    poll(&mut manager);
+    ports.plug(frostsnap_port("chain"), vec![frostsnap(device)]);
+    poll(&mut manager);
+    assert_eq!(
+        manager
+            .identity_for_device(device)
+            .map(|i| i.is_third_party()),
+        Some(false)
+    );
+    assert!(manager.usb_sender().chained_signers().is_empty());
+
+    // The same again, but the Frostsnap device reports its downstream gone.
+    ports.say(
+        "chain",
+        unsupported,
+        DeviceSendBody::AnnounceSigner(acme(SignerProtocolVersion(2))),
+    );
+    poll(&mut manager);
+    assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
+    ports.say("chain", device, DeviceSendBody::DisconnectDownstream);
+    poll(&mut manager);
+    assert!(manager.usb_sender().chained_signers().is_empty());
+}
