@@ -74,8 +74,8 @@ pub struct UsbSerialManager {
 pub struct DevicePort {
     port: String,
     identity: SignerIdentity,
-    /// Whether the device has sent `SetName` on this connection.
-    named: bool,
+    /// The name the device gave with `SetName` on this connection, if it has.
+    given_name: Option<String>,
 }
 
 /// Whether a port might carry a signer: Frostsnap's USB ids, or a product string that names the
@@ -366,14 +366,18 @@ impl UsbSerialManager {
             if self.registered_devices.contains(device_id) {
                 continue;
             }
-            // A third-party signer is registered only under the name it gives on this
-            // connection. One kept from an earlier connection may be stale: the signer could
-            // have been erased and reset under the same id.
-            if device_port.identity.is_third_party() && !device_port.named {
+            let accepted_name = self.device_names.get(device_id);
+            // A third-party signer is registered only once the app has accepted the name it gave
+            // on this connection. One kept from an earlier connection may be stale: the signer
+            // could have been erased and reset under the same id, or renamed.
+            if device_port.identity.is_third_party()
+                && (device_port.given_name.is_none()
+                    || device_port.given_name.as_ref() != accepted_name)
+            {
                 continue;
             }
 
-            if let Some(device_label) = self.device_names.get(device_id) {
+            if let Some(device_label) = accepted_name {
                 event!(
                     Level::INFO,
                     device_id = device_id.to_string(),
@@ -617,7 +621,7 @@ impl UsbSerialManager {
                                 else {
                                     return;
                                 };
-                                device_port.named = true;
+                                device_port.given_name = Some(name_string.clone());
                                 if existing_name != Some(&name_string) {
                                     device_changes.push(DeviceChange::NameChange {
                                         id: message.from,
@@ -739,7 +743,7 @@ impl UsbSerialManager {
             DevicePort {
                 port: port_name.to_string(),
                 identity: identity.clone(),
-                named: false,
+                given_name: None,
             },
         ) {
             self.reverse_device_ports

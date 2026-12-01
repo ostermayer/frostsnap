@@ -258,6 +258,40 @@ fn a_returning_signer_isnt_registered_under_its_old_name() {
     assert!(registered(&changes, id));
 }
 
+/// A returning signer that gives a new name is registered under that name once the app accepts
+/// it, never under the one kept from before.
+#[test]
+fn a_returning_signer_is_registered_under_its_new_name() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    name_it(&ports, &mut manager, "signer", id, "Bob");
+
+    ports.unplug("signer");
+    poll(&mut manager);
+    let eve = DeviceName::try_from("Eve").unwrap();
+    let renamed = FakeDevice {
+        id,
+        says_first: vec![DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1))],
+        says_after_ack: vec![DeviceSendBody::SetName { name: eve }],
+    };
+    ports.plug(signer_port("signer"), vec![renamed]);
+    let changes = poll(&mut manager);
+    assert!(name_change(&changes, id));
+    assert!(!registered(&changes, id), "{changes:?}");
+
+    manager.accept_device_name(id, "Eve".into());
+    let changes = poll(&mut manager);
+    assert!(changes.iter().any(
+        |c| matches!(c, DeviceChange::Registered { id: r, name } if *r == id && name == "Eve")
+    ));
+}
+
 #[test]
 fn a_returning_signer_that_names_itself_is_registered() {
     let ports = FakePorts::default();
