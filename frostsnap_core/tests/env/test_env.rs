@@ -1,4 +1,4 @@
-use crate::common::{Env, Run, TestDeviceKeyGen, TEST_ENCRYPTION_KEY};
+use crate::common::{Env, RunWith, TestDeviceKeyGen, TestSlot, TEST_ENCRYPTION_KEY};
 use bitcoin::Address;
 use frostsnap_core::coordinator::restoration::RecoverShare;
 use frostsnap_core::device::{self, DeviceToUserMessage};
@@ -46,9 +46,9 @@ pub struct TestEnv {
 }
 
 impl Env for TestEnv {
-    fn user_react_to_coordinator(
+    fn user_react_to_coordinator<S: TestSlot>(
         &mut self,
-        run: &mut Run,
+        run: &mut RunWith<S>,
         message: CoordinatorToUserMessage,
         rng: &mut impl RngCore,
     ) {
@@ -205,9 +205,9 @@ impl Env for TestEnv {
         }
     }
 
-    fn user_react_to_device(
+    fn user_react_to_device<S: TestSlot>(
         &mut self,
-        run: &mut Run,
+        run: &mut RunWith<S>,
         from: DeviceId,
         message: DeviceToUserMessage,
         rng: &mut impl RngCore,

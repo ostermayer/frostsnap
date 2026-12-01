@@ -694,9 +694,9 @@ pub struct ProptestEnv {
 }
 
 impl Env for ProptestEnv {
-    fn user_react_to_coordinator(
+    fn user_react_to_coordinator<S: TestSlot>(
         &mut self,
-        _run: &mut Run,
+        _run: &mut RunWith<S>,
         message: CoordinatorToUserMessage,
         _rng: &mut impl RngCore,
     ) {
@@ -721,9 +721,9 @@ impl Env for ProptestEnv {
         }
     }
 
-    fn user_react_to_device(
+    fn user_react_to_device<S: TestSlot>(
         &mut self,
-        run: &mut Run,
+        run: &mut RunWith<S>,
         from: DeviceId,
         message: DeviceToUserMessage,
         _rng: &mut impl RngCore,

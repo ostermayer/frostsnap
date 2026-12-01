@@ -3,15 +3,13 @@
 //! Each signature share on one binonce is a linear equation in its two secret nonces and the
 //! device's secret share, so three of them give the share away.
 
-use common::{Run, Send, TEST_ENCRYPTION_KEY};
+use common::{Run, TEST_ENCRYPTION_KEY};
 use env::TestEnv;
 use frostsnap_core::device::KeyPurpose;
-use frostsnap_core::message::{signing::CoordinatorSigning, CoordinatorToDeviceMessage};
 use frostsnap_core::nonce_stream::NonceStreamId;
-use frostsnap_core::{DeviceId, SignSessionId, WireSignTask};
+use frostsnap_core::DeviceId;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
-use std::collections::{BTreeMap, BTreeSet};
 
 mod common;
 mod env;
@@ -59,19 +57,14 @@ fn sign_across_a_rollback(
     );
     let device_id = *run.device_set().iter().next().unwrap();
 
-    sign(&mut run, &mut env, &mut rng, "before the snapshot");
+    run.sign_test_message("before the snapshot", &mut env, &mut rng);
     let snapshot = run.device(device_id).nonce_slots().clone();
     for i in 0..signed_after_snapshot {
-        sign(
-            &mut run,
-            &mut env,
-            &mut rng,
-            &format!("lost to the rollback {i}"),
-        );
+        run.sign_test_message(&format!("lost to the rollback {i}"), &mut env, &mut rng);
     }
     if short {
         // The request never reaches the device, so the coordinator can't know if it was used.
-        let session_id = start_sign(&mut run, &mut rng, "lost in transit");
+        let session_id = run.start_sign_test_message("lost in transit", &mut rng);
         let _lost = run
             .coordinator
             .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
@@ -87,63 +80,8 @@ fn sign_across_a_rollback(
     run.extend(reconnect);
     run.run_until_finished(&mut env, &mut rng).unwrap();
 
-    let after = sign(&mut run, &mut env, &mut rng, "after the rollback");
+    let after = run.sign_test_message("after the rollback", &mut env, &mut rng);
     assert!(env.signatures.contains_key(&after), "signing still works");
 
-    nonces_asked_in_more_than_one_session(&run)
-}
-
-fn start_sign(run: &mut Run, rng: &mut ChaCha20Rng, message: &str) -> SignSessionId {
-    let access_structure_ref = run
-        .coordinator
-        .iter_access_structures()
-        .next()
-        .unwrap()
-        .access_structure_ref();
-    let task = WireSignTask::Test {
-        message: message.into(),
-    };
-    run.coordinator
-        .start_sign(access_structure_ref, task, &run.device_set(), rng)
-        .unwrap()
-}
-
-fn sign(run: &mut Run, env: &mut TestEnv, rng: &mut ChaCha20Rng, message: &str) -> SignSessionId {
-    let session_id = start_sign(run, rng, message);
-    for device_id in run.device_set() {
-        let sign_req =
-            run.coordinator
-                .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
-        run.extend(sign_req);
-    }
-    run.run_until_finished(env, rng).unwrap();
-    session_id
-}
-
-fn nonces_asked_in_more_than_one_session(run: &Run) -> Vec<(DeviceId, NonceStreamId, u32)> {
-    let mut sessions_by_nonce = BTreeMap::<_, BTreeSet<SignSessionId>>::new();
-    for send in &run.transcript {
-        let Send::CoordinatorToDevice {
-            destinations,
-            message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::RequestSign(request)),
-        } = send
-        else {
-            continue;
-        };
-        let nonces = request.device_sign_req.nonces;
-        let n_nonces = request.group_sign_req.n_signatures() as u32;
-        for &device_id in destinations {
-            for index in nonces.index..nonces.index + n_nonces {
-                sessions_by_nonce
-                    .entry((device_id, nonces.stream_id, index))
-                    .or_default()
-                    .insert(request.group_sign_req.session_id());
-            }
-        }
-    }
-    sessions_by_nonce
-        .into_iter()
-        .filter(|(_, sessions)| sessions.len() > 1)
-        .map(|(nonce, _)| nonce)
-        .collect()
+    run.nonces_asked_in_more_than_one_session()
 }

@@ -1,6 +1,9 @@
 use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
 use frostsnap_core::device::{DevicePrf, DeviceToUserMessage, KeyPurpose};
-use frostsnap_core::message::{CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage};
+use frostsnap_core::message::{
+    signing::CoordinatorSigning, CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage,
+};
+use frostsnap_core::nonce_stream::NonceStreamId;
 use frostsnap_core::{
     coordinator::{
         keys::KeyMutation, restoration::RestorationMutation, signing::SigningMutation, BeginKeygen,
@@ -8,9 +11,11 @@ use frostsnap_core::{
         FrostCoordinator, Mutation, StagedMutation,
     },
     device::FrostSigner,
-    DeviceId, MessageResult, SymmetricKey,
+    device_nonces::{AbSlots, MemoryNonceSlot, NonceStreamSlot},
+    DeviceId, MessageResult, SignSessionId, SymmetricKey, WireSignTask,
 };
 use rand::RngCore;
+use schnorr_fun::fun::{KeyPair, Scalar};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const TEST_ENCRYPTION_KEY: SymmetricKey = SymmetricKey([42u8; 32]);
@@ -87,11 +92,16 @@ impl DevicePrf for TestDeviceKeyGen {
     }
 }
 
+/// A nonce slot a test device can keep its nonces in.
+pub trait TestSlot: NonceStreamSlot + Clone + PartialEq + core::fmt::Debug + Default {}
+
+impl<T: NonceStreamSlot + Clone + PartialEq + core::fmt::Debug + Default> TestSlot for T {}
+
 #[allow(unused)]
 pub trait Env {
-    fn user_react_to_coordinator(
+    fn user_react_to_coordinator<S: TestSlot>(
         &mut self,
-        run: &mut Run,
+        run: &mut RunWith<S>,
         message: CoordinatorToUserMessage,
         rng: &mut impl RngCore,
     ) {
@@ -113,9 +123,9 @@ pub trait Env {
             _ => { /* nothing needs doing */ }
         }
     }
-    fn user_react_to_device(
+    fn user_react_to_device<S: TestSlot>(
         &mut self,
-        run: &mut Run,
+        run: &mut RunWith<S>,
         from: DeviceId,
         message: DeviceToUserMessage,
         rng: &mut impl RngCore,
@@ -158,18 +168,22 @@ pub trait Env {
     }
 }
 
+/// A run whose devices keep their nonces in slots of type `S`.
 #[derive(Clone)]
-pub struct Run {
+pub struct RunWith<S: TestSlot> {
     pub coordinator: FrostCoordinator,
-    pub devices: BTreeMap<DeviceId, FrostSigner>,
+    pub devices: BTreeMap<DeviceId, FrostSigner<S>>,
     pub message_queue: VecDeque<Send>,
     pub transcript: Vec<Send>,
     pub start_coordinator: FrostCoordinator,
     pub coordinator_log: Vec<StagedMutation>,
-    pub start_devices: BTreeMap<DeviceId, FrostSigner>,
+    pub start_devices: BTreeMap<DeviceId, FrostSigner<S>>,
 }
 
-impl core::fmt::Debug for Run {
+#[allow(unused)]
+pub type Run = RunWith<MemoryNonceSlot>;
+
+impl<S: TestSlot> core::fmt::Debug for RunWith<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Run")
             .field("coordinator", &"..")
@@ -183,7 +197,7 @@ impl core::fmt::Debug for Run {
     }
 }
 
-impl Run {
+impl<S: TestSlot> RunWith<S> {
     pub fn generate_with_nonce_slots_and_batch_size(
         n_devices: usize,
         rng: &mut impl rand_core::RngCore,
@@ -196,16 +210,23 @@ impl Run {
             coordinator,
             (0..n_devices)
                 .map(|_| {
-                    let mut signer = FrostSigner::new_random_with_nonce_batch_size(
-                        rng,
-                        nonce_slots,
-                        nonce_batch_size,
-                    );
-                    signer.keygen_fingerprint = TEST_FINGERPRINT;
+                    let signer = Self::new_signer(rng, nonce_slots, nonce_batch_size);
                     (signer.device_id(), signer)
                 })
                 .collect(),
         )
+    }
+
+    fn new_signer(
+        rng: &mut impl rand_core::RngCore,
+        nonce_slots: usize,
+        nonce_batch_size: u32,
+    ) -> FrostSigner<S> {
+        let slots = (0..nonce_slots).map(|_| S::default()).collect();
+        let mut signer = FrostSigner::new(KeyPair::new(Scalar::random(rng)), AbSlots::new(slots));
+        signer.nonce_batch_size = nonce_batch_size;
+        signer.keygen_fingerprint = TEST_FINGERPRINT;
+        signer
     }
 
     pub fn generate(n_devices: usize, rng: &mut impl rand_core::RngCore) -> Self {
@@ -278,7 +299,7 @@ impl Run {
         run
     }
 
-    pub fn new(coordinator: FrostCoordinator, devices: BTreeMap<DeviceId, FrostSigner>) -> Self {
+    pub fn new(coordinator: FrostCoordinator, devices: BTreeMap<DeviceId, FrostSigner<S>>) -> Self {
         Self {
             start_coordinator: coordinator.clone(),
             coordinator_log: Default::default(),
@@ -301,8 +322,7 @@ impl Run {
 
     #[allow(unused)]
     pub fn new_device(&mut self, rng: &mut impl rand_core::RngCore) -> DeviceId {
-        let mut signer = FrostSigner::new_random_with_nonce_batch_size(rng, 8, 10);
-        signer.keygen_fingerprint = TEST_FINGERPRINT;
+        let signer = Self::new_signer(rng, 8, 10);
         let device_id = signer.device_id();
         self.devices.insert(device_id, signer.clone());
         self.start_devices.insert(device_id, signer);
@@ -340,7 +360,7 @@ impl Run {
             .extend(iter.into_iter().map(|v| Send::device_send(from, v)))
     }
 
-    pub fn device(&mut self, id: DeviceId) -> &mut FrostSigner {
+    pub fn device(&mut self, id: DeviceId) -> &mut FrostSigner<S> {
         self.devices.get_mut(&id).unwrap()
     }
 
@@ -348,7 +368,7 @@ impl Run {
         &mut self,
         env: &mut E,
         rng: &mut impl rand_core::RngCore,
-        mut until: impl FnMut(&mut Run) -> bool,
+        mut until: impl FnMut(&mut Self) -> bool,
     ) -> MessageResult<()> {
         while !until(self) {
             let to_send = match self.message_queue.pop_front() {
@@ -407,6 +427,90 @@ impl Run {
     pub fn restart_coordinator(&mut self) {
         self.check_mutations();
         self.coordinator = self.replayed_coordinator();
+    }
+
+    /// Starts signing `message` as a test task with every device, on the first access structure.
+    #[allow(unused)]
+    pub fn start_sign_test_message(
+        &mut self,
+        message: &str,
+        rng: &mut impl rand_core::RngCore,
+    ) -> SignSessionId {
+        let access_structure_ref = self
+            .coordinator
+            .iter_access_structures()
+            .next()
+            .unwrap()
+            .access_structure_ref();
+        let task = WireSignTask::Test {
+            message: message.into(),
+        };
+        let devices = self.device_set();
+        self.coordinator
+            .start_sign(access_structure_ref, task, &devices, rng)
+            .unwrap()
+    }
+
+    /// Signs `message` as a test task with every device.
+    #[allow(unused)]
+    pub fn sign_test_message(
+        &mut self,
+        message: &str,
+        env: &mut impl Env,
+        rng: &mut impl rand_core::RngCore,
+    ) -> SignSessionId {
+        let session_id = self.start_sign_test_message(message, rng);
+        for device_id in self.device_set() {
+            let sign_req =
+                self.coordinator
+                    .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+            self.extend(sign_req);
+        }
+        self.run_until_finished(env, rng).unwrap();
+        session_id
+    }
+
+    /// Every nonce the coordinator has asked a device to sign with, in the order it asked, with the
+    /// session that asked for it.
+    #[allow(unused)]
+    pub fn nonces_asked(&self) -> Vec<(DeviceId, NonceStreamId, u32, SignSessionId)> {
+        let mut asked = vec![];
+        for send in &self.transcript {
+            let Send::CoordinatorToDevice {
+                destinations,
+                message:
+                    CoordinatorToDeviceMessage::Signing(CoordinatorSigning::RequestSign(request)),
+            } = send
+            else {
+                continue;
+            };
+            let nonces = request.device_sign_req.nonces;
+            let n_nonces = request.group_sign_req.n_signatures() as u32;
+            let session_id = request.group_sign_req.session_id();
+            for &device_id in destinations {
+                for index in nonces.index..nonces.index + n_nonces {
+                    asked.push((device_id, nonces.stream_id, index, session_id));
+                }
+            }
+        }
+        asked
+    }
+
+    /// Every nonce the coordinator has asked a device to sign with in more than one session.
+    #[allow(unused)]
+    pub fn nonces_asked_in_more_than_one_session(&self) -> Vec<(DeviceId, NonceStreamId, u32)> {
+        let mut sessions_by_nonce = BTreeMap::<_, BTreeSet<SignSessionId>>::new();
+        for (device_id, stream_id, index, session_id) in self.nonces_asked() {
+            sessions_by_nonce
+                .entry((device_id, stream_id, index))
+                .or_default()
+                .insert(session_id);
+        }
+        sessions_by_nonce
+            .into_iter()
+            .filter(|(_, sessions)| sessions.len() > 1)
+            .map(|(nonce, _)| nonce)
+            .collect()
     }
 
     pub fn check_mutations(&mut self) {
@@ -469,7 +573,7 @@ impl Run {
     }
 }
 
-impl Drop for Run {
+impl<S: TestSlot> Drop for RunWith<S> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             self.check_mutations();
