@@ -4,7 +4,9 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
+import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_coins.dart';
+import 'package:google_fonts/google_fonts.dart';
 
 /// Stands in for the bridge's opaque outpoint, which only Rust can make. The app keys coins by
 /// `toString`, so that is all a fake needs.
@@ -97,6 +99,11 @@ Finder _checkboxOf(String key) =>
     find.descendant(of: _rowOf(key), matching: find.byType(Checkbox));
 
 void main() {
+  setUpAll(() {
+    // The fonts the app ships, from its own assets, so widths are the ones a phone lays out.
+    GoogleFonts.config.allowRuntimeFetching = false;
+  });
+
   group('CoinTile', () {
     testWidgets('names the keychain and how settled the coin is', (
       tester,
@@ -197,6 +204,55 @@ void main() {
       await tester.tap(find.text('Automatic'));
       await tester.pumpAndSettle();
       expect(result(), isEmpty);
+    });
+
+    testWidgets('its footer fits a 320-wide phone with ten coins chosen', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.runAsync(
+        () => GoogleFonts.pendingFonts([
+          GoogleFonts.notoSansMono(),
+          GoogleFonts.notoSansTextTheme(),
+        ]),
+      );
+      final coins = [
+        for (var i = 0; i < 10; i++) _coin('c$i', value: 123456789),
+      ];
+
+      // Opened the way the send flow opens it: a bottom sheet at this width.
+      await tester.pumpWidget(
+        SettingsContext(
+          settings: _FakeSettings(),
+          child: MaterialApp(
+            theme: ThemeData(textTheme: GoogleFonts.notoSansTextTheme()),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showBottomSheetOrDialog<List<Coin>>(
+                    context,
+                    title: const Text('Choose coins'),
+                    builder: (context, scrollController) => CoinPicker(
+                      coins: coins,
+                      initiallySelected: coins.map(coinKey).toSet(),
+                      tipHeight: 105,
+                      scrollController: scrollController,
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Use 10 coins'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'nothing overflows');
     });
 
     testWidgets('with nothing checked there is nothing to use', (tester) async {

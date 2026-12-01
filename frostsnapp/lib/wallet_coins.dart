@@ -371,43 +371,56 @@ class _CoinPickerState extends State<CoinPicker> {
       ],
     );
 
+    final summary = chosen.isEmpty
+        ? Text('None selected', style: theme.textTheme.labelLarge)
+        : Row(
+            spacing: 4,
+            children: [
+              Text(
+                '${chosen.length} selected ·',
+                style: theme.textTheme.labelLarge,
+              ),
+              Flexible(
+                child: SatoshiText(
+                  value: total,
+                  hideLeadingWhitespace: true,
+                  align: TextAlign.start,
+                  style: theme.textTheme.labelLarge,
+                ),
+              ),
+            ],
+          );
+
+    // The summary takes its own line so the buttons never squeeze it, and the buttons stack
+    // when even a line of their own is too narrow for them.
     final actions = BottomActionBar(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 8,
         children: [
-          Expanded(
-            child: chosen.isEmpty
-                ? Text('None selected', style: theme.textTheme.labelLarge)
-                : Row(
-                    spacing: 4,
-                    children: [
-                      Text(
-                        '${chosen.length} selected ·',
-                        style: theme.textTheme.labelLarge,
-                      ),
-                      Flexible(
-                        child: SatoshiText(
-                          value: total,
-                          hideLeadingWhitespace: true,
-                          align: TextAlign.start,
-                          style: theme.textTheme.labelLarge,
-                        ),
-                      ),
-                    ],
-                  ),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, <Coin>[]),
-            child: const Text('Automatic'),
-          ),
-          FilledButton(
-            onPressed: chosen.isEmpty
-                ? null
-                : () => Navigator.pop(context, chosen),
-            child: Text(
-              chosen.length == 1 ? 'Use 1 coin' : 'Use ${chosen.length} coins',
-            ),
+          summary,
+          OverflowBar(
+            alignment: MainAxisAlignment.end,
+            overflowAlignment: OverflowBarAlignment.end,
+            spacing: 8,
+            overflowSpacing: 8,
+            children: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, <Coin>[]),
+                child: const Text('Automatic'),
+              ),
+              FilledButton(
+                onPressed: chosen.isEmpty
+                    ? null
+                    : () => Navigator.pop(context, chosen),
+                child: Text(
+                  chosen.length == 1
+                      ? 'Use 1 coin'
+                      : 'Use ${chosen.length} coins',
+                ),
+              ),
+            ],
           ),
         ],
       ),
