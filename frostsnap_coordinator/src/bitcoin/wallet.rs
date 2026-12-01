@@ -316,6 +316,18 @@ impl CoordSuperWallet {
             .index
             .next_index(keychain)
             .expect("keychain exists");
+        // Receive hands out the next unrevealed address. Change first reuses a revealed one
+        // nothing paid, as `send` does (setting aside change an unsigned send has claimed).
+        let next = if account_keychain == BitcoinAccountKeychain::internal() {
+            self.tx_graph
+                .index
+                .unused_keychain_spks(keychain)
+                .map(|(index, _)| index)
+                .next()
+                .unwrap_or(next_index)
+        } else {
+            next_index
+        };
 
         let mut tx_counts = HashMap::<u32, u32>::new();
         for canonical_tx in self.tx_graph.graph().list_canonical_txs(
@@ -368,7 +380,7 @@ impl CoordSuperWallet {
                     used: info.used,
                     tx_count: tx_counts.get(&index).copied().unwrap_or(0),
                     balance: balances.get(&index).copied().unwrap_or(0),
-                    is_next: index == next_index,
+                    is_next: index == next,
                 }
             })
             .collect()
@@ -892,6 +904,21 @@ mod address_rows_test {
 
         let receive = rows(&mut fixture, BitcoinAccountKeychain::external());
         assert_eq!(receive[0].balance, 50_000, "a frozen coin is still owned");
+    }
+
+    #[test]
+    fn address_rows_mark_the_change_address_a_send_would_use() {
+        let mut fixture = Fixture::new();
+        // Change landed on #1, so #0 is revealed but unused: a send reuses it before #2.
+        fixture.fund_keychain(BitcoinAccountKeychain::internal(), 1, 5_000, 1);
+        let change = rows(&mut fixture, BitcoinAccountKeychain::internal());
+        assert_eq!(
+            change
+                .iter()
+                .map(|row| (row.index, row.is_next))
+                .collect::<Vec<_>>(),
+            [(0, true), (1, false), (2, false)]
+        );
     }
 
     #[test]
