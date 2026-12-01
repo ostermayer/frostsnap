@@ -271,5 +271,23 @@ void main() {
       expect(reported, isEmpty);
       expect(form.amountType, isNull);
     });
+
+    test('a field error after a re-submit keeps the amount step closed', () {
+      submit(_addressA);
+      amount.textEditingController.text = '5000';
+      amount.nextUnit();
+      amount.textEditingController.text = '0.000200001';
+
+      submit(_addressA);
+
+      expect(
+        canConfirmAmount(
+          formAmount: form.sats,
+          isSendMax: form.isSendMaxOn,
+          fieldError: amount.error,
+        ),
+        isFalse,
+      );
+    });
   });
 }

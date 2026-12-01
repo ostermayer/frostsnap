@@ -16,6 +16,7 @@ import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_send_amount.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_send_feerate_picker.dart';
 import 'package:frostsnap/wallet_send_recipient.dart';
@@ -393,101 +394,10 @@ class _WalletSendPageState extends State<WalletSendPage> {
       ),
     );
 
-    final availableAmount = state.availableAmount(recipient: 0);
-
-    int? amount;
-    Widget amountDisplay(int sats) {
-      return switch (amountController.unit) {
-        AmountUnit.satoshi => Text('$sats sat'),
-        AmountUnit.bitcoin => SatoshiText(
-          value: sats,
-          hideLeadingWhitespace: true,
-        ),
-      };
-    }
-
-    Widget? amountErr;
-    try {
-      amount = state.amount(recipient: 0);
-    } on AmountError catch (e) {
-      amountErr = switch (e) {
-        AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
-        AmountError_UnspecifiedAmount() => null,
-        AmountError_NoAmountAvailable() => Text('No balance available.'),
-        AmountError_TargetExceedsAvailable(:final target, :final available) =>
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('Exceeds max by '),
-              amountDisplay(target - available),
-            ],
-          ),
-        AmountError_UnspecifiedAddress() => Text('No recipient address.'),
-        AmountError_AmountBelowDust(:final minNonDust) => Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('Minimum amount is '),
-            amountDisplay(minNonDust.toInt()),
-          ],
-        ),
-      };
-    }
-
-    final amountInputCard = Card.outlined(
-      color: cardColor,
-      shape: cardShape(context),
-      margin: EdgeInsets.all(0.0),
-      child: Padding(
-        padding: EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 12.0,
-          children: [
-            if (!state.isSendMax(recipient: 0))
-              AmountInput(
-                model: amountController,
-                onSubmitted: (_) => amountDone(context),
-                decoration: InputDecoration(
-                  filled: false,
-                  errorMaxLines: 2,
-                  hintText: 'Amount',
-                  error: amountErr,
-                ),
-              ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                TextButton.icon(
-                  onPressed: (availableAmount ?? 0) == 0
-                      ? null
-                      : () => state.toggleSendMax(
-                          recipient: 0,
-                          fallbackAmount: amountController.amount,
-                        ),
-                  label: Row(
-                    spacing: 4.0,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('Send Max'),
-                      SatoshiText(value: availableAmount),
-                    ],
-                  ),
-                  icon: Icon(
-                    (state.recipient(recipient: 0)?.amount?.isSendMax() ??
-                            false)
-                        ? Icons.check_box
-                        : Icons.check_box_outline_blank,
-                  ),
-                ),
-                IconButton.filled(
-                  onPressed: amount == null ? null : () => amountDone(context),
-                  icon: Icon(Icons.done),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
+    final amountInputCard = SendAmountCard(
+      form: state,
+      amount: amountController,
+      onConfirm: () => amountDone(context),
     );
 
     final signersInputCard = Card.outlined(
