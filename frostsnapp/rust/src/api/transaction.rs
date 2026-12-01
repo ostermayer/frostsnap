@@ -1,8 +1,9 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
-use bitcoin::Address;
+use bitcoin::{Address, OutPoint};
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::send::{CoinChoice, UnspendableCoin};
 use frostsnap_core::{AccessStructureId, MasterAppkey};
 
 use crate::api::bitcoin::BitcoinNetworkExt;
@@ -122,6 +123,8 @@ pub(crate) struct BuildTxInner {
     pub(crate) recipients: Vec<Recipient>,
     /// The selected access structure.
     pub(crate) access_id: Option<AccessStructureId>,
+    /// Which coins the send spends.
+    pub(crate) coins: CoinChoice,
 }
 
 impl BuildTxInner {
@@ -146,18 +149,21 @@ impl BuildTxInner {
         master_appkey: MasterAppkey,
         recipient: u32,
     ) -> Option<u64> {
-        Some(
-            super_wallet.calculate_available(
+        let feerate = self.feerate()?;
+        let available = super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .calculate_avaliable_value(
                 master_appkey,
                 self.recipients
                     .iter()
                     .skip(recipient.saturating_sub(1) as usize)
-                    .filter_map(|r| r.address.clone())
-                    .map(RustAutoOpaque::new)
-                    .collect(),
-                self.feerate()?,
-            ),
-        )
+                    .filter_map(|r| r.address.clone()),
+                feerate,
+                &self.coins,
+            );
+        Some(available.max(0) as u64)
     }
 }
 
@@ -333,12 +339,76 @@ impl BuildTxState {
         }
     }
 
+    /// The coins this send is limited to, or `None` when the wallet chooses.
+    #[frb(sync)]
+    pub fn selected_coins(&self) -> Option<Vec<OutPoint>> {
+        match &self.inner.read().unwrap().coins {
+            CoinChoice::Automatic => None,
+            CoinChoice::Manual(outpoints) => Some(outpoints.iter().copied().collect()),
+        }
+    }
+
+    /// Spend exactly `outpoints` — every one of them, and no other coin. An empty list hands the
+    /// choice back to the wallet: spending nothing is not a send, and leaving the form holding a
+    /// choice it can never plan would only fail later and less clearly.
+    ///
+    /// Shared handles rather than owned outpoints, so the caller's coins survive the call: the
+    /// bridge moves an owned opaque argument out of Dart.
+    #[frb(sync)]
+    pub fn set_selected_coins(&self, outpoints: Vec<RustAutoOpaque<OutPoint>>) {
+        self.set_coins(if outpoints.is_empty() {
+            CoinChoice::Automatic
+        } else {
+            CoinChoice::Manual(
+                outpoints
+                    .iter()
+                    .map(|outpoint| *outpoint.blocking_read())
+                    .collect(),
+            )
+        });
+    }
+
+    /// Let the wallet choose which coins the send spends.
+    #[frb(sync)]
+    pub fn use_automatic_coins(&self) {
+        self.set_coins(CoinChoice::Automatic);
+    }
+
+    fn set_coins(&self, coins: CoinChoice) {
+        let mut inner = self.inner.write().unwrap();
+        if inner.coins != coins {
+            inner.coins = coins;
+            self._trigger_changed();
+        }
+    }
+
+    /// Whether a coin this send is limited to can no longer be spent: spent since it was chosen,
+    /// or frozen. Always false when the wallet chooses.
+    ///
+    /// Asked while the form is still open. The spendable figure quietly skips such a coin, so
+    /// without this the amount step would blame the amount — "exceeds the selected coins" — for
+    /// what is really a coin gone missing.
+    #[frb(sync)]
+    pub fn selected_coins_unavailable(&self) -> bool {
+        let coins = self.inner.read().unwrap().coins.clone();
+        // Nothing to check when the wallet chooses, and no reason to wait on its lock to say so.
+        if coins == CoinChoice::Automatic {
+            return false;
+        }
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .check_coin_choice(self.frost_key.master_appkey(), &coins)
+            .is_err()
+    }
+
     /// Coin-select the form into a [`SendPlan`] — the moment the amount is confirmed. The plan
     /// is a pure value the flow holds and interrogates; nothing about the wallet changes until
     /// it is passed back through `SuperWallet::commit_send`.
     #[frb(sync)]
     pub fn try_finish(&self) -> Result<SendPlan, TryFinishTxError> {
-        let (recipients, feerate) = {
+        let (recipients, feerate, coins) = {
             let inner = self.inner.read().unwrap();
             let feerate = inner.feerate().ok_or(TryFinishTxError::MissingFeerate)?;
             let recipients = inner
@@ -349,15 +419,15 @@ impl BuildTxState {
             if recipients.len() != inner.recipients.len() {
                 return Err(TryFinishTxError::IncompleteRecipientValues);
             }
-            (recipients, feerate)
+            (recipients, feerate, inner.coins.clone())
         };
         let plan = self
             .super_wallet
             .inner
             .lock()
             .unwrap()
-            .plan_send(self.frost_key.master_appkey(), recipients, feerate)
-            .map_err(|_| TryFinishTxError::InsufficientBalance)?;
+            .plan_send(self.frost_key.master_appkey(), recipients, feerate, &coins)
+            .map_err(|err| TryFinishTxError::from_plan_error(&err))?;
         Ok(SendPlan(plan))
     }
 
@@ -546,6 +616,25 @@ pub enum TryFinishTxError {
     MissingFeerate,
     IncompleteRecipientValues,
     InsufficientBalance,
+    /// A coin the user selected can no longer be spent: it was spent since they chose it, or it
+    /// has been frozen. The selection needs fixing, not the amount.
+    SelectedCoinsUnavailable,
+}
+
+impl TryFinishTxError {
+    /// What a refusal from planning means for the form. Only a coin choice that cannot be spent
+    /// arrives typed; every other refusal is a balance the outputs and the fee outrun. The whole
+    /// chain is searched, so context or a wrapping error added later cannot hide the type.
+    fn from_plan_error(err: &anyhow::Error) -> Self {
+        if err
+            .chain()
+            .any(|cause| cause.downcast_ref::<UnspendableCoin>().is_some())
+        {
+            Self::SelectedCoinsUnavailable
+        } else {
+            Self::InsufficientBalance
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,6 +680,113 @@ mod test {
 
     fn sat(text: &str) -> Result<u64, ParseAmountError> {
         parse_amount(text, AmountDenomination::Satoshi)
+    }
+
+    /// A chosen coin that went away sends the user back to choose coins; any other refusal from
+    /// planning is a balance that falls short. Telling them apart is the whole job of the typed
+    /// error, so a wrapped or stringified one must not slip through as a short balance.
+    #[test]
+    fn a_coin_problem_is_told_apart_from_a_short_balance() {
+        use bitcoin::hashes::Hash;
+        let coin = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+
+        for unspendable in [
+            UnspendableCoin::Frozen(coin),
+            UnspendableCoin::NotHeld(coin),
+        ] {
+            assert!(matches!(
+                TryFinishTxError::from_plan_error(&anyhow::Error::from(unspendable)),
+                TryFinishTxError::SelectedCoinsUnavailable
+            ));
+        }
+        assert!(matches!(
+            TryFinishTxError::from_plan_error(&anyhow::anyhow!(
+                "Insufficient balance: -100sats left for recipient 0"
+            )),
+            TryFinishTxError::InsufficientBalance
+        ));
+    }
+
+    /// The typed refusal is found wherever it sits in the error's chain: wrapped in context, or as
+    /// the source of another error, it is still a coin to choose again.
+    #[test]
+    fn a_coin_problem_is_found_under_context_and_as_a_source() {
+        use bitcoin::hashes::Hash;
+        #[derive(Debug)]
+        struct Wrapper(UnspendableCoin);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "planning failed")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let coin = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+
+        let in_context = anyhow::Error::from(UnspendableCoin::Frozen(coin)).context("planning");
+        let as_source = anyhow::Error::from(Wrapper(UnspendableCoin::Frozen(coin)));
+        for err in [in_context, as_source] {
+            assert!(
+                matches!(
+                    TryFinishTxError::from_plan_error(&err),
+                    TryFinishTxError::SelectedCoinsUnavailable
+                ),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// The same classification from what `plan_send` actually returns, not from errors built to
+    /// look like it.
+    #[test]
+    fn planning_refusals_are_classified_as_the_wallet_gives_them() {
+        use crate::test_wallet::TestWallet;
+        use bitcoin::hashes::Hash;
+        use std::str::FromStr;
+        let w = TestWallet::new();
+        let kept = w.fund(3, 500_000);
+        let frozen = w.fund(4, 200_000);
+        w.set_frozen(frozen, true);
+        let stale = OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), 0);
+        let recipient = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let refusal = |coins: CoinChoice, sats: u64| {
+            let err = w
+                .super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .plan_send(
+                    w.master_appkey,
+                    [(recipient.clone(), Some(sats))],
+                    1.0,
+                    &coins,
+                )
+                .expect_err("each case is refused");
+            TryFinishTxError::from_plan_error(&err)
+        };
+        let manual = |coins: &[OutPoint]| CoinChoice::Manual(coins.iter().copied().collect());
+
+        assert!(matches!(
+            refusal(manual(&[kept, frozen]), 10_000),
+            TryFinishTxError::SelectedCoinsUnavailable
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept, stale]), 10_000),
+            TryFinishTxError::SelectedCoinsUnavailable
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept]), 600_000),
+            TryFinishTxError::InsufficientBalance
+        ));
+        assert!(matches!(
+            refusal(CoinChoice::Automatic, 600_000),
+            TryFinishTxError::InsufficientBalance
+        ));
     }
 
     #[test]
