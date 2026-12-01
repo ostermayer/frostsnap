@@ -124,7 +124,10 @@ void showGenuineExplanation(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
-              if (status case GenuineStatus_Genuine(:final certificate)) ...[
+              // Only a genuine look shows a certificate, whatever the status says.
+              if (status case GenuineStatus_Genuine(
+                :final certificate,
+              ) when shown == GenuineLook.genuine) ...[
                 const SizedBox(height: 16),
                 CertificateDetails(certificate: certificate),
               ],

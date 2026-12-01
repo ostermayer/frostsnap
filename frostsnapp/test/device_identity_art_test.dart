@@ -258,6 +258,32 @@ void main() {
     );
   });
 
+  group('showGenuineExplanation', () {
+    testWidgets('a look overridden to unverified shows no certificate', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _app(
+          Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showGenuineExplanation(
+                context,
+                _genuine(const CaseColor.red()),
+                look: GenuineLook.unverified,
+              ),
+              child: const Text('explain'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('explain'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Unverified device'), findsOneWidget);
+      expect(find.text('220825002'), findsNothing);
+    });
+  });
+
   group('AddDeviceRow', () {
     Widget row(
       ConnectedDevice device, {
