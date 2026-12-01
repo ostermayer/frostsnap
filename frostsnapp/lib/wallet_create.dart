@@ -428,25 +428,16 @@ class WalletCreateController extends ChangeNotifier {
   }
 
   int get connectedDeviceCount => _deviceList.devices.length;
-  bool get devicesNeedUpgrade =>
-      _deviceList.devices.any((dev) => dev.needsFirmwareUpgrade());
   bool get devicesCanUpgrade => _deviceList.devices.any((dev) {
     final eligibility = dev.firmwareUpgradeEligibility();
     return eligibility.when(
       upToDate: () => false,
+      notApplicable: () => false,
       canUpgrade: () => true,
       cannotUpgrade: (_) => false,
     );
   });
-  bool get devicesUsed => _deviceList.devices.any((dev) => dev.name != null);
-  bool get devicesIncompatible => _deviceList.devices.any((dev) {
-    final eligibility = dev.firmwareUpgradeEligibility();
-    return eligibility.when(
-      upToDate: () => false,
-      canUpgrade: () => false,
-      cannotUpgrade: (_) => true,
-    );
-  });
+  bool get devicesIncompatible => _deviceList.devices.any(_isIncompatible);
   bool get allWalletDevicesConnected => _form.selectedDevices.every(
     (selectedId) => _deviceList.devices.any((dev) => dev.id == selectedId),
   );
@@ -466,13 +457,10 @@ class WalletCreateController extends ChangeNotifier {
   bool get canGoNext => switch (_step) {
     WalletCreateStep.name =>
       _nameError == null && _nameController.value.text.isNotEmpty,
-    WalletCreateStep.devices =>
-      _deviceList.devices.isNotEmpty &&
-          !devicesNeedUpgrade &&
-          !devicesUsed &&
-          !devicesIncompatible &&
-          !hasDuplicateDeviceNames &&
-          _deviceList.devices.every((d) => _form.deviceNames.containsKey(d.id)),
+    WalletCreateStep.devices => devicesStepComplete(
+      _deviceList.devices,
+      _form.deviceNames,
+    ),
     WalletCreateStep.nonceReplenish => false, // Auto-advances, no manual next
     WalletCreateStep.threshold =>
       allWalletDevicesConnected &&
@@ -491,8 +479,6 @@ class WalletCreateController extends ChangeNotifier {
     _deviceList.devices.map((dev) => dev.id).toSet(),
     _form.deviceNames,
   );
-
-  bool get hasDuplicateDeviceNames => duplicateNamedDeviceIds.isNotEmpty;
 
   bool setNetwork(BitcoinNetwork network) {
     if (_asRef != null) return false;
@@ -1488,6 +1474,33 @@ class _LargeCircularProgressIndicatorState
   }
 }
 
+bool _isIncompatible(ConnectedDevice device) =>
+    device.firmwareUpgradeEligibility().when(
+      upToDate: () => false,
+      notApplicable: () => false,
+      canUpgrade: () => false,
+      cannotUpgrade: (_) => true,
+    );
+
+/// Whether Add devices can go on with [devices]: each is blank, current (a third-party signer
+/// counts) and compatible, and has a name in [deviceNames] no other device shares.
+bool devicesStepComplete(
+  List<ConnectedDevice> devices,
+  Map<DeviceId, String> deviceNames,
+) =>
+    devices.isNotEmpty &&
+    devices.every(
+      (device) =>
+          device.name == null &&
+          !device.needsFirmwareUpgrade() &&
+          !_isIncompatible(device) &&
+          deviceNames.containsKey(device.id),
+    ) &&
+    duplicateNamedDeviceIdsAmong(
+      devices.map((device) => device.id).toSet(),
+      deviceNames,
+    ).isEmpty;
+
 /// One connected device on Add devices: its art, its name, and anything stopping it from joining
 /// the wallet.
 class AddDeviceRow extends StatelessWidget {
@@ -1517,7 +1530,7 @@ class AddDeviceRow extends StatelessWidget {
       return DeviceArtCard(
         focusable: false,
         art: art,
-        main: DeviceNameText(name),
+        main: withSignerMaker(device, DeviceNameText(name)),
         notice: DeviceNotice(
           icon: Icons.warning_rounded,
           title: 'Already holds a key',
@@ -1528,10 +1541,11 @@ class AddDeviceRow extends StatelessWidget {
     }
 
     return switch (eligibility) {
-      FirmwareUpgradeEligibility_UpToDate() => DeviceArtCard(
+      FirmwareUpgradeEligibility_UpToDate() ||
+      FirmwareUpgradeEligibility_NotApplicable() => DeviceArtCard(
         focusable: false,
         art: art,
-        main: nameEditor(context),
+        main: withSignerMaker(device, nameEditor(context)),
         // The name field it focuses is itself a Tab stop.
         trailing: ExcludeFocusTraversal(
           child: IconButton(
@@ -1549,7 +1563,10 @@ class AddDeviceRow extends StatelessWidget {
       FirmwareUpgradeEligibility_CanUpgrade() => DeviceArtCard(
         focusable: false,
         art: art,
-        main: const DevicePlaceholderText('Name it after upgrading'),
+        main: withSignerMaker(
+          device,
+          const DevicePlaceholderText('Name it after upgrading'),
+        ),
         notice: const DeviceNotice(
           icon: Icons.system_update_alt_rounded,
           title: 'Old firmware',
@@ -1561,10 +1578,15 @@ class AddDeviceRow extends StatelessWidget {
       FirmwareUpgradeEligibility_CannotUpgrade(:final reason) => DeviceArtCard(
         focusable: false,
         art: art,
-        main: const DevicePlaceholderText("Can't join this wallet"),
+        main: withSignerMaker(
+          device,
+          const DevicePlaceholderText("Can't join this wallet"),
+        ),
         notice: DeviceNotice(
           icon: Icons.warning_rounded,
-          title: 'Incompatible firmware',
+          title: device.thirdParty != null
+              ? 'Incompatible signer'
+              : 'Incompatible firmware',
           detail: reason,
           color: cs.error,
         ),
