@@ -2128,6 +2128,52 @@ pub(crate) mod test {
         assert!(f.is_listed_frozen(coin), "the retry put the freeze on disk");
     }
 
+    /// A freeze the database refused is not a freeze. The coin list must not show one the next
+    /// launch would forget, and the button must not flip to "unfreeze" for a coin that is not frozen.
+    #[test]
+    fn a_failed_freeze_leaves_the_coin_unfrozen() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+
+        f.refuse_writes(true);
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, true)
+            .expect_err("the database refuses the write");
+        assert!(!f.wallet.is_frozen(&coin));
+        assert!(!f.is_listed_frozen(coin));
+    }
+
+    /// And an unfreeze the database refused leaves the coin frozen — in the list, which still
+    /// says so, and in what the wallet will spend, which must agree with the list: automatic
+    /// selection leaves it alone, and a plan made before the freeze still cannot commit it.
+    #[test]
+    fn a_failed_unfreeze_leaves_the_coin_frozen() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+        // Send max, so it has no change and committing it writes nothing: the commit below can
+        // only fail on the freeze, not on the refused writes.
+        let planned_before = f.plan_max();
+        assert!(planned_before.selected_outpoints().any(|op| op == coin));
+        f.freeze(coin);
+
+        f.refuse_writes(true);
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .expect_err("the database refuses the write");
+        assert!(f.is_listed_frozen(coin));
+        assert!(
+            !f.plan_max().selected_outpoints().any(|op| op == coin),
+            "automatic selection still leaves it alone"
+        );
+        let err = f.wallet.commit_send(&planned_before, []).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("{coin} is frozen")),
+            "got: {err}"
+        );
+    }
+
     /// Automatic selection never reaches for a frozen coin, even when it is the only coin that
     /// could pay: the user is told the balance is short rather than having the coin spent.
     #[test]

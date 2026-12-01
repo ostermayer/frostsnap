@@ -62,18 +62,11 @@ impl FrozenCoins {
         self.outpoints.contains(outpoint)
     }
 
-    /// Stages the row write even when the set already agrees. The set is updated before the
-    /// write lands, so after a failed write it is ahead of the database; staging only real
-    /// changes would make the retry write nothing and report success, and the freeze would be
-    /// gone on the next launch. Both writes are idempotent, so a repeat costs nothing.
-    fn set(&mut self, outpoint: OutPoint, frozen: bool, mutations: &mut Vec<FrozenCoinsMutation>) {
-        if frozen {
-            self.outpoints.insert(outpoint);
-            mutations.push(FrozenCoinsMutation::Freeze(outpoint));
-        } else {
-            self.outpoints.remove(&outpoint);
-            mutations.push(FrozenCoinsMutation::Unfreeze(outpoint));
-        }
+    fn apply(&mut self, mutation: FrozenCoinsMutation) {
+        match mutation {
+            FrozenCoinsMutation::Freeze(outpoint) => self.outpoints.insert(outpoint),
+            FrozenCoinsMutation::Unfreeze(outpoint) => self.outpoints.remove(&outpoint),
+        };
     }
 }
 
@@ -180,11 +173,20 @@ impl CoordSuperWallet {
         {
             return Err(anyhow!("{outpoint} is not an unspent coin of this wallet"));
         }
+        let mutation = if frozen {
+            FrozenCoinsMutation::Freeze(outpoint)
+        } else {
+            FrozenCoinsMutation::Unfreeze(outpoint)
+        };
+        // Written before the set changes, and written even when the set already agrees, so the
+        // two only ever differ for the length of a write. Changing the set first would let a
+        // failed unfreeze free a coin the database and the coin list still call frozen, and a
+        // failed freeze show as one until the next launch quietly dropped it. Both writes are
+        // idempotent, so a repeat costs nothing.
         let mut db = self.db.lock().unwrap();
-        self.frozen.mutate2(&mut *db, |frozen_coins, mutations| {
-            frozen_coins.set(outpoint, frozen, mutations);
-            Ok(())
-        })
+        self.frozen.persist_update(&mut *db, vec![mutation])?;
+        self.frozen.MUTATE_NO_PERSIST().apply(mutation);
+        Ok(())
     }
 
     pub(super) fn is_frozen(&self, outpoint: &OutPoint) -> bool {
