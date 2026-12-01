@@ -117,6 +117,14 @@ impl FakePorts {
         self.ports.lock().unwrap().remove(port);
     }
 
+    /// Has the device on `port` send the reset signal next.
+    pub fn reset(&self, port: &str) {
+        self.state(port)
+            .lock()
+            .unwrap()
+            .push_frame(ReceiveSerial::Reset);
+    }
+
     /// Has `from` on `port` send `body` next.
     pub fn say(&self, port: &str, from: DeviceId, body: DeviceSendBody) {
         self.state(port).lock().unwrap().push_message(from, body);

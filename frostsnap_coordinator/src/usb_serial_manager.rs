@@ -63,8 +63,6 @@ pub struct UsbSerialManager {
     /// Every signer that has sent `AnnounceSigner`, refused or not, and its port. A refused
     /// signer is still on the wire, so a firmware upgrade has to know about it.
     signers_seen: HashMap<DeviceId, SeenSigner>,
-    /// Changes from frames read outside [`Self::poll_ports`], returned by its next call.
-    deferred_changes: Vec<DeviceChange>,
     /// Connected ports with Frostsnap's USB ids. Only these can carry Frostsnap firmware; the
     /// others were opened for their product string.
     frostsnap_id_ports: HashSet<String>,
@@ -110,9 +108,6 @@ fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
     std::time::Duration::from_millis(MAGIC_BYTES_PERIOD);
 
-/// The most frames read from each port before a firmware upgrade starts.
-const UPGRADE_DRAIN_LIMIT: usize = 64;
-
 /// How often a port held by another process is retried. Every poll would mean a failed open per
 /// poll for as long as the other process holds it.
 pub const BUSY_PORT_RETRY_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
@@ -144,7 +139,6 @@ impl UsbSerialManager {
             usb_enabled: Arc::new(AtomicBool::new(true)),
             chained_signers: Default::default(),
             signers_seen: Default::default(),
-            deferred_changes: Default::default(),
             frostsnap_id_ports: Default::default(),
         }
     }
@@ -202,7 +196,7 @@ impl UsbSerialManager {
     pub fn poll_ports(&mut self) -> Vec<DeviceChange> {
         let span = span!(Level::DEBUG, "poll_ports");
         let _enter = span.enter();
-        let mut device_changes = core::mem::take(&mut self.deferred_changes);
+        let mut device_changes = vec![];
 
         // Disabled USB looks like every port was unplugged so the ports get closed and another
         // process on this host can open them.
@@ -498,10 +492,10 @@ impl UsbSerialManager {
         device_changes
     }
 
-    /// Reads and handles one frame from `port_name`, if one is waiting. Returns whether one was.
-    fn read_frame(&mut self, port_name: &str, device_changes: &mut Vec<DeviceChange>) -> bool {
+    /// Reads and handles one frame from `port_name`, if one is waiting.
+    fn read_frame(&mut self, port_name: &str, device_changes: &mut Vec<DeviceChange>) {
         let Some(device_port) = self.ready.get_mut(port_name) else {
-            return false;
+            return;
         };
         let frame = match device_port.try_read_message() {
             Err(e) => {
@@ -512,13 +506,12 @@ impl UsbSerialManager {
                     "failed to read message from port"
                 );
                 self.disconnect(port_name, device_changes);
-                return false;
+                return;
             }
-            Ok(None) => return false,
+            Ok(None) => return,
             Ok(Some(frame)) => frame,
         };
         self.handle_frame(port_name, frame, device_changes);
-        true
     }
 
     fn handle_frame(
@@ -870,18 +863,7 @@ impl UsbSerialManager {
         let firmware_bin = self.firmware_bin.ok_or(anyhow!(
             "App wasn't compiled with BUNDLE_FIRMWARE=1 so it can't do firmware upgrades"
         ))?;
-        // A poll reads one frame per port, so an announcement can still be waiting behind the last
-        // ack. Read what is waiting, then check again for a chained signer: one could have been
-        // plugged in since the upgrade was confirmed.
-        let mut changes = vec![];
-        for port in self.frostsnap_ports() {
-            for _ in 0..UPGRADE_DRAIN_LIMIT {
-                if !self.read_frame(&port, &mut changes) {
-                    break;
-                }
-            }
-        }
-        self.deferred_changes.extend(changes);
+        // Checked again here: a signer could have been chained on since the upgrade was confirmed.
         if let Some(name) = self.chained_signers().first() {
             return Err(anyhow!(chained_signer_reason(name)));
         }

@@ -644,44 +644,46 @@ fn upgrade_aborts_when_a_signer_is_chained_during_it() {
     ));
 }
 
-/// A poll reads one frame per port, so an announcement can still be waiting behind the last
-/// ack when the upgrade starts.
+/// Frames waiting when the upgrade starts are left for the next poll. Reading them first could
+/// drop a target port, a reset for instance, and report the upgrade done without it.
 #[test]
-fn upgrade_reads_what_is_waiting_before_it_starts() {
+fn upgrade_leaves_waiting_frames_for_the_next_poll() {
     let firmware_bin = dev_firmware();
     let ports = FakePorts::default();
-    let (device, signer_id) = (new_id(), new_id());
-    ports.plug(frostsnap_port("chain"), vec![frostsnap(device)]);
+    let (first, second) = (new_id(), new_id());
+    ports.plug(frostsnap_port("first"), vec![frostsnap(first)]);
+    ports.plug(frostsnap_port("second"), vec![frostsnap(second)]);
     let mut manager =
         UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
     poll(&mut manager);
 
     ports.say(
-        "chain",
-        device,
+        "second",
+        second,
         DeviceSendBody::Misc(CommsMisc::AckUpgradeMode),
     );
     ports.say(
-        "chain",
-        signer_id,
-        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+        "second",
+        second,
+        DeviceSendBody::Debug {
+            message: "after the ack".into(),
+        },
     );
-    let changes = manager.poll_ports();
-    assert!(changes
-        .iter()
-        .any(|c| matches!(c, DeviceChange::AppMessage(_))));
-    assert!(manager.usb_sender().chained_signers().is_empty());
+    ports.reset("second");
 
-    match manager.run_firmware_upgrade() {
-        Ok(_) => panic!("the waiting announcement must stop the upgrade"),
-        Err(e) => assert_eq!(e.to_string(), CHAINED),
+    let progress: Vec<f32> = manager
+        .run_firmware_upgrade()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(progress.last(), Some(&1.0));
+    for port in ["first", "second"] {
+        assert_eq!(
+            ports.firmware_bytes(port),
+            Some(firmware_bin.size() as usize),
+            "{port}"
+        );
     }
-    assert_eq!(ports.firmware_bytes("chain"), None);
-    // What was read early isn't lost.
-    assert_eq!(
-        connected(&manager.poll_ports(), signer_id).map(|i| i.is_third_party()),
-        Some(true)
-    );
 }
 
 /// A port opened for its product string isn't Frostsnap hardware, so what it says can't make it a
