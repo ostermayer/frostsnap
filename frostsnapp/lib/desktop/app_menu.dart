@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 
 class AppMenuItem {
@@ -92,6 +93,68 @@ class AppMenuBar extends StatelessWidget {
     );
   }
 
+  /// The standard Edit menu, which a native menu bar replaces. Each item
+  /// asks whatever has focus — a text field — to do the edit, so it does
+  /// the same as the key it shows.
+  PlatformMenu _editMenu() {
+    PlatformMenuItem edit(String label, SingleActivator key, Intent intent) =>
+        PlatformMenuItem(
+          label: label,
+          shortcut: key,
+          onSelected: () {
+            final focused = FocusManager.instance.primaryFocus?.context;
+            if (focused != null) Actions.maybeInvoke(focused, intent);
+          },
+        );
+    SingleActivator cmd(LogicalKeyboardKey key, {bool shift = false}) =>
+        SingleActivator(key, meta: true, shift: shift);
+    const cause = SelectionChangedCause.keyboard;
+
+    return PlatformMenu(
+      label: 'Edit',
+      menus: [
+        PlatformMenuItemGroup(
+          members: [
+            edit(
+              'Undo',
+              cmd(LogicalKeyboardKey.keyZ),
+              const UndoTextIntent(cause),
+            ),
+            edit(
+              'Redo',
+              cmd(LogicalKeyboardKey.keyZ, shift: true),
+              const RedoTextIntent(cause),
+            ),
+          ],
+        ),
+        PlatformMenuItemGroup(
+          members: [
+            edit(
+              'Cut',
+              cmd(LogicalKeyboardKey.keyX),
+              const CopySelectionTextIntent.cut(cause),
+            ),
+            edit(
+              'Copy',
+              cmd(LogicalKeyboardKey.keyC),
+              CopySelectionTextIntent.copy,
+            ),
+            edit(
+              'Paste',
+              cmd(LogicalKeyboardKey.keyV),
+              const PasteTextIntent(cause),
+            ),
+            edit(
+              'Select All',
+              cmd(LogicalKeyboardKey.keyA),
+              const SelectAllTextIntent(cause),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   List<PlatformMenuItem> _macMenus(
     List<AppMenu> menus,
     VoidCallback? Function(Intent) onSelected,
@@ -141,13 +204,17 @@ class AppMenuBar extends StatelessWidget {
           ),
         ],
       ),
-      for (final menu in menus)
+      // File first, then Edit, where macOS apps keep them.
+      for (final (index, menu) in menus.indexed) ...[
         PlatformMenu(
           label: menu.label,
           menus: [
             for (final entry in menu.items) item(entry.label, entry.intent),
           ],
         ),
+        if (index == 0) _editMenu(),
+      ],
+      if (menus.isEmpty) _editMenu(),
       PlatformMenu(
         label: 'Window',
         menus: [

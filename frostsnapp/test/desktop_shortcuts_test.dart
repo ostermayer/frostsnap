@@ -328,4 +328,34 @@ void main() {
     await tester.pump();
     expect(focused(), contains('last'));
   }, variant: macOS);
+
+  testWidgets('the macOS Edit menu edits the focused text field', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    final menu = NativeMenu(tester);
+    final field = TextEditingController(text: 'bc1qexample');
+    addTearDown(field.dispose);
+    await tester.pumpWidget(
+      harness(CommandLog().commands(), body: TextField(controller: field)),
+    );
+    await tester.tap(find.byType(TextField));
+    await tester.pump();
+
+    await menu.select(tester, 'Select All');
+    expect(
+      field.selection,
+      const TextSelection(baseOffset: 0, extentOffset: 11),
+    );
+    for (final label in ['Undo', 'Redo', 'Cut', 'Copy', 'Paste']) {
+      expect(menu.item(label), isNotNull, reason: label);
+    }
+  }, variant: macOS);
+
+  testWidgets('narrow macOS windows keep the Edit menu', (tester) async {
+    await setWindow(tester, const Size(390, 844));
+    final menu = NativeMenu(tester);
+    await tester.pumpWidget(harness(CommandLog().commands()));
+    expect(menu.item('Paste'), isNotNull);
+  }, variant: macOS);
 }
