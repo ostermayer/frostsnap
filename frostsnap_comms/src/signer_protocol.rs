@@ -2,6 +2,7 @@
 //! is. `docs/signer-protocol.md` is the written form; the tests below pin its bytes.
 
 use crate::firmware_version::FirmwareFeatures;
+use crate::DEVICE_NAME_MAX_LENGTH;
 use alloc::string::String;
 
 /// A version of the signer protocol. It numbers the protocol from here on; Frostsnap firmware is
@@ -65,9 +66,7 @@ impl core::fmt::Display for AnnouncementError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             AnnouncementError::Empty(field) => write!(f, "{field} is empty"),
-            AnnouncementError::TooLong(field) => {
-                write!(f, "{field} is longer than {ANNOUNCE_FIELD_MAX} bytes")
-            }
+            AnnouncementError::TooLong(field) => write!(f, "{field} is too long"),
             AnnouncementError::NotPrintableAscii(field) => {
                 write!(f, "{field} has a character outside printable ASCII")
             }
@@ -89,21 +88,36 @@ impl SignerAnnouncement {
             ("software_version", &self.software_version),
         ];
         for (field, value) in fields {
-            if value.is_empty() {
-                return Err(AnnouncementError::Empty(field));
-            }
-            if value.len() > ANNOUNCE_FIELD_MAX {
-                return Err(AnnouncementError::TooLong(field));
-            }
-            if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-                return Err(AnnouncementError::NotPrintableAscii(field));
-            }
-            if value.starts_with(' ') || value.ends_with(' ') {
-                return Err(AnnouncementError::SurroundingSpace(field));
-            }
+            check_shown_text(field, value, ANNOUNCE_FIELD_MAX)?;
         }
         Ok(())
     }
+}
+
+/// The name a third-party signer gives itself, checked like its announcement: it is shown beside
+/// it and in messages to the user. At most [`DEVICE_NAME_MAX_LENGTH`] bytes.
+pub fn validate_signer_name(name: &str) -> Result<(), AnnouncementError> {
+    check_shown_text("name", name, DEVICE_NAME_MAX_LENGTH)
+}
+
+fn check_shown_text(
+    field: &'static str,
+    value: &str,
+    max_bytes: usize,
+) -> Result<(), AnnouncementError> {
+    if value.is_empty() {
+        return Err(AnnouncementError::Empty(field));
+    }
+    if value.len() > max_bytes {
+        return Err(AnnouncementError::TooLong(field));
+    }
+    if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Err(AnnouncementError::NotPrintableAscii(field));
+    }
+    if value.starts_with(' ') || value.ends_with(' ') {
+        return Err(AnnouncementError::SurroundingSpace(field));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -395,6 +409,35 @@ mod test {
             software_version.validate(),
             Err(AnnouncementError::NotPrintableAscii("software_version"))
         );
+    }
+
+    /// A third-party signer's name is shown like its announcement, and checked the same way.
+    #[test]
+    fn signer_names_follow_the_announcement_rule() {
+        assert_eq!(validate_signer_name("Bob"), Ok(()));
+        assert_eq!(validate_signer_name("Cold storage 2"), Ok(()));
+        assert_eq!(
+            validate_signer_name(""),
+            Err(AnnouncementError::Empty("name"))
+        );
+        assert_eq!(
+            validate_signer_name(&"a".repeat(DEVICE_NAME_MAX_LENGTH + 1)),
+            Err(AnnouncementError::TooLong("name"))
+        );
+        for bad in ["B\u{202e}ob", "Bo\u{e9}", "a\nb"] {
+            assert_eq!(
+                validate_signer_name(bad),
+                Err(AnnouncementError::NotPrintableAscii("name")),
+                "{bad:?}"
+            );
+        }
+        for bad in [" Bob", "Bob ", "  "] {
+            assert_eq!(
+                validate_signer_name(bad),
+                Err(AnnouncementError::SurroundingSpace("name")),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

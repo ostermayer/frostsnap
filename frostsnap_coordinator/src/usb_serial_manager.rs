@@ -9,7 +9,9 @@ use crate::PortOpenError;
 use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
-use frostsnap_comms::signer_protocol::{SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS};
+use frostsnap_comms::signer_protocol::{
+    validate_signer_name, SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS,
+};
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
 use frostsnap_comms::{
@@ -639,6 +641,19 @@ impl UsbSerialManager {
                                 else {
                                     return;
                                 };
+                                // A third-party signer's name is shown beside what it announced
+                                // and in messages to the user, so it follows the same rule.
+                                if device_port.identity.is_third_party() {
+                                    if let Err(e) = validate_signer_name(&name_string) {
+                                        event!(
+                                            Level::WARN,
+                                            from = message.from.to_string(),
+                                            error = e.to_string(),
+                                            "ignoring a signer's name that can't be shown"
+                                        );
+                                        return;
+                                    }
+                                }
                                 device_port.given_name = Some(name_string.clone());
                                 if existing_name != Some(&name_string) {
                                     device_changes.push(DeviceChange::NameChange {

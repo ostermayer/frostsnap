@@ -1003,3 +1003,37 @@ fn a_port_record_stops_growing_but_still_blocks() {
     }
     assert_eq!(manager.usb_sender().chained_signers().len(), 16);
 }
+
+/// A third-party signer's name is shown beside its maker and in the upgrade's refusal, so it is
+/// held to the announcement's rule. A Frostsnap device's name isn't.
+#[test]
+fn a_signer_name_that_cant_be_shown_is_refused() {
+    let ports = FakePorts::default();
+    let (signer_id, device) = (new_id(), new_id());
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(signer_id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    for bad in [" Bob", "B\u{202e}ob", "   "] {
+        let name = DeviceName::try_from(bad).unwrap();
+        ports.say("signer", signer_id, DeviceSendBody::SetName { name });
+        let changes = poll(&mut manager);
+        assert!(!name_change(&changes, signer_id), "{bad:?}: {changes:?}");
+    }
+    assert!(registered(
+        &name_it(&ports, &mut manager, "signer", signer_id, "Bob"),
+        signer_id
+    ));
+
+    let spaced = DeviceName::try_from(" Bob").unwrap();
+    ports.say(
+        "frostsnap",
+        device,
+        DeviceSendBody::SetName { name: spaced },
+    );
+    assert!(name_change(&poll(&mut manager), device));
+}
