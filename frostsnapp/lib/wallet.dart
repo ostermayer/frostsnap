@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
@@ -6,6 +7,7 @@ import 'package:frostsnap/desktop/app_commands.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/home_commands.dart';
+import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/device_list.dart';
 import 'package:frostsnap/firmware_upgrade_bubble.dart';
 import 'package:frostsnap/global.dart';
@@ -228,21 +230,40 @@ class WalletHome extends StatelessWidget {
       },
     );
 
+    final statusBar = ListenableBuilder(
+      listenable: walletListController,
+      builder: (context, _) => switch (walletListController.selected) {
+        // Keyed so a newly selected wallet gets fresh streams.
+        WalletItemKey item => item.tryWrapInWalletContext(
+          key: Key('status-${item.frostKey.keyId().toHex()}'),
+          context: context,
+          child: const WalletStatusBar(),
+        ),
+        _ => const WalletStatusBar(),
+      },
+    );
+
     return ListenableBuilder(
       listenable: walletListController,
-      builder: (context, row) => DesktopCommandScope(
-        commands: homeCommands(context, walletListController),
-        child: row!,
+      builder: (context, frame) => DesktopCommandScope(
+        // Phones bind no commands, so they need not look the wallet up.
+        commands: isDesktopPlatform(defaultTargetPlatform)
+            ? homeCommands(context, walletListController)
+            : const AppCommands(),
+        child: frame!,
       ),
-      child: Row(
-        children: [
-          AnimatedSize(
-            duration: Durations.medium4,
-            curve: Curves.easeInOutCubicEmphasized,
-            child: isNarrowDisplay ? const SizedBox.shrink() : drawer,
-          ),
-          Flexible(child: scaffold),
-        ],
+      child: DesktopFrame(
+        statusBar: statusBar,
+        child: Row(
+          children: [
+            AnimatedSize(
+              duration: Durations.medium4,
+              curve: Curves.easeInOutCubicEmphasized,
+              child: isNarrowDisplay ? const SizedBox.shrink() : drawer,
+            ),
+            Flexible(child: scaffold),
+          ],
+        ),
       ),
     );
   }
@@ -1300,15 +1321,21 @@ class BackupWarningBanner extends StatelessWidget {
     );
   }
 
-  void onTap(BuildContext context, WalletContext walletContext) async {
-    await MaybeFullscreenDialog.show(
-      context: context,
-      child: walletContext.wrap(
-        BackupChecklist(
-          accessStructure: frostKey.accessStructures()[0],
-          showAppBar: true,
-        ),
-      ),
-    );
-  }
+  void onTap(BuildContext context, WalletContext walletContext) =>
+      showBackupChecklist(context, walletContext, frostKey);
 }
+
+/// Opens the wallet's backup checklist.
+Future<void> showBackupChecklist(
+  BuildContext context,
+  WalletContext walletCtx,
+  FrostKey frostKey,
+) => MaybeFullscreenDialog.show(
+  context: context,
+  child: walletCtx.wrap(
+    BackupChecklist(
+      accessStructure: frostKey.accessStructures()[0],
+      showAppBar: true,
+    ),
+  ),
+);

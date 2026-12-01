@@ -298,4 +298,34 @@ void main() {
     );
     expect(log.counts, isEmpty);
   }, variant: linux);
+
+  testWidgets('the command scope adds no tab stop of its own', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    await tester.pumpWidget(
+      harness(
+        CommandLog().commands(),
+        body: Row(
+          children: [
+            TextButton(onPressed: () {}, child: const Text('first')),
+            TextButton(onPressed: () {}, child: const Text('last')),
+          ],
+        ),
+      ),
+    );
+    String? focused() => FocusManager.instance.primaryFocus?.context
+        ?.findAncestorWidgetOfExactType<TextButton>()
+        ?.child
+        .toString();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(focused(), contains('first'));
+
+    // Back from the first control wraps to the last, not to an invisible stop.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(focused(), contains('last'));
+  }, variant: macOS);
 }
