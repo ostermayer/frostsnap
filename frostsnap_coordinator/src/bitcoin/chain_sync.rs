@@ -80,7 +80,7 @@ impl<I: Send, O: Send> ReqAndResponse<I, O> {
 /// because it can look far without telling anyone.
 ///
 /// [`LOOKAHEAD`]: super::wallet::LOOKAHEAD
-const SUBSCRIPTION_LOOKAHEAD: u32 = 50;
+pub const SUBSCRIPTION_LOOKAHEAD: u32 = 50;
 
 pub const SUPPORTED_NETWORKS: [bitcoin::Network; 4] = {
     use bitcoin::Network::*;
