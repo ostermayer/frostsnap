@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
@@ -11,6 +12,7 @@ import 'package:frostsnap/wallet_more.dart';
 /// unavailable without one.
 AppCommands homeCommands(BuildContext context, WalletListController wallets) {
   final settings = SettingsContext.of(context)!.settings;
+  final views = HomeContext.of(context)!.walletViews;
   final walletCtx = switch (wallets.selected) {
     WalletItemKey item => SuperWalletContext.of(
       context,
@@ -23,8 +25,15 @@ AppCommands homeCommands(BuildContext context, WalletListController wallets) {
     newWallet: () => wallets.selectedIndex = null,
     openSettings: () => openSettings(context),
     toggleHideBalance: () => toggleHideBalance(settings),
-    // Transactions is the only wallet view until Coins and Addresses arrive.
-    showTransactions: walletCtx == null ? null : () {},
+    showTransactions: walletCtx == null
+        ? null
+        : () => views.show(walletCtx.keyId, WalletView.transactions),
+    showCoins: walletCtx == null
+        ? null
+        : () => views.show(walletCtx.keyId, WalletView.coins),
+    showAddresses: walletCtx == null
+        ? null
+        : () => views.show(walletCtx.keyId, WalletView.addresses),
     openPsbt: walletCtx == null ? null : () => showLoadPsbt(context, walletCtx),
     send: walletCtx == null
         ? null

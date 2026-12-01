@@ -21,6 +21,8 @@ class CommandLog {
     openSettings: _count('openSettings'),
     toggleHideBalance: _count('toggleHideBalance'),
     showTransactions: walletSelected ? _count('showTransactions') : null,
+    showCoins: walletSelected ? _count('showCoins') : null,
+    showAddresses: walletSelected ? _count('showAddresses') : null,
     openPsbt: walletSelected ? _count('openPsbt') : null,
     send: walletSelected ? _count('send') : null,
     receive: walletSelected ? _count('receive') : null,
@@ -144,6 +146,8 @@ void main() {
     await chord(tester, meta, LogicalKeyboardKey.keyR);
     await chord(tester, meta, LogicalKeyboardKey.comma);
     await chord(tester, meta, LogicalKeyboardKey.digit1);
+    await chord(tester, meta, LogicalKeyboardKey.digit2);
+    await chord(tester, meta, LogicalKeyboardKey.digit3);
     await chord(tester, meta, LogicalKeyboardKey.keyH, shift: true);
 
     expect(log.counts, {
@@ -152,6 +156,8 @@ void main() {
       'receive': 1,
       'openSettings': 1,
       'showTransactions': 1,
+      'showCoins': 1,
+      'showAddresses': 1,
       'toggleHideBalance': 1,
     });
   }, variant: macOS);
@@ -351,5 +357,56 @@ void main() {
     for (final label in ['Undo', 'Redo', 'Cut', 'Copy', 'Paste']) {
       expect(menu.item(label), isNotNull, reason: label);
     }
+  }, variant: macOS);
+
+  testWidgets('the View menu switches to Coins and Addresses like the keys', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    final menu = NativeMenu(tester);
+    final log = CommandLog();
+    await tester.pumpWidget(harness(log.commands()));
+
+    await menu.select(tester, 'Coins');
+    await menu.select(tester, 'Addresses');
+    await menu.select(tester, 'Transactions');
+    expect(log.counts, {
+      'showCoins': 1,
+      'showAddresses': 1,
+      'showTransactions': 1,
+    });
+    expect(
+      [
+        for (final label in ['Transactions', 'Coins', 'Addresses'])
+          menu.item(label)!['shortcutTrigger'],
+      ],
+      [
+        LogicalKeyboardKey.digit1.keyId,
+        LogicalKeyboardKey.digit2.keyId,
+        LogicalKeyboardKey.digit3.keyId,
+      ],
+    );
+  }, variant: macOS);
+
+  testWidgets('⌘2 does nothing while a dialog is open', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    final log = CommandLog();
+    late BuildContext home;
+    await tester.pumpWidget(
+      harness(
+        log.commands(),
+        body: Builder(
+          builder: (context) {
+            home = context;
+            return const Text('home');
+          },
+        ),
+      ),
+    );
+    showDialog<void>(context: home, builder: (_) => const Text('dialog'));
+    await tester.pumpAndSettle();
+    await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.digit2);
+    await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.digit3);
+    expect(log.counts, isEmpty);
   }, variant: macOS);
 }

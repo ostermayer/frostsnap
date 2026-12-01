@@ -25,6 +25,14 @@ class ShowTransactionsIntent extends Intent {
   const ShowTransactionsIntent();
 }
 
+class ShowCoinsIntent extends Intent {
+  const ShowCoinsIntent();
+}
+
+class ShowAddressesIntent extends Intent {
+  const ShowAddressesIntent();
+}
+
 class ToggleHideBalanceIntent extends Intent {
   const ToggleHideBalanceIntent();
 }
@@ -33,7 +41,7 @@ class ToggleHideBalanceIntent extends Intent {
 /// both read this, so a key is defined once.
 ///
 /// Each key needs Cmd (macOS) or Ctrl (elsewhere): a plain letter would fire
-/// while the user types. ⌘2 and ⌘3 are kept for the Coins and Addresses views.
+/// while the user types.
 List<(Intent, SingleActivator)> appKeyBindings(TargetPlatform platform) {
   final isApple =
       platform == TargetPlatform.macOS || platform == TargetPlatform.iOS;
@@ -47,6 +55,8 @@ List<(Intent, SingleActivator)> appKeyBindings(TargetPlatform platform) {
     (const ReceiveIntent(), key(LogicalKeyboardKey.keyR)),
     (const OpenSettingsIntent(), key(LogicalKeyboardKey.comma)),
     (const ShowTransactionsIntent(), key(LogicalKeyboardKey.digit1)),
+    (const ShowCoinsIntent(), key(LogicalKeyboardKey.digit2)),
+    (const ShowAddressesIntent(), key(LogicalKeyboardKey.digit3)),
     (
       const ToggleHideBalanceIntent(),
       key(LogicalKeyboardKey.keyH, shift: true),

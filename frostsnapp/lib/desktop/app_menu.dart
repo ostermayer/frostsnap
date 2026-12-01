@@ -28,6 +28,8 @@ List<AppMenu> appMenus(TargetPlatform platform) => [
   ]),
   const AppMenu('View', [
     AppMenuItem('Transactions', ShowTransactionsIntent()),
+    AppMenuItem('Coins', ShowCoinsIntent()),
+    AppMenuItem('Addresses', ShowAddressesIntent()),
     AppMenuItem('Hide Balance', ToggleHideBalanceIntent()),
   ]),
   const AppMenu('Wallet', [

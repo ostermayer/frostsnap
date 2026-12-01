@@ -13,6 +13,8 @@ class AppCommands {
   final VoidCallback? receive;
   final VoidCallback? openSettings;
   final VoidCallback? showTransactions;
+  final VoidCallback? showCoins;
+  final VoidCallback? showAddresses;
   final VoidCallback? toggleHideBalance;
 
   const AppCommands({
@@ -22,6 +24,8 @@ class AppCommands {
     this.receive,
     this.openSettings,
     this.showTransactions,
+    this.showCoins,
+    this.showAddresses,
     this.toggleHideBalance,
   });
 
@@ -32,6 +36,8 @@ class AppCommands {
     ReceiveIntent() => receive,
     OpenSettingsIntent() => openSettings,
     ShowTransactionsIntent() => showTransactions,
+    ShowCoinsIntent() => showCoins,
+    ShowAddressesIntent() => showAddresses,
     ToggleHideBalanceIntent() => toggleHideBalance,
     _ => null,
   };
