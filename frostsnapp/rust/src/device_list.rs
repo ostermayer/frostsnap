@@ -116,6 +116,18 @@ impl DeviceList {
                 }
             }
             DeviceChange::NeedsName { id } => {
+                // A third-party signer asking for a name has none, whatever it was called before.
+                if let (Some(index), Some(connected)) =
+                    (self.index_of(id), self.connected.get_mut(&id))
+                {
+                    if connected.third_party.is_some() && connected.name.take().is_some() {
+                        self.outbox.push(api::DeviceListChange {
+                            kind: api::DeviceListChangeKind::Named,
+                            index: index as u32,
+                            device: connected.clone(),
+                        });
+                    }
+                }
                 self.append(id);
             }
             DeviceChange::Registered { id, name } => {
@@ -440,6 +452,28 @@ mod test {
             api::GenuineStatus::Unverified { .. }
         ));
         assert!(!list.update_ready());
+    }
+
+    /// A third-party signer that asks for a name has none: the list stops showing the old one.
+    #[test]
+    fn a_third_party_signer_asking_for_a_name_loses_its_old_one() {
+        let mut list = DeviceList::default();
+        list.consume_manager_event(DeviceChange::Connected {
+            id: A,
+            identity: SignerIdentity::ThirdParty(acme(SIGNER_PROTOCOL_V1)),
+            latest_firmware_digest: None,
+        });
+        list.consume_manager_event(DeviceChange::Registered {
+            id: A,
+            name: "Bob".to_string(),
+        });
+        list.take_update();
+
+        list.consume_manager_event(DeviceChange::NeedsName { id: A });
+        let device = list.state().get_device(A).unwrap();
+        assert_eq!(device.name, None);
+        assert!(!device.ready());
+        assert_eq!(changes(&list.take_update()), vec![row("Named", "", false)]);
     }
 
     #[test]

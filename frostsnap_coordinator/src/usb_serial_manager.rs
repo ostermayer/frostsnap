@@ -573,11 +573,14 @@ impl UsbSerialManager {
 
                         match decoded {
                             DeviceSendBody::NeedName => {
-                                if let Some(device_port) = self.device_ports.get(&message.from) {
+                                if let Some(device_port) = self.device_ports.get_mut(&message.from)
+                                {
                                     // A signer with no name has none, whatever it was called
-                                    // before.
+                                    // before, so it isn't registered until it names itself again.
                                     if device_port.identity.is_third_party() {
+                                        device_port.given_name = None;
                                         self.device_names.remove(&message.from);
+                                        self.registered_devices.remove(&message.from);
                                     }
                                     device_changes
                                         .push(DeviceChange::NeedsName { id: message.from })

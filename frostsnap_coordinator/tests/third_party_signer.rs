@@ -958,3 +958,28 @@ fn a_refused_reannouncement_drops_the_queued_ack() {
         .count();
     assert_eq!(acked, 0);
 }
+
+/// A signer that asks for a name has none, so it is no longer registered under the old one.
+#[test]
+fn a_registered_signer_that_asks_for_a_name_is_unregistered() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    name_it(&ports, &mut manager, "signer", id, "Bob");
+    assert!(manager.registered_devices().contains(&id));
+
+    ports.say("signer", id, DeviceSendBody::NeedName);
+    let changes = poll(&mut manager);
+    assert!(needs_name(&changes, id));
+    assert!(!registered(&changes, id), "{changes:?}");
+    assert!(!manager.registered_devices().contains(&id));
+
+    let changes = name_it(&ports, &mut manager, "signer", id, "Bob");
+    assert!(name_change(&changes, id));
+    assert!(registered(&changes, id));
+}
