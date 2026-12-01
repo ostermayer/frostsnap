@@ -58,8 +58,13 @@ class _WalletSendPageState extends State<WalletSendPage> {
   late final StreamSubscription<void> _changesSub;
 
   /// A sync can spend a chosen coin while the form is open, which only the wallet's stream
-  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then.
+  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then. Kept
+  /// with the stream it follows, so a different wallet's stream is followed instead.
+  Stream<TxState>? _txStream;
   StreamSubscription<TxState>? _txSub;
+
+  /// Whether a return to the amount step is already waiting for the frame to end.
+  bool _amountReturnPending = false;
 
   late final ScrollController scrollController;
   late final BuildTxState state;
@@ -156,9 +161,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!mounted) return;
-    _txSub ??= WalletContext.of(
-      context,
-    )?.txStream.listen((_) => mounted ? setState(() {}) : null);
+    final txStream = WalletContext.of(context)?.txStream;
+    if (txStream != _txStream) {
+      _txSub?.cancel();
+      _txStream = txStream;
+      _txSub = txStream?.listen((_) => mounted ? setState(() {}) : null);
+    }
     if (state.confirmationEstimates() == null) {
       try {
         state.refreshConfirmationEstimates();
@@ -189,7 +197,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
         print('Must have valid amount at this point: $e');
         return true;
       }());
-      prevPageOrPop(null);
+      _returnToAmountAfterBuild();
     }
     final amount = plan?.recipientValue(index: 0) ?? liveAmount;
 
@@ -250,6 +258,20 @@ class _WalletSendPageState extends State<WalletSendPage> {
         ),
       ],
     );
+  }
+
+  /// Back to the amount step, which has become invalid while a later step was showing. Called
+  /// from build, where setState throws, so the move waits for the frame to end — and is made
+  /// once, however many rebuilds see the same invalid amount before then.
+  void _returnToAmountAfterBuild() {
+    if (_amountReturnPending) return;
+    _amountReturnPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _amountReturnPending = false;
+      if (mounted && pageIndex.index > SendPageIndex.amount.index) {
+        setState(() => pageIndex = SendPageIndex.amount);
+      }
+    });
   }
 
   Widget _buildCompletedList(BuildContext context) {
@@ -470,6 +492,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
       };
     }
     if (selectedCoinsGone) amountErr = Text(_selectedCoinsGone);
+    // Enter and the done button advance on the same terms.
+    final canFinishAmount = amount != null && !selectedCoinsGone;
 
     final amountInputCard = Card.outlined(
       color: cardColor,
@@ -484,7 +508,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
             if (!state.isSendMax(recipient: 0))
               AmountInput(
                 model: amountController,
-                onSubmitted: (_) => amountDone(context),
+                onSubmitted: (_) {
+                  if (canFinishAmount) amountDone(context);
+                },
                 decoration: InputDecoration(
                   filled: false,
                   errorMaxLines: 2,
@@ -538,9 +564,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   ),
                 ),
                 IconButton.filled(
-                  onPressed: amount == null || selectedCoinsGone
-                      ? null
-                      : () => amountDone(context),
+                  onPressed: canFinishAmount ? () => amountDone(context) : null,
                   icon: Icon(Icons.done),
                 ),
               ],
@@ -704,9 +728,17 @@ class _WalletSendPageState extends State<WalletSendPage> {
         plan: currentPlan,
       );
     } catch (e) {
-      // The one real failure: a planned input was spent while this page was open. The plan is
-      // dead; send the user back to re-confirm the amount, which builds a fresh one.
-      showErrorSnackbar(context, 'Wallet changed while building: $e');
+      // The one real failure: a planned input was spent, or frozen, while this page was open.
+      // The plan is dead; send the user back to re-confirm the amount, which builds a fresh one.
+      // Under a manual choice that coin was one the user picked, and the fix is to pick again.
+      final selectedCoinsGone =
+          state.selectedCoins() != null && state.selectedCoinsUnavailable();
+      showErrorSnackbar(
+        context,
+        selectedCoinsGone
+            ? _selectedCoinsGone
+            : 'Wallet changed while building: $e',
+      );
       setState(() => pageIndex = SendPageIndex.amount);
       return;
     }

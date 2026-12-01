@@ -440,6 +440,10 @@ impl BuildTxState {
     #[frb(sync)]
     pub fn selected_coins_unavailable(&self) -> bool {
         let coins = self.inner.read().unwrap().coins.clone();
+        // Nothing to check when the wallet chooses, and no reason to wait on its lock to say so.
+        if coins == CoinChoice::Automatic {
+            return false;
+        }
         self.super_wallet
             .inner
             .lock()
