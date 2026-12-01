@@ -56,6 +56,16 @@ impl NonceStreamSegment {
         changed
     }
 
+    /// Whether `offer` shows its device can't refill this segment: every nonce in it is used, and
+    /// the device offers only nonces from before its index. Firmware that hands out nonces from its
+    /// own index even when it's behind does that once sign requests it never signed use a stream up.
+    pub fn cant_be_refilled_by(&self, offer: &NonceStreamSegment) -> bool {
+        let offer_ends_before_us = offer
+            .index_after_last()
+            .is_some_and(|offer_end| offer_end <= self.index);
+        self.nonces.is_empty() && !offer.nonces.is_empty() && offer_ends_before_us
+    }
+
     fn _extend(
         &self,
         other: NonceStreamSegment,
@@ -184,4 +194,47 @@ pub struct CoordNonceStreamState {
     pub stream_id: NonceStreamId,
     pub index: u32,
     pub remaining: u32,
+}
+
+#[cfg(test)]
+pub(crate) mod test {
+    use super::*;
+    use schnorr_fun::frost::NonceKeyPair;
+
+    /// The public nonce at `index`, different for every index.
+    fn nonce(index: u32) -> binonce::Nonce {
+        let byte = u8::try_from(index + 1).expect("small index");
+        let secret = binonce::SecretNonce::from_bytes([byte; 64]).unwrap();
+        NonceKeyPair::from_secret(secret).public()
+    }
+
+    /// The segment of the `len` nonces from `index`.
+    pub(crate) fn segment((index, len): (u32, u32)) -> NonceStreamSegment {
+        NonceStreamSegment {
+            stream_id: NonceStreamId([1; 16]),
+            nonces: (index..index + len).map(nonce).collect(),
+            index,
+        }
+    }
+
+    #[test]
+    fn only_a_used_up_segment_offered_nothing_past_its_index_cant_be_refilled() {
+        let cant_be_refilled = |curr, offer| segment(curr).cant_be_refilled_by(&segment(offer));
+        assert!(cant_be_refilled((20, 0), (10, 10)));
+        assert!(cant_be_refilled((20, 0), (5, 10)));
+        assert!(
+            !cant_be_refilled((20, 0), (11, 10)),
+            "it reaches past our index"
+        );
+        assert!(
+            !cant_be_refilled((20, 0), (20, 10)),
+            "it refills from our index"
+        );
+        assert!(!cant_be_refilled((20, 1), (10, 10)), "we have a nonce left");
+        assert!(!cant_be_refilled((0, 0), (0, 10)), "a new segment");
+        assert!(
+            !cant_be_refilled((20, 0), (10, 0)),
+            "an empty offer says nothing"
+        );
+    }
 }
