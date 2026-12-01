@@ -11,6 +11,7 @@ use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::send::CoinChoice;
 pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
@@ -225,7 +226,7 @@ impl SuperWallet {
                     .into_iter()
                     .map(|a| a.blocking_read().clone()),
                 feerate,
-                true,
+                &CoinChoice::Automatic,
             )
             .max(0) as u64
     }
