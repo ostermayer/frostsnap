@@ -638,7 +638,7 @@ impl UsbSerialManager {
                                         "ignoring a Frostsnap announcement on a port without \
                                          Frostsnap's USB ids"
                                     );
-                                    self.forget_device(message.from, device_changes);
+                                    self.forget_device_on(port_name, message.from, device_changes);
                                     return;
                                 }
                                 self.handle_announce(
@@ -713,7 +713,11 @@ impl UsbSerialManager {
                                             reason,
                                             "ignoring a signer announcement"
                                         );
-                                        self.forget_device(message.from, device_changes);
+                                        self.forget_device_on(
+                                            port_name,
+                                            message.from,
+                                            device_changes,
+                                        );
                                     }
                                 }
                             }
@@ -779,12 +783,18 @@ impl UsbSerialManager {
         );
     }
 
-    /// Drops `id`'s registration, as a disconnect of its port would.
-    fn forget_device(&mut self, id: DeviceId, changes: &mut Vec<DeviceChange>) {
-        let Some(device_port) = self.device_ports.remove(&id) else {
+    /// Drops `id`'s registration on `port`, as a disconnect of the port would. A registration on
+    /// another port is left alone: anything can claim an id.
+    fn forget_device_on(&mut self, port: &str, id: DeviceId, changes: &mut Vec<DeviceChange>) {
+        if self
+            .device_ports
+            .get(&id)
+            .is_none_or(|device_port| device_port.port != port)
+        {
             return;
-        };
-        if let Some(ids) = self.reverse_device_ports.get_mut(&device_port.port) {
+        }
+        self.device_ports.remove(&id);
+        if let Some(ids) = self.reverse_device_ports.get_mut(port) {
             ids.retain(|device_id| *device_id != id);
         }
         self.registered_devices.remove(&id);

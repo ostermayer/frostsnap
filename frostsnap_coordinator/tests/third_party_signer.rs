@@ -830,3 +830,47 @@ fn a_device_can_only_speak_for_itself_on_its_own_port() {
     ports.say("frostsnap", device, recorded());
     assert_eq!(app_messages_from(&poll(&mut manager), device), 1);
 }
+
+fn disconnected(changes: &[DeviceChange], device: DeviceId) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(c, DeviceChange::Disconnected { id } if *id == device))
+}
+
+/// A refused announcement ends a registration only on the port it arrived on: anything can claim
+/// an id on another port.
+#[test]
+fn a_refused_signer_announcement_elsewhere_leaves_the_registration() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    name_it(&ports, &mut manager, "signer", id, "Bob");
+
+    ports.plug(
+        signer_port("impostor"),
+        vec![signer(id, acme(SignerProtocolVersion(2)))],
+    );
+    let changes = poll(&mut manager);
+    assert!(!disconnected(&changes, id), "{changes:?}");
+    assert!(manager.identity_for_device(id).is_some());
+    assert!(manager.registered_devices().contains(&id));
+}
+
+#[test]
+fn an_ignored_frostsnap_announcement_elsewhere_leaves_the_registration() {
+    let ports = FakePorts::default();
+    let device = new_id();
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    ports.plug(signer_port("impostor"), vec![frostsnap(device)]);
+    let changes = poll(&mut manager);
+    assert!(!disconnected(&changes, device), "{changes:?}");
+    assert!(manager.identity_for_device(device).is_some());
+}
