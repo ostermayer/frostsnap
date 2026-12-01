@@ -75,6 +75,8 @@ struct SeenSigner {
 pub struct DevicePort {
     port: String,
     identity: SignerIdentity,
+    /// Whether the device has sent `SetName` on this connection.
+    named: bool,
 }
 
 /// Whether a port might carry a signer: Frostsnap's USB ids, or a product string that names the
@@ -355,8 +357,14 @@ impl UsbSerialManager {
             self.read_frame(&port_name, &mut device_changes);
         }
 
-        for device_id in self.device_ports.keys() {
+        for (device_id, device_port) in &self.device_ports {
             if self.registered_devices.contains(device_id) {
+                continue;
+            }
+            // A third-party signer is registered only under the name it gives on this
+            // connection. One kept from an earlier connection may be stale: the signer could
+            // have been erased and reset under the same id.
+            if device_port.identity.is_third_party() && !device_port.named {
                 continue;
             }
 
@@ -534,7 +542,12 @@ impl UsbSerialManager {
                             // Only an announced device can be named. A signer that names
                             // itself before it is acked, or is never acked, isn't registered.
                             DeviceSendBody::NeedName => {
-                                if self.device_ports.contains_key(&message.from) {
+                                if let Some(device_port) = self.device_ports.get(&message.from) {
+                                    // A signer with no name has none, whatever it was called
+                                    // before.
+                                    if device_port.identity.is_third_party() {
+                                        self.device_names.remove(&message.from);
+                                    }
                                     device_changes
                                         .push(DeviceChange::NeedsName { id: message.from })
                                 }
@@ -565,9 +578,12 @@ impl UsbSerialManager {
                             DeviceSendBody::SetName { name } => {
                                 let name_string = name.to_string();
                                 let existing_name = self.device_names.get(&message.from);
-                                if self.device_ports.contains_key(&message.from)
-                                    && existing_name != Some(&name_string)
-                                {
+                                let Some(device_port) = self.device_ports.get_mut(&message.from)
+                                else {
+                                    return;
+                                };
+                                device_port.named = true;
+                                if existing_name != Some(&name_string) {
                                     device_changes.push(DeviceChange::NameChange {
                                         id: message.from,
                                         name: name_string,
@@ -683,6 +699,7 @@ impl UsbSerialManager {
             DevicePort {
                 port: port_name.to_string(),
                 identity: identity.clone(),
+                named: false,
             },
         ) {
             self.reverse_device_ports

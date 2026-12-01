@@ -185,8 +185,101 @@ fn third_party_signer_registers_after_ack() {
     assert!(connected_at < needs_name_at && needs_name_at.is_some());
     assert_eq!(manager.identity_for_device(id), Some(identity));
 
-    manager.accept_device_name(id, "Bob".into());
+    let changes = name_it(&ports, &mut manager, "signer", id, "Bob");
+    assert!(changes.iter().any(
+        |c| matches!(c, DeviceChange::Registered { id: r, name } if *r == id && name == "Bob")
+    ));
+}
+
+/// Has `id` name itself `name`, as a signer does when keygen finalizes, and has the app accept
+/// the name as it does on `NameChange`. Returns the changes that follow.
+fn name_it(
+    ports: &FakePorts,
+    manager: &mut UsbSerialManager,
+    port: &str,
+    id: DeviceId,
+    name: &str,
+) -> Vec<DeviceChange> {
+    let name = DeviceName::try_from(name).unwrap();
+    ports.say(port, id, DeviceSendBody::SetName { name: name.clone() });
+    let mut changes = poll(manager);
+    if changes
+        .iter()
+        .any(|c| matches!(c, DeviceChange::NameChange { id: n, .. } if *n == id))
+    {
+        manager.accept_device_name(id, name.to_string());
+        changes.extend(poll(manager));
+    }
+    changes
+}
+
+fn needs_name(changes: &[DeviceChange], device: DeviceId) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(c, DeviceChange::NeedsName { id } if *id == device))
+}
+
+fn name_change(changes: &[DeviceChange], device: DeviceId) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(c, DeviceChange::NameChange { id, .. } if *id == device))
+}
+
+/// The app keeps the names it has accepted, but a signer is only registered under the name it
+/// gives on this connection: it may have been erased and reset under the same id.
+#[test]
+fn a_returning_signer_isnt_registered_under_its_old_name() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    assert!(registered(
+        &name_it(&ports, &mut manager, "signer", id, "Bob"),
+        id
+    ));
+
+    ports.unplug("signer");
+    poll(&mut manager);
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
     let changes = poll(&mut manager);
+    assert!(needs_name(&changes, id));
+    assert!(!registered(&changes, id), "{changes:?}");
+
+    // Its NeedName cleared the old name, so the same name given again is news to the app.
+    let changes = name_it(&ports, &mut manager, "signer", id, "Bob");
+    assert!(name_change(&changes, id));
+    assert!(registered(&changes, id));
+}
+
+#[test]
+fn a_returning_signer_that_names_itself_is_registered() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    name_it(&ports, &mut manager, "signer", id, "Bob");
+
+    ports.unplug("signer");
+    poll(&mut manager);
+    let named = FakeDevice {
+        id,
+        says_first: vec![DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1))],
+        says_after_ack: vec![DeviceSendBody::SetName { name: bob() }],
+    };
+    ports.plug(signer_port("signer"), vec![named]);
+    let changes = poll(&mut manager);
+    assert!(!name_change(&changes, id));
     assert!(changes.iter().any(
         |c| matches!(c, DeviceChange::Registered { id: r, name } if *r == id && name == "Bob")
     ));
@@ -281,8 +374,10 @@ fn a_refused_reannouncement_drops_the_old_registration() {
     );
     let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
     poll(&mut manager);
-    manager.accept_device_name(id, "Bob".into());
-    assert!(registered(&poll(&mut manager), id));
+    assert!(registered(
+        &name_it(&ports, &mut manager, "signer", id, "Bob"),
+        id
+    ));
 
     let eve = DeviceName::try_from("Eve").unwrap();
     ports.say(
@@ -438,8 +533,7 @@ fn upgrade_refuses_when_signer_is_chained() {
     assert!(upgrade_messages(&ports, "chain").is_empty());
     assert_eq!(ports.firmware_bytes("chain"), None);
 
-    manager.accept_device_name(signer_id, "Bob".into());
-    poll(&mut manager);
+    name_it(&ports, &mut manager, "chain", signer_id, "Bob");
     assert_eq!(manager.usb_sender().chained_signers(), ["Bob"]);
 }
 
