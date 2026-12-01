@@ -202,6 +202,36 @@ void main() {
     expect(calls, ['copy abc', 'explore def', 'open abc']);
   });
 
+  testWidgets(
+    'a context menu opened before a refresh acts on the current row',
+    (tester) async {
+      await setWindow(tester, const Size(1280, 800));
+      // Like the wallet view: each refresh builds new rows and a new lookup.
+      var opens = <TxTableRow, String>{};
+      final opened = <String>[];
+      Widget table(String label) {
+        final row = TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5);
+        opens = {row: label};
+        return app(
+          TxTable(
+            rows: [row],
+            onOpen: (row) => opened.add(opens[row]!),
+            onCopyTxid: (_) {},
+            onExplore: (_) {},
+          ),
+        );
+      }
+
+      await tester.pumpWidget(table('first'));
+      await tester.tap(find.text('Received'), buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(table('refreshed'));
+      await tester.tap(find.text('Show details'));
+      await tester.pumpAndSettle();
+      expect(opened, ['refreshed']);
+    },
+  );
+
   testWidgets('header actions show their keys and run the same commands', (
     tester,
   ) async {
