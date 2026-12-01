@@ -574,14 +574,26 @@ impl UsbSerialManager {
 
                         match decoded {
                             DeviceSendBody::NeedName => {
-                                if let Some(device_port) = self.device_ports.get_mut(&message.from)
-                                {
-                                    // A signer with no name has none, whatever it was called
-                                    // before, so it isn't registered until it names itself again.
+                                if let Some(device_port) = self.device_ports.get(&message.from) {
                                     if device_port.identity.is_third_party() {
-                                        device_port.given_name = None;
+                                        // A signer asks for a name only at the start of a
+                                        // connection. Once it has given one, the manager, the
+                                        // app's device list and its protocols all hold it, so a
+                                        // NeedName now is ignored rather than undoing it in one
+                                        // place.
+                                        if device_port.given_name.is_some()
+                                            || self.registered_devices.contains(&message.from)
+                                        {
+                                            event!(
+                                                Level::WARN,
+                                                from = message.from.to_string(),
+                                                "ignoring NeedName from a signer that has a name"
+                                            );
+                                            return;
+                                        }
+                                        // Whatever it was called on an earlier connection, it has
+                                        // no name now.
                                         self.device_names.remove(&message.from);
-                                        self.registered_devices.remove(&message.from);
                                     }
                                     device_changes
                                         .push(DeviceChange::NeedsName { id: message.from })

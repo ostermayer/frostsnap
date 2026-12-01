@@ -959,9 +959,10 @@ fn a_refused_reannouncement_drops_the_queued_ack() {
     assert_eq!(acked, 0);
 }
 
-/// A signer that asks for a name has none, so it is no longer registered under the old one.
+/// A signer asks for a name only at the start of a connection. Once it has given one, a NeedName
+/// is ignored, so the manager, the app's device list and its protocols keep agreeing on its name.
 #[test]
-fn a_registered_signer_that_asks_for_a_name_is_unregistered() {
+fn a_named_signer_cant_ask_for_a_name_again() {
     let ports = FakePorts::default();
     let id = new_id();
     ports.plug(
@@ -969,19 +970,22 @@ fn a_registered_signer_that_asks_for_a_name_is_unregistered() {
         vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
     );
     let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
-    poll(&mut manager);
-    name_it(&ports, &mut manager, "signer", id, "Bob");
-    assert!(manager.registered_devices().contains(&id));
+    assert!(needs_name(&poll(&mut manager), id));
 
+    // Named, but not yet accepted by the app.
+    ports.say("signer", id, DeviceSendBody::SetName { name: bob() });
+    assert!(name_change(&poll(&mut manager), id));
     ports.say("signer", id, DeviceSendBody::NeedName);
     let changes = poll(&mut manager);
-    assert!(needs_name(&changes, id));
-    assert!(!registered(&changes, id), "{changes:?}");
-    assert!(!manager.registered_devices().contains(&id));
+    assert!(!needs_name(&changes, id), "{changes:?}");
+    manager.accept_device_name(id, "Bob".into());
+    assert!(registered(&poll(&mut manager), id));
 
-    let changes = name_it(&ports, &mut manager, "signer", id, "Bob");
-    assert!(name_change(&changes, id));
-    assert!(registered(&changes, id));
+    // Named and registered.
+    ports.say("signer", id, DeviceSendBody::NeedName);
+    let changes = poll(&mut manager);
+    assert!(!needs_name(&changes, id), "{changes:?}");
+    assert!(manager.registered_devices().contains(&id));
 }
 
 /// A device announcing under many ids can't grow a port's record without bound. The record stops
