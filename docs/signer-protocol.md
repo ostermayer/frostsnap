@@ -62,7 +62,9 @@ standard configuration, which is little-endian with variable-length integers, an
 | `0x02` | `Conch`      | Flow control. Unused in v1.                                |
 | `0x03` | `Reset`      | The sender is about to restart. Nothing follows.           |
 
-Later kinds are reserved, and a receiver ignores them.
+Kinds `0x04` to `0x0c` are reserved (`Unused8` to `Unused0`), and a receiver ignores them. Any
+other kind is a decode error: the app drops the port and starts over, and Frostsnap firmware
+stops.
 
 ### Magic bytes
 
@@ -94,8 +96,11 @@ device they are from and which devices they are for (section 2).
 A v1 third-party signer has no downstream port and need not forward anything. A USB signer can't
 sit behind a Frostsnap device unless it also speaks that UART link. If one does, the Frostsnap
 device forwards its messages as it would any other device's. But the app won't upgrade Frostsnap
-firmware until it is unplugged, because the image would be forwarded to it. The app says: "Unplug {name} before
-upgrading: it is chained behind a Frostsnap device."
+firmware until it is unplugged, because the image would be forwarded to it, and Frostsnap
+firmware waits for every device behind it to take each chunk. That holds for any signer that has
+announced behind a Frostsnap device, including one the app refused. The app checks when the
+upgrade starts, while the user confirms, and again just before it sends the image, and says:
+"Unplug {name} before upgrading: it is chained behind a Frostsnap device."
 
 ## 2. Messages
 
@@ -109,6 +114,10 @@ A `Message` frame from a signer is a `frostsnap_comms::DeviceSendMessage<WireDev
 - `body`: a `frostsnap_comms::WireDeviceSendBody`. A signer MUST send every body as `EncapsV0`
   (`0x07`), which holds a varint length and then one bincode-encoded
   `frostsnap_comms::DeviceSendBody`. The other variants exist for older Frostsnap firmware.
+
+The app believes `from` only on the port that id announced on. It drops every message except
+`AnnounceSigner`, `Announce` and `Debug` from an id that hasn't announced on the port it arrived
+on.
 
 ### App to signer
 
@@ -150,10 +159,13 @@ id `id` is `01 01 01 <id> 05 06 01 00 03 42 6f 62`.
 | `model`            | `String`                | Which signer it is, shown to the user.        |
 | `software_version` | `String`                | Its software version, shown to the user.      |
 
-Each string MUST be 1 to 32 bytes of UTF-8 (`ANNOUNCE_FIELD_MAX`) with no control characters.
-The app neither acks nor registers an announcement that breaks these rules, or that names a
-protocol version the app doesn't support (section 4). It logs it, ignores any name the signer
-sends, and the signer stays out.
+Each string MUST be 1 to 32 bytes (`ANNOUNCE_FIELD_MAX`) of printable ASCII, `0x20` to `0x7e`,
+and MUST NOT start or end with a space. The app neither acks nor registers an announcement that
+breaks these rules, or that names a protocol version the app doesn't support (section 4). It logs
+it, ignores any name the signer sends, and the signer stays out.
+
+An announcement starts a new connection, even under an id the app knows. If the app refuses an
+announcement from an id it had registered, that registration ends as if the port had gone.
 
 The announcement of protocol v1, maker "Acme", model "S1" and software version "0.1.0" is this
 `WireDeviceSendBody`:
@@ -191,15 +203,36 @@ app too old for any signer and one too old for the signer's protocol version.
 `NeedName` is `07 01 05`. `SetName` with the name "Bob" is `07 05 03 03 42 6f 62`. A name is a
 `frostsnap_comms::DeviceName`, at most 14 characters.
 
-The app lists a signer once it asks for a name or gives one. While the user names a new signer,
-the app sends `Naming(NameCommand::Preview(name))` for it to show. The signer saves the name when
-keygen finalizes, then sends `SetName`. A signer with a name is ready to sign.
+The app lists a signer once it asks for a name or gives one. It registers a signer only under
+the name the signer gives on this connection: a name the app kept from an earlier connection
+isn't used, and `NeedName` clears it. A registered signer is ready to sign.
+
+While the user names a signer, the app sends `Naming(NameCommand::Preview(name))` for it to show.
+A signer MUST keep the latest preview as its pending name, and drop it on `Cancel` and whenever
+the handshake starts over. When one of these finishes with a name pending, the signer saves the
+name and sends `SetName`, as Frostsnap firmware does:
+
+- `KeyGen(Finalize)`, which Frostsnap firmware refuses to finish without a pending name;
+- `Restoration(SavePhysicalBackup2)` or `Restoration(SavePhysicalBackup)`, likewise;
+- `Restoration(Consolidate)`, if a name is pending.
 
 ### Starting over
 
-If the app's magic bytes arrive again after the handshake, the app has started over: the signer
-begins again at step 2. A signer MUST NOT send magic bytes again on its own. The app drops a port
-that does and starts over.
+The app's magic bytes mean different things at different points:
+
+- **Before the signer replies,** they start the handshake (step 2).
+- **Between its reply and the ack,** a few more can arrive: the app writes them every 100 ms until
+  it reads the reply, so some cross it in flight. A signer MUST NOT treat those as a restart. If
+  they keep arriving, the app didn't see the reply, and the signer MUST start over at step 2.
+  Frostsnap firmware does that once more than 9 of its reads have ended with the app's magic
+  bytes (`MAGIC_BYTES_RESET_THRESHOLD` in `device/src/esp32_run.rs`), about a second at the app's
+  100 ms period.
+- **After the ack,** they mean the app has started over, for example after reopening the port.
+  The signer MUST drop whatever is in progress, its pending name included, and start over at
+  step 2.
+
+A signer MUST NOT send magic bytes except in reply to the app's. The app drops a port that sends
+them after the handshake, and starts over.
 
 ## 4. Versioning
 
@@ -253,13 +286,20 @@ Frostsnap firmware doesn't announce a protocol version. It still announces
 the version and features, as before (`frostsnap_comms/src/firmware_version.rs`). Protocol versions
 number the signer protocol from here on. They don't renumber Frostsnap's releases.
 
-A third-party signer MUST NOT send `Announce`.
+A third-party signer MUST NOT send `Announce`. The app ignores `Announce` on a port it opened
+only for its product string, so such a port can't be taken for Frostsnap hardware.
+
+**Known limitation:** announcements aren't authenticated. A signer using Frostsnap's own USB ids
+could send `Announce` with a Frostsnap digest and be taken for Frostsnap firmware. The genuine
+check is what tells real Frostsnap hardware apart: such a signer would fail it and stay
+"Unverified".
 
 ### Messages only for Frostsnap firmware
 
-The app's USB manager never sends these to a third-party signer, either on the signer's own port
-or addressed to its id. A signer chained behind a Frostsnap device could still be forwarded a
-broadcast one by that device, so a signer MUST ignore any of these it receives. They are:
+The app never addresses one of these to a third-party signer's id, and never sends one on a port
+where third-party signers are the only devices. A signer chained behind a Frostsnap device can
+still receive one, forwarded by that device as a broadcast, so a signer MUST ignore any of these
+it receives. They are:
 
 - **Firmware upgrade:** `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`, `PrepareUpgrade2`,
   `EnterUpgradeMode`) and the firmware image that follows;
@@ -294,7 +334,12 @@ Paths below are relative to those crates: `comms::` is `frostsnap_comms` and `co
 
 | Message  | Direction    | Purpose                                                                 | Rust type                            |
 | -------- | ------------ | ----------------------------------------------------------------------- | ------------------------------------ |
-| `Cancel` | app → signer | Drop whatever is in progress: pending keygen, signing or name preview.  | `comms::CoordinatorSendBody::Cancel` |
+| `Cancel` | app → signer | Dismiss whatever is in progress or on screen, and the pending name.     | `comms::CoordinatorSendBody::Cancel` |
+
+The app sends `Cancel`, to one signer or to all, when the user cancels keygen, signing, nonce
+generation, address verification, a backup being shown, checked or entered, naming a new signer,
+or an erase not yet confirmed. A signer MUST then dismiss any of these it has in progress or on
+screen and drop its pending name.
 
 ### Keygen
 
@@ -359,6 +404,10 @@ Paths below are relative to those crates: `comms::` is `frostsnap_comms` and `co
 | --------------------- | ------------ | --------------------------------------------------------------------------- | --------------------------------------- |
 | `DataErase`           | app → signer | Erase everything, once the user confirms on the signer.                     | `comms::CoordinatorSendBody::DataErase` |
 | `Misc(EraseConfirmed)`| signer → app | The user confirmed, and erasing has started. The signer then sends `Reset`. | `comms::CommsMisc::EraseConfirmed`      |
+
+After an erase a signer MUST start over with a new device id, as Frostsnap firmware does: erasing
+wipes the seed its keypair comes from, and it makes a new one when it restarts. Nothing about the
+erased signer, its name included, carries over to the new id.
 
 ### Diagnostics
 

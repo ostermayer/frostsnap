@@ -215,6 +215,22 @@ mod test {
         assert_eq!(frame(ReceiveSerial::<Downstream>::Reset), [0x03]);
     }
 
+    /// docs/signer-protocol.md: kinds 0x04 to 0x0c are reserved and decode, so a receiver can
+    /// ignore them; any later kind is a decode error.
+    #[test]
+    fn reserved_frame_kinds() {
+        let kind = |byte: u8| {
+            bincode::decode_from_slice::<ReceiveSerial<Downstream>, _>(&[byte], BINCODE_CONFIG)
+        };
+        for reserved in 0x04..=0x0c {
+            assert!(kind(reserved).is_ok(), "{reserved:#04x}");
+        }
+        assert!(matches!(
+            kind(0x0d),
+            Err(DecodeError::UnexpectedVariant { found: 13, .. })
+        ));
+    }
+
     /// The other frames docs/signer-protocol.md quotes: naming, and cancel.
     #[test]
     fn naming_and_cancel_frames() {
