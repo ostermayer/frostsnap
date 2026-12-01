@@ -6,6 +6,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -589,6 +590,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
   signersDone(BuildContext context) async {
     final currentPlan = plan;
     if (currentPlan == null) return;
+    final ready = await prepareSignature(
+      context,
+      devices: selection.selected(),
+      nonces: currentPlan.inputCount(),
+    );
+    if (!ready || !context.mounted) return;
 
     final UnsignedTx unsignedTx;
     try {

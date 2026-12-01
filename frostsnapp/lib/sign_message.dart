@@ -7,6 +7,7 @@ import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/wallet_key_mismatch.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
@@ -41,6 +42,9 @@ class SignMessagePage extends StatelessWidget {
     return SafeArea(child: scrollView);
   }
 }
+
+/// A message is signed once, which takes one nonce from each device.
+const _messageSignatures = 1;
 
 class SignMessageForm extends StatefulWidget {
   final FrostKey frostKey;
@@ -111,6 +115,12 @@ class _SignMessageFormState extends State<SignMessageForm> {
 
   Future<void> _submit(BuildContext context) async {
     final message = _messageController.text;
+    final ready = await prepareSignature(
+      context,
+      devices: selection.selected(),
+      nonces: _messageSignatures,
+    );
+    if (!ready || !context.mounted) return;
     final signingStream = coord
         .startSigning(
           accessStructureRef: accessStructure.accessStructureRef(),

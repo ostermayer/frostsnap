@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
@@ -242,6 +243,12 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   }
 
   Future<void> _sign(BuildContext context) async {
+    final ready = await prepareSignature(
+      context,
+      devices: selection.selected(),
+      nonces: plan!.inputCount(),
+    );
+    if (!ready || !context.mounted) return;
     final walletCtx = WalletContext.of(context)!;
     final fsCtx = FrostsnapContext.of(context)!;
     final UnsignedTx unsignedTx;

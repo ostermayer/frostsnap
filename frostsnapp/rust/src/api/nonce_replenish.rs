@@ -1,16 +1,18 @@
-use std::collections::HashSet;
-
 use crate::{frb_generated::StreamSink, sink_wrap::SinkWrap};
-use anyhow::Result;
 use flutter_rust_bridge::frb;
 pub use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
-use frostsnap_core::{coordinator::NonceReplenishRequest, DeviceId};
+use frostsnap_core::DeviceId;
 
 #[frb(mirror(NonceReplenishState), unignore)]
 pub struct _NonceReplenishState {
-    pub devices: HashSet<DeviceId>,
-    pub completed_streams: u32,
-    pub total_streams: u32,
+    pub devices: Vec<DeviceId>,
+    pub ready: Vec<DeviceId>,
+    pub working: Vec<DeviceId>,
+    pub unplugged: Vec<DeviceId>,
+    pub short: Vec<DeviceId>,
+    pub held: Vec<DeviceId>,
+    pub not_responding: Vec<DeviceId>,
+    pub unnamed: Vec<DeviceId>,
     pub abort: bool,
 }
 
@@ -21,36 +23,24 @@ impl NonceReplenishState {
 }
 
 impl super::coordinator::Coordinator {
+    /// The devices that have to top up before they can sign something that takes `nonces`.
     #[frb(sync)]
-    pub fn create_nonce_request(&self, devices: Vec<DeviceId>) -> NonceRequest {
-        NonceRequest {
-            inner: self
-                .0
-                .nonce_replenish_request(devices.into_iter().collect()),
-        }
+    pub fn devices_to_prepare(&self, devices: Vec<DeviceId>, nonces: u32) -> Vec<DeviceId> {
+        self.0
+            .devices_to_prepare(devices.into_iter().collect(), nonces)
     }
 
-    pub fn replenish_nonces(
+    /// Tops up `devices` until each can sign something that takes `nonces`.
+    pub fn prepare_devices(
         &self,
-        nonce_request: NonceRequest,
         devices: Vec<DeviceId>,
+        nonces: u32,
         event_stream: StreamSink<NonceReplenishState>,
-    ) -> Result<()> {
-        self.0.replenish_nonces(
-            nonce_request.inner,
+    ) {
+        self.0.prepare_devices(
             devices.into_iter().collect(),
+            nonces,
             SinkWrap(event_stream),
         )
-    }
-}
-
-pub struct NonceRequest {
-    inner: NonceReplenishRequest,
-}
-
-impl NonceRequest {
-    #[frb(sync)]
-    pub fn some_nonces_requested(&self) -> bool {
-        self.inner.some_nonces_requested()
     }
 }

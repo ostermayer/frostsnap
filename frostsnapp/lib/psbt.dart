@@ -9,6 +9,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -96,6 +97,19 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     Psbt psbt,
     UnsignedTx unsignedTx,
   ) async {
+    final ready = await prepareSignature(
+      context,
+      devices: selection.selected(),
+      nonces: unsignedTx.ownedInputCount(),
+    );
+    if (!ready) {
+      // Keep it, so the user can choose other devices and continue.
+      if (mounted) {
+        setState(() => awaitingSigners = (psbt: psbt, unsignedTx: unsignedTx));
+      }
+      return;
+    }
+    if (!context.mounted) return;
     final fsCtx = FrostsnapContext.of(context)!;
     final psbtMan = fsCtx.psbtManager;
     final walletCtx = WalletContext.of(context)!;

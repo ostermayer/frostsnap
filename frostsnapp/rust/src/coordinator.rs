@@ -18,7 +18,8 @@ use frostsnap_coordinator::frostsnap_comms::{
 };
 use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
-use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
+use frostsnap_coordinator::nonce_replenish::{NonceReplenishProtocol, NonceReplenishState};
+use frostsnap_coordinator::nonce_topup::{self, NonceTopups};
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
 use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::verify_address::{VerifyAddressProtocol, VerifyAddressProtocolState};
@@ -34,9 +35,9 @@ use frostsnap_core::coordinator::restoration::{
 };
 use frostsnap_core::coordinator::{
     BeginKeygen, CoordAccessStructure, CoordFrostKey, CoordinatorSend, CoordinatorToUserMessage,
-    FrostCoordinator, NonceReplenishRequest,
+    FrostCoordinator,
 };
-use frostsnap_core::device::KeyPurpose;
+use frostsnap_core::device::{KeyPurpose, NONCE_BATCH_SIZE};
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
 use frostsnap_core::{
     message, schnorr_fun::frost::ShareIndex, AccessStructureRef, DeviceId, KeyId, KeygenId,
@@ -49,11 +50,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tracing::{event, Level};
-const N_NONCE_STREAMS: usize = 4;
 
 /// Lock order: when holding more than one of these at once, take them in this order:
 ///
-/// `coordinator` → `db` → `ui_stack` → `device_list`
+/// `coordinator` → `db` → `ui_stack` → `nonce_topups` → `device_list`
 ///
 /// The worker thread in [`FfiCoordinator::start`] holds them in that order on every
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
@@ -70,6 +70,7 @@ pub struct FfiCoordinator {
     firmware_upgrade_progress: Arc<Mutex<Option<Box<dyn Sink<f32>>>>>,
     device_list: Arc<Mutex<DeviceList>>,
     device_list_stream: Arc<Mutex<Option<Box<dyn Sink<DeviceListUpdate>>>>>,
+    nonce_topups: Arc<Mutex<NonceTopups>>,
     // // persisted things
     pub(crate) db: Arc<Mutex<rusqlite::Connection>>,
     device_names: Arc<Mutex<Persisted<DeviceNames>>>,
@@ -87,21 +88,13 @@ pub(crate) struct SignerDevice {
     pub id: DeviceId,
     pub name: Option<String>,
     pub share_index: ShareIndex,
+    /// How many nonces it can sign with, once topped up if it has to be.
     pub nonces: u32,
 }
 
 pub(crate) struct Signers {
     pub threshold: u16,
     pub devices: Vec<SignerDevice>,
-}
-
-fn best_nonce_stream(coordinator: &FrostCoordinator, id: DeviceId) -> u32 {
-    coordinator
-        .nonces_available(id)
-        .values()
-        .copied()
-        .max()
-        .unwrap_or(0)
 }
 
 impl FfiCoordinator {
@@ -142,6 +135,7 @@ impl FfiCoordinator {
             firmware_upgrade_progress: Default::default(),
             device_list: Default::default(),
             device_list_stream: Default::default(),
+            nonce_topups: Default::default(),
             usb_sender,
             firmware_bin,
             db,
@@ -178,6 +172,7 @@ impl FfiCoordinator {
         let device_list = self.device_list.clone();
         let device_list_stream = self.device_list_stream.clone();
         let genuine_check = self.genuine_check.clone();
+        let nonce_topups = self.nonce_topups.clone();
 
         let handle = std::thread::spawn(move || {
             loop {
@@ -233,6 +228,7 @@ impl FfiCoordinator {
                 let mut messages_from_devices = vec![];
                 let mut db = db_loop.lock().unwrap();
                 let mut ui_stack = ui_stack.lock().unwrap();
+                let mut nonce_topups = nonce_topups.lock().unwrap();
                 let mut genuine = genuine_check.as_ref().map(|g| g.lock().unwrap());
 
                 // process new messages from devices
@@ -257,7 +253,7 @@ impl FfiCoordinator {
                                     }
                                 }
                             }
-                            DeviceChange::Registered { id, .. } => {
+                            DeviceChange::Registered { id, port, .. } => {
                                 let pending = coordinator.pending_physical_consolidations(id);
                                 if !pending.is_empty() {
                                     device_list.set_recovery_mode(
@@ -275,20 +271,13 @@ impl FfiCoordinator {
                                 );
 
                                 if let Some(connected_device) = device_list.get_device(id) {
-                                    // we only send some messages out if the device has up to date firmware
-                                    if connected_device.firmware_is_up_to_date() {
-                                        // coordinator_outbox.extend(
-                                        //     coordinator.maybe_request_nonce_replenishment(
-                                        //         &BTreeSet::from([id]),
-                                        //         N_NONCE_STREAMS,
-                                        //         &mut rand::thread_rng(),
-                                        //     ),
-                                        // );
-                                    }
+                                    let current = connected_device.firmware_is_current();
+                                    nonce_topups.connected(id, current, port);
                                 }
                             }
                             DeviceChange::Disconnected { id } => {
                                 ui_stack.disconnected(id);
+                                nonce_topups.disconnected(id);
                                 if let Some(g) = &mut genuine {
                                     g.MUTATE_NO_PERSIST().disconnected(id);
                                 }
@@ -377,6 +366,14 @@ impl FfiCoordinator {
                     match app_message.body {
                         AppMessageBody::Core(core_message) => {
                             let core_message = *core_message;
+                            if !accept_device_message(
+                                &mut nonce_topups,
+                                app_message.from,
+                                &app_message.port,
+                                &core_message,
+                            ) {
+                                continue;
+                            }
                             let result = coordinator.staged_mutate(&mut *db, |coordinator| {
                                 match coordinator
                                     .recv_device_message(app_message.from, core_message)
@@ -411,6 +408,21 @@ impl FfiCoordinator {
                     }
                 }
 
+                // Answers to nonce top-ups are the top-ups' business, not the UI's.
+                coordinator_outbox.retain(|send| {
+                    !matches!(
+                        send,
+                        CoordinatorSend::ToUser(CoordinatorToUserMessage::ReplenishedNonces { .. })
+                    )
+                });
+                coordinator_outbox.extend(nonce_topups.poll(
+                    &coordinator,
+                    &mut ui_stack,
+                    std::time::Instant::now(),
+                    &mut rand::thread_rng(),
+                ));
+
+                drop(nonce_topups);
                 drop(genuine);
                 drop(coordinator);
                 drop(db);
@@ -527,17 +539,21 @@ impl FfiCoordinator {
     }
 
     pub fn nonces_available(&self, id: DeviceId) -> u32 {
-        best_nonce_stream(&self.coordinator.lock().unwrap(), id)
+        nonce_topup::best_stream(&self.coordinator.lock().unwrap(), id)
     }
 
     pub(crate) fn signers(&self, access_structure: &CoordAccessStructure) -> Signers {
         let mut shares: Vec<_> = access_structure.iter_shares().collect();
         shares.sort_by_key(|&(_, share_index)| share_index);
+        // A device short of nonces tops up before it signs, so what limits it is a full stream.
+        // Firmware before v0.1.0 makes streams of 10, but the app knows a device's firmware only
+        // while it's plugged in, and the list has devices that aren't. Preparing the signature
+        // says when such a device can't sign that many inputs at once.
         let nonces: Vec<_> = {
             let coordinator = self.coordinator.lock().unwrap();
             shares
                 .iter()
-                .map(|&(id, _)| best_nonce_stream(&coordinator, id))
+                .map(|&(id, _)| nonce_topup::best_stream(&coordinator, id).max(NONCE_BATCH_SIZE))
                 .collect()
         };
         let device_names = self.device_names.lock().unwrap();
@@ -556,30 +572,31 @@ impl FfiCoordinator {
         }
     }
 
-    pub fn nonce_replenish_request(&self, devices: BTreeSet<DeviceId>) -> NonceReplenishRequest {
-        self.coordinator
-            .lock()
-            .unwrap()
-            .MUTATE_NO_PERSIST()
-            .maybe_request_nonce_replenishment(&devices, N_NONCE_STREAMS, &mut rand::thread_rng())
+    /// The devices that have to top up their nonces before they can sign something that takes
+    /// `nonces` of them.
+    pub fn devices_to_prepare(&self, devices: BTreeSet<DeviceId>, nonces: u32) -> Vec<DeviceId> {
+        let coordinator = self.coordinator.lock().unwrap();
+        let nonce_topups = self.nonce_topups.lock().unwrap();
+        devices
+            .into_iter()
+            .filter(|&id| !nonce_topups.ready_to_sign(&coordinator, id, nonces))
+            .collect()
     }
 
-    pub fn replenish_nonces(
+    /// Tops up `devices` until each can sign something that takes `nonces`.
+    pub fn prepare_devices(
         &self,
-        nonce_request: NonceReplenishRequest,
         devices: BTreeSet<DeviceId>,
-        sink: impl Sink<frostsnap_coordinator::nonce_replenish::NonceReplenishState>,
-    ) -> anyhow::Result<()> {
-        let ui_protocol = frostsnap_coordinator::nonce_replenish::NonceReplenishProtocol::new(
-            devices,
-            nonce_request,
-            sink,
-        );
-
+        nonces: u32,
+        sink: impl Sink<NonceReplenishState>,
+    ) {
+        let mut ui_protocol = NonceReplenishProtocol::new(devices, nonces, sink);
+        // So the first state doesn't ask for devices that are already plugged in.
+        for device in self.device_list.lock().unwrap().devices() {
+            ui_protocol.connected(device.id, device.device_mode());
+        }
         ui_protocol.emit_state();
         self.start_protocol(ui_protocol);
-
-        Ok(())
     }
 
     pub fn start_signing(
@@ -634,6 +651,12 @@ impl FfiCoordinator {
         let signing = ui_stack
             .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
             .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
+
+        // Its answer could give back the nonces this request uses. The signing state is sent
+        // again when it answers, and the request is made then.
+        if self.nonce_topups.lock().unwrap().is_busy(device_id) {
+            return Ok(());
+        }
 
         let sign_req = coordinator.staged_mutate(&mut *db, |coordinator| {
             Ok(coordinator.request_device_sign(session_id, device_id, encryption_key))
@@ -1549,6 +1572,32 @@ impl FfiCoordinator {
     }
 }
 
+/// Whether to pass a device's message, which came in on `port`, to the coordinator. A nonce
+/// answer goes through only if it answers the request the device is working on (see
+/// [`NonceTopups::accept_answer`]).
+fn accept_device_message(
+    nonce_topups: &mut NonceTopups,
+    from: DeviceId,
+    port: &str,
+    message: &message::DeviceToCoordinatorMessage,
+) -> bool {
+    let message::DeviceToCoordinatorMessage::Signing(
+        message::signing::DeviceSigning::NonceResponse { segments },
+    ) = message
+    else {
+        return true;
+    };
+    let accepted = nonce_topups.accept_answer(from, port, segments);
+    if !accepted {
+        event!(
+            Level::WARN,
+            from = from.to_string(),
+            "ignoring a nonce answer to no request the device is working on"
+        );
+    }
+    accepted
+}
+
 fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
     let keys = coordinator
         .iter_keys()
@@ -1653,6 +1702,110 @@ mod test {
         assert_takes_coordinator_first(&ffi, move |ffi| {
             let _ = ffi.request_device_sign(device_id, session_id, SymmetricKey([3; 32]));
         });
+    }
+
+    /// A device still answering a nonce top-up isn't asked to sign yet: its answer could give
+    /// back the nonces the request uses.
+    #[test]
+    fn request_device_sign_waits_for_a_device_topping_up() {
+        use frostsnap_coordinator::signing::SigningDispatcher;
+        let ffi = ffi_coordinator();
+        let device_id = DeviceId([2; 33]);
+        {
+            // A device that preparing a signature waits on is asked for nonces.
+            let coordinator = ffi.coordinator.lock().unwrap();
+            let mut ui_stack = ffi.ui_stack.lock().unwrap();
+            let mut nonce_topups = ffi.nonce_topups.lock().unwrap();
+            nonce_topups.connected(device_id, false, "usb0".into());
+            ui_stack.push(NonceReplenishProtocol::new([device_id].into(), 1, ()));
+            let now = std::time::Instant::now();
+            let sends =
+                nonce_topups.poll(&coordinator, &mut ui_stack, now, &mut rand::thread_rng());
+            assert_eq!(sends.len(), 1);
+            let _ = ui_stack.cancel_all();
+        }
+        let session_id = SignSessionId([2; SignSessionId::LEN]);
+        let mut signing =
+            SigningDispatcher::new([device_id].into(), KeyId([1; 32]), session_id, ());
+        signing.connected(device_id, DeviceMode::Ready);
+        ffi.start_protocol(signing);
+
+        // The session is made up, so reaching the core would panic.
+        ffi.request_device_sign(device_id, session_id, SymmetricKey([3; 32]))
+            .unwrap();
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let signing = ui_stack.get_mut::<SigningDispatcher>().unwrap();
+        assert!(signing.connected_but_need_request.contains(&device_id));
+    }
+
+    /// Only an answer to the request a device is working on reaches the coordinator: a late one
+    /// could rewind a stream that signing has used.
+    #[test]
+    fn only_awaited_nonce_answers_reach_the_coordinator() {
+        use frostsnap_core::message::signing::{CoordinatorSigning, DeviceSigning};
+        use frostsnap_core::message::{CoordinatorToDeviceMessage, DeviceToCoordinatorMessage};
+        use frostsnap_core::nonce_stream::{NonceStreamId, NonceStreamSegment};
+        let device_id = DeviceId([2; 33]);
+        let answer = |stream_id| {
+            DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
+                segments: vec![NonceStreamSegment {
+                    stream_id,
+                    nonces: [frostsnap_core::schnorr_fun::binonce::NonceKeyPair::random(
+                        &mut rand::thread_rng(),
+                    )
+                    .public()]
+                    .into(),
+                    index: 0,
+                }],
+            })
+        };
+        let other_stream = NonceStreamId([9; 16]);
+        let mut nonce_topups = NonceTopups::default();
+        nonce_topups.connected(device_id, false, "usb0".into());
+        assert!(!accept_device_message(
+            &mut nonce_topups,
+            device_id,
+            "usb0",
+            &answer(other_stream)
+        ));
+
+        let mut ui_stack = UiStack::default();
+        ui_stack.push(NonceReplenishProtocol::new([device_id].into(), 1, ()));
+        let now = std::time::Instant::now();
+        let sends = nonce_topups.poll(
+            &FrostCoordinator::new(),
+            &mut ui_stack,
+            now,
+            &mut rand::thread_rng(),
+        );
+        let [CoordinatorSend::ToDevice {
+            message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::OpenNonceStreams(open)),
+            ..
+        }] = &sends[..]
+        else {
+            panic!("asked for one stream");
+        };
+        let asked = open.streams[0].stream_id;
+        assert!(!accept_device_message(
+            &mut nonce_topups,
+            device_id,
+            "usb0",
+            &answer(other_stream)
+        ));
+        assert!(
+            !accept_device_message(&mut nonce_topups, device_id, "hub", &answer(asked)),
+            "another port"
+        );
+        assert!(accept_device_message(
+            &mut nonce_topups,
+            device_id,
+            "usb0",
+            &answer(asked)
+        ));
+        assert!(
+            !accept_device_message(&mut nonce_topups, device_id, "usb0", &answer(asked)),
+            "answered"
+        );
     }
 
     #[test]
