@@ -750,6 +750,9 @@ impl UsbSerialManager {
                 given_name: None,
             },
         ) {
+            if let Some(port) = self.ready.get_mut(&old_port.port) {
+                port.unqueue_for(from);
+            }
             self.reverse_device_ports
                 .entry(old_port.port)
                 .or_default()
@@ -794,6 +797,9 @@ impl UsbSerialManager {
             return;
         }
         self.device_ports.remove(&id);
+        if let Some(ready) = self.ready.get_mut(port) {
+            ready.unqueue_for(id);
+        }
         if let Some(ids) = self.reverse_device_ports.get_mut(port) {
             ids.retain(|device_id| *device_id != id);
         }

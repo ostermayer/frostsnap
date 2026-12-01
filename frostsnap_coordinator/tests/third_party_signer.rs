@@ -874,3 +874,87 @@ fn an_ignored_frostsnap_announcement_elsewhere_leaves_the_registration() {
     assert!(!disconnected(&changes, device), "{changes:?}");
     assert!(manager.identity_for_device(device).is_some());
 }
+
+fn challenge() -> CoordinatorSendBody {
+    genuine_check::CoordinatorMessage::RequestFactoryAttestation {
+        challenge: GenuineChallenge([1; 32]),
+    }
+    .into()
+}
+
+/// A port sends one queued message per poll. What was queued for an id's old connection mustn't
+/// go out after the id announces again as something else.
+#[test]
+fn a_reannouncement_drops_what_was_queued_for_the_old_connection() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(frostsnap_port("port"), vec![frostsnap(id)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    for _ in 0..3 {
+        manager
+            .usb_sender()
+            .send(CoordinatorSendMessage::to(id, challenge()));
+    }
+    manager.poll_ports();
+    let challenged = |ports: &FakePorts| {
+        ports
+            .received_for("port", id)
+            .iter()
+            .filter(|body| matches!(body, Some(CoordinatorSendBody::GenuineCheck(_))))
+            .count()
+    };
+    assert_eq!(
+        challenged(&ports),
+        1,
+        "one queued message goes out per poll"
+    );
+
+    ports.say(
+        "port",
+        id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+    );
+    poll(&mut manager);
+    assert_eq!(
+        manager.identity_for_device(id).map(|i| i.is_third_party()),
+        Some(true)
+    );
+    assert_eq!(challenged(&ports), 1);
+}
+
+#[test]
+fn a_refused_reannouncement_drops_the_queued_ack() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("chain"), vec![frostsnap(device)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    // Messages for the Frostsnap device ahead of it hold the signer's ack in the queue.
+    for _ in 0..3 {
+        manager.usb_sender().send(CoordinatorSendMessage::to(
+            device,
+            CoordinatorSendBody::Cancel,
+        ));
+    }
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+    );
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SignerProtocolVersion(2))),
+    );
+    poll(&mut manager);
+    assert_eq!(manager.identity_for_device(signer_id), None);
+    let acked = ports
+        .received_for("chain", signer_id)
+        .iter()
+        .filter(|body| matches!(body, Some(CoordinatorSendBody::AnnounceAck)))
+        .count();
+    assert_eq!(acked, 0);
+}

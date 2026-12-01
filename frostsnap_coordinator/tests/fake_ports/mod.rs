@@ -145,6 +145,21 @@ impl FakePorts {
             .collect()
     }
 
+    /// Every message the coordinator sent down `port` addressed to `id` by name, decoded where it
+    /// can be.
+    pub fn received_for(&self, port: &str, id: DeviceId) -> Vec<Option<CoordinatorSendBody>> {
+        let state = self.state(port);
+        let state = state.lock().unwrap();
+        state
+            .received
+            .iter()
+            .filter(|message| {
+                matches!(&message.target_destinations, Destination::Particular(ids) if ids.contains(&id))
+            })
+            .map(|message| message.message_body.clone().decode())
+            .collect()
+    }
+
     /// Firmware bytes written down `port` after `EnterUpgradeMode`, or `None` if it never came.
     pub fn firmware_bytes(&self, port: &str) -> Option<usize> {
         self.state(port).lock().unwrap().firmware_bytes
