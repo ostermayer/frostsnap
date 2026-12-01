@@ -9,7 +9,7 @@ use crate::PortOpenError;
 use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
-use frostsnap_comms::signer_protocol::SignerAnnouncement;
+use frostsnap_comms::signer_protocol::{SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS};
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
 use frostsnap_comms::{
@@ -96,10 +96,7 @@ fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
     if let Err(e) = announcement.validate() {
         return Some(e.to_string());
     }
-    announcement
-        .protocol
-        .features()
-        .is_none()
+    (!SUPPORTED_SIGNER_PROTOCOLS.contains(&announcement.protocol))
         .then(|| format!("protocol {} is not supported", announcement.protocol))
 }
 

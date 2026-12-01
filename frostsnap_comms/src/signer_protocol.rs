@@ -408,6 +408,20 @@ mod test {
         }
     }
 
+    /// The app accepts exactly the versions in the list, and asks each for its features, so the
+    /// two must agree on every version.
+    #[test]
+    fn supported_versions_are_exactly_those_with_features() {
+        for n in 0..=u16::MAX {
+            let version = SignerProtocolVersion(n);
+            assert_eq!(
+                version.features().is_some(),
+                SUPPORTED_SIGNER_PROTOCOLS.contains(&version),
+                "{version}"
+            );
+        }
+    }
+
     #[test]
     fn v1_features() {
         assert_eq!(
