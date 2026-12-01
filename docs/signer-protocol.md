@@ -21,8 +21,9 @@ A signer is a USB CDC-ACM serial device. The app opens a serial port when either
 - its USB product string is exactly `FROST Signer`
   (`frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT`).
 
-The match is case-sensitive, nothing is trimmed, and a prefix doesn't count: `FROST signer`,
-`FROST Signer ` and `My FROST Signer` are not opened. A port with neither is never opened.
+The app compares the string exactly as the platform reports it: case-sensitive, nothing trimmed,
+and a prefix doesn't count. `FROST signer`, `FROST Signer ` and `My FROST Signer` are not opened
+(but see Linux below). A port with neither is never opened.
 
 A signer from another maker SHOULD keep its maker's own USB ids and MUST set the product string.
 
@@ -31,8 +32,9 @@ Platform notes:
 - **Android** matches the product string with a `product-name` entry in the app's USB device
   filter (`frostsnapp/android/app/src/main/res/xml/device_filter.xml`).
 - **Linux** needs the app's udev rule to open the port. It matches
-  `ATTRS{product}=="FROST Signer"`. The desktop app reads the product string from sysfs and trims
-  surrounding whitespace.
+  `ATTRS{product}=="FROST Signer"`. The desktop app reads the product string from sysfs through
+  the `serialport` library, which trims surrounding whitespace, so on Linux `FROST Signer ` is
+  opened too. A signer's string MUST be exactly `FROST Signer`.
 - **macOS** reads the IOKit `USB Product Name`.
 - **Windows: known limitation.** The serial port library the app uses (`serialport` 4.9) reports
   the port's Windows friendly name, such as `USB Serial Device (COM3)`, in place of the USB
@@ -84,14 +86,15 @@ magic bytes. A signer SHOULD send it before it restarts.
 
 ### The daisy chain
 
-Frostsnap devices have a second, downstream port. Each forwards frames from the devices behind it
-to the app and from the app to them, so several devices can share one port. Messages say which
+Frostsnap devices have a second, downstream port. It is a UART link between devices, not USB.
+Each device forwards frames from the devices behind it to the app and from the app to them, so
+several devices can share one port. Messages say which
 device they are from and which devices they are for (section 2).
 
-A v1 third-party signer has no downstream port and need not forward anything. If one is plugged in
-behind a Frostsnap device, that device forwards its messages as it would any other device's. But
-the app won't upgrade Frostsnap firmware until it is unplugged, because the image would be
-forwarded to it. The app says: "Unplug {name} before
+A v1 third-party signer has no downstream port and need not forward anything. A USB signer can't
+sit behind a Frostsnap device unless it also speaks that UART link. If one does, the Frostsnap
+device forwards its messages as it would any other device's. But the app won't upgrade Frostsnap
+firmware until it is unplugged, because the image would be forwarded to it. The app says: "Unplug {name} before
 upgrading: it is chained behind a Frostsnap device."
 
 ## 2. Messages
@@ -120,7 +123,7 @@ A `Message` frame from the app is a
   | ------ | ------------- | ------------------------------------------------------------- |
   | `0x02` | `AnnounceAck` | The app has registered the signer.                             |
   | `0x03` | `Cancel`      | Stop what you're doing (section 5).                            |
-  | `0x04` | `Upgrade`     | Frostsnap firmware only. Never sent to a third-party signer.   |
+  | `0x04` | `Upgrade`     | Frostsnap firmware only (section 4).                           |
   | `0x05` | `EncapsV0`    | A varint length, then one `frostsnap_comms::CoordinatorSendBody`. |
 
   `0x00` and `0x01` are never sent. A signer MUST ignore an `EncapsV0` body it can't decode.
@@ -250,7 +253,9 @@ A third-party signer MUST NOT send `Announce`.
 
 ### Messages only for Frostsnap firmware
 
-A v1 signer never receives these, and the app's USB manager drops them for a third-party signer:
+The app's USB manager never sends these to a third-party signer, either on the signer's own port
+or addressed to its id. A signer chained behind a Frostsnap device could still be forwarded a
+broadcast one by that device, so a signer MUST ignore any of these it receives. They are:
 
 - **Firmware upgrade:** `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`, `PrepareUpgrade2`,
   `EnterUpgradeMode`) and the firmware image that follows;
