@@ -16,7 +16,6 @@ pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
 
-use frostsnap_core::bitcoin_transaction::TransactionTemplate;
 use frostsnap_core::{DeviceId, KeyId, MasterAppkey};
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -296,12 +295,18 @@ impl SuperWallet {
             .gap_stranded_value(master_appkey, feerate)
     }
 
+    /// Read an imported PSBT for signing. Refused when it spends a frozen coin — see
+    /// [`CoordSuperWallet::template_from_psbt`].
     pub fn psbt_to_unsigned_tx(
         &self,
         psbt: &Psbt,
         master_appkey: MasterAppkey,
     ) -> Result<UnsignedTx, PsbtValidationError> {
-        let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        let template = self
+            .inner
+            .lock()
+            .unwrap()
+            .template_from_psbt(psbt, master_appkey)?;
 
         // Unreachable while one key goes in: `from_psbt` returning `Ok` already means that key
         // owns an input. It is the guard for the day more than one does.

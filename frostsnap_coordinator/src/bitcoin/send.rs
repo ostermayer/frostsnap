@@ -756,12 +756,16 @@ pub(crate) mod test {
     use crate::persist::Persisted;
     use crate::settings::ElectrumEnabled;
     use bdk_chain::{
-        bitcoin::{hashes::Hash, BlockHash, TxIn},
+        bitcoin::{
+            bip32::{ChildNumber, DerivationPath},
+            hashes::Hash,
+            psbt, BlockHash, Psbt, TxIn, XOnlyPublicKey,
+        },
         BlockId, CanonicalizationParams, CheckPoint, ConfirmationBlockTime, TxUpdate,
     };
     use bdk_coin_select::Drain;
     use frostsnap_core::schnorr_fun::fun::Point;
-    use frostsnap_core::tweak::NormalIndex;
+    use frostsnap_core::tweak::{AppTweak, AppTweakKind, NormalIndex};
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
 
@@ -990,6 +994,45 @@ pub(crate) mod test {
                 .unwrap()
                 .execute_batch(&format!("PRAGMA query_only = {refuse}"))
                 .unwrap();
+        }
+
+        /// A PSBT spending `coin`, which sits at `path`, as another wallet watching this key
+        /// builds one: the prevout, and the key origin that lets us claim it.
+        fn psbt_spending(&self, coin: OutPoint, path: BitcoinBip32Path, value: u64) -> Psbt {
+            let internal_key: XOnlyPublicKey = AppTweak::Bitcoin(path)
+                .derive_xonly_key(&self.master_appkey.to_xpub())
+                .into();
+            let fingerprint = self
+                .master_appkey
+                .derive_appkey(AppTweakKind::Bitcoin)
+                .fingerprint();
+            let derivation: DerivationPath = path
+                .path_segments_from_bitcoin_appkey()
+                .map(|i| ChildNumber::from_normal_idx(i).expect("a wallet path is unhardened"))
+                .collect();
+            let mut psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: coin,
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(value - 1_000),
+                    script_pubkey: self.recipient.script_pubkey(),
+                }],
+            })
+            .unwrap();
+            psbt.inputs[0] = psbt::Input {
+                witness_utxo: Some(TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey: crate::bitcoin::peek_spk(self.master_appkey, path),
+                }),
+                tap_internal_key: Some(internal_key),
+                tap_key_origins: [(internal_key, (vec![], (fingerprint, derivation)))].into(),
+                ..Default::default()
+            };
+            psbt
         }
 
         fn freeze(&mut self, coin: OutPoint) {
@@ -2172,6 +2215,40 @@ pub(crate) mod test {
             err.to_string().contains(&format!("{coin} is frozen")),
             "got: {err}"
         );
+    }
+
+    /// A PSBT is built elsewhere — by a watch-only wallet that knows nothing of this app's freezes,
+    /// say — and the signing device shows where the money goes, not which coins it comes from.
+    /// Importing it is the last moment a frozen coin can be noticed, so the import refuses it and
+    /// names it, and takes the same PSBT once the coin is unfrozen.
+    #[test]
+    fn a_psbt_spending_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let mut f = Fixture::new();
+        let path = BitcoinBip32Path::external(NormalIndex::new(3).unwrap());
+        let coin = f.fund(3, 500_000, 100);
+        let psbt = f.psbt_spending(coin, path, 500_000);
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("an unfrozen coin's PSBT is read as before");
+
+        f.freeze(coin);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "This PSBT spends a frozen coin ({coin}). Unfreeze it on the Coins page to sign it."
+            )
+        );
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .unwrap();
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("and again once it is unfrozen");
     }
 
     /// Automatic selection never reaches for a frozen coin, even when it is the only coin that

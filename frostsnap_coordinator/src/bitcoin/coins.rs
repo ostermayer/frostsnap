@@ -3,26 +3,27 @@
 //!
 //! Freezing keeps a coin apart. A coin of known provenance the user does not want linked to the
 //! rest, dust sent to trace them, savings set aside — spending any of them alongside other coins
-//! links them on-chain, irreversibly. So a frozen coin is never chosen by the wallet: automatic
-//! coin selection, the gap-stranded rescue and whole-wallet consolidation all leave it where it
-//! is, and a plan that names it is refused until the user unfreezes it.
+//! links them on-chain, irreversibly. So a frozen coin is not spent until the user unfreezes it:
+//! automatic coin selection, the gap-stranded rescue and whole-wallet consolidation all leave it
+//! where it is, a plan that names it is refused, and so is a PSBT that spends it (see
+//! [`CoordSuperWallet::template_from_psbt`]). A signing session already under way when a coin is
+//! frozen is left as it is: its transaction was committed before the freeze, and the user can
+//! cancel it.
 //!
 //! Freezing is a preference of this app's database and nothing else. It is not part of a key's
 //! backup and is not shared with another coordinator holding the same key: restore the key
 //! elsewhere and every coin is spendable again.
-//!
-//! It governs the transactions this wallet builds. A PSBT built by another wallet and brought here
-//! to sign is checked against nothing here: which coins it spends was decided where it was built.
 
-use super::wallet::{ConfirmationTime, CoordSuperWallet, KeychainId};
+use super::wallet::{ConfirmationTime, CoordSuperWallet, KeychainId, PsbtValidationError};
 use crate::persist::{Persist, SqlTxid};
 use anyhow::{anyhow, Result};
 use bdk_chain::{
-    bitcoin::{self, OutPoint},
+    bitcoin::{self, OutPoint, Psbt},
     rusqlite_impl::migrate_schema,
     CanonicalizationParams, ChainPosition, ConfirmationBlockTime, FullTxOut,
 };
 use frostsnap_core::{
+    bitcoin_transaction::TransactionTemplate,
     tweak::{BitcoinBip32Path, NormalIndex},
     MasterAppkey,
 };
@@ -191,6 +192,33 @@ impl CoordSuperWallet {
 
     pub(super) fn is_frozen(&self, outpoint: &OutPoint) -> bool {
         self.frozen.contains(outpoint)
+    }
+
+    /// Read a PSBT `master_appkey` is asked to sign, refusing one that spends a frozen coin.
+    ///
+    /// A PSBT is built elsewhere, often by a watch-only wallet that knows nothing of this app's
+    /// freezes, and the device that signs it shows where the money goes, not which coins it comes
+    /// from. Reading it here is the last moment a frozen coin can be noticed. Every input is
+    /// checked, not only the ones this key signs: a frozen outpoint is always a coin this app
+    /// holds, and a transaction spending it links it whichever key signs the rest.
+    pub fn template_from_psbt(
+        &self,
+        psbt: &Psbt,
+        master_appkey: MasterAppkey,
+    ) -> Result<TransactionTemplate, PsbtValidationError> {
+        let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        let frozen = template
+            .inputs()
+            .iter()
+            .map(|input| input.outpoint())
+            .find(|outpoint| self.is_frozen(outpoint));
+        match frozen {
+            Some(outpoint) => Err(PsbtValidationError::Other(format!(
+                "This PSBT spends a frozen coin ({outpoint}). Unfreeze it on the Coins page to \
+                 sign it."
+            ))),
+            None => Ok(template),
+        }
     }
 
     /// Every unspent coin of the key, frozen or not, in the indexer's terms — the one query each
