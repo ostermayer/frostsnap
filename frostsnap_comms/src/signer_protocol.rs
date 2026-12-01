@@ -57,7 +57,8 @@ pub struct SignerAnnouncement {
 pub enum AnnouncementError {
     Empty(&'static str),
     TooLong(&'static str),
-    ControlChar(&'static str),
+    NotPrintableAscii(&'static str),
+    SurroundingSpace(&'static str),
 }
 
 impl core::fmt::Display for AnnouncementError {
@@ -67,16 +68,20 @@ impl core::fmt::Display for AnnouncementError {
             AnnouncementError::TooLong(field) => {
                 write!(f, "{field} is longer than {ANNOUNCE_FIELD_MAX} bytes")
             }
-            AnnouncementError::ControlChar(field) => {
-                write!(f, "{field} contains a control character")
+            AnnouncementError::NotPrintableAscii(field) => {
+                write!(f, "{field} has a character outside printable ASCII")
+            }
+            AnnouncementError::SurroundingSpace(field) => {
+                write!(f, "{field} starts or ends with a space")
             }
         }
     }
 }
 
 impl SignerAnnouncement {
-    /// Each string is shown to the user, so each must be non-empty, short and free of control
-    /// characters.
+    /// Each string is shown to the user, so each must be non-empty, at most
+    /// [`ANNOUNCE_FIELD_MAX`] bytes, printable ASCII (`0x20`–`0x7e`) only, and must not start or
+    /// end with a space. Nothing in it can hide, reorder or pad the text around it.
     pub fn validate(&self) -> Result<(), AnnouncementError> {
         let fields = [
             ("maker", &self.maker),
@@ -90,8 +95,11 @@ impl SignerAnnouncement {
             if value.len() > ANNOUNCE_FIELD_MAX {
                 return Err(AnnouncementError::TooLong(field));
             }
-            if value.chars().any(char::is_control) {
-                return Err(AnnouncementError::ControlChar(field));
+            if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                return Err(AnnouncementError::NotPrintableAscii(field));
+            }
+            if value.starts_with(' ') || value.ends_with(' ') {
+                return Err(AnnouncementError::SurroundingSpace(field));
             }
         }
         Ok(())
@@ -324,47 +332,64 @@ mod test {
     #[test]
     fn validate_bounds() {
         assert_eq!(acme().validate(), Ok(()));
-        assert_eq!(
-            with_maker(&"a".repeat(ANNOUNCE_FIELD_MAX)).validate(),
-            Ok(())
-        );
+        for fine in [
+            "a".repeat(ANNOUNCE_FIELD_MAX),
+            "Acme Signers Inc".into(),
+            "~!#$%&'()*+,-./:;<=>?@[]^_`{|}".into(),
+        ] {
+            assert_eq!(with_maker(&fine).validate(), Ok(()), "{fine:?}");
+        }
         assert_eq!(
             with_maker("").validate(),
             Err(AnnouncementError::Empty("maker"))
-        );
-        assert_eq!(
-            with_maker(&"a".repeat(ANNOUNCE_FIELD_MAX + 1)).validate(),
-            Err(AnnouncementError::TooLong("maker"))
-        );
-        assert_eq!(
-            with_maker("a\nb").validate(),
-            Err(AnnouncementError::ControlChar("maker"))
         );
         let model = SignerAnnouncement {
             model: "".into(),
             ..acme()
         };
         assert_eq!(model.validate(), Err(AnnouncementError::Empty("model")));
+        assert_eq!(
+            with_maker(&"a".repeat(ANNOUNCE_FIELD_MAX + 1)).validate(),
+            Err(AnnouncementError::TooLong("maker"))
+        );
+    }
+
+    /// Strings are shown to the user, so nothing that could hide or reorder text gets through.
+    #[test]
+    fn validate_allows_printable_ascii_only() {
+        for bad in [
+            "a\nb",
+            "a\tb",
+            "Acme\u{7f}",
+            "Acm\u{e9}",
+            "\u{202e}emcA",
+            "Ac\u{200b}me",
+        ] {
+            assert_eq!(
+                with_maker(bad).validate(),
+                Err(AnnouncementError::NotPrintableAscii("maker")),
+                "{bad:?}"
+            );
+        }
         let software_version = SignerAnnouncement {
-            software_version: "1\u{7f}".into(),
+            software_version: "1\u{0}".into(),
             ..acme()
         };
         assert_eq!(
             software_version.validate(),
-            Err(AnnouncementError::ControlChar("software_version"))
+            Err(AnnouncementError::NotPrintableAscii("software_version"))
         );
     }
 
-    /// The limit is in bytes, so a multi-byte character counts for its encoded length.
     #[test]
-    fn validate_counts_bytes_not_chars() {
-        let sixteen_two_byte_chars = "é".repeat(ANNOUNCE_FIELD_MAX / 2);
-        assert_eq!(with_maker(&sixteen_two_byte_chars).validate(), Ok(()));
-        let one_more = format!("{sixteen_two_byte_chars}a");
-        assert_eq!(
-            with_maker(&one_more).validate(),
-            Err(AnnouncementError::TooLong("maker"))
-        );
+    fn validate_refuses_surrounding_spaces() {
+        for bad in [" Acme", "Acme ", "   "] {
+            assert_eq!(
+                with_maker(bad).validate(),
+                Err(AnnouncementError::SurroundingSpace("maker")),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
