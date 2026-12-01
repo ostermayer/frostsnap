@@ -773,7 +773,7 @@ pub(crate) mod test {
         bitcoin::{
             bip32::{ChildNumber, DerivationPath},
             hashes::Hash,
-            psbt, BlockHash, Psbt, TxIn, XOnlyPublicKey,
+            BlockHash, Psbt, TxIn, XOnlyPublicKey,
         },
         BlockId, CanonicalizationParams, CheckPoint, ConfirmationBlockTime, TxUpdate,
     };
@@ -809,6 +809,15 @@ pub(crate) mod test {
             trusted,
             db.clone(),
         )
+    }
+
+    /// One input of a fixture PSBT. `claimed` is whether the PSBT names this key as its signer;
+    /// an unclaimed one is read as foreign, and the key does not sign it.
+    struct PsbtInput {
+        coin: OutPoint,
+        path: BitcoinBip32Path,
+        value: u64,
+        claimed: bool,
     }
 
     struct Fixture {
@@ -1010,42 +1019,51 @@ pub(crate) mod test {
                 .unwrap();
         }
 
-        /// A PSBT spending `coin`, which sits at `path`, as another wallet watching this key
-        /// builds one: the prevout, and the key origin that lets us claim it.
-        fn psbt_spending(&self, coin: OutPoint, path: BitcoinBip32Path, value: u64) -> Psbt {
-            let internal_key: XOnlyPublicKey = AppTweak::Bitcoin(path)
-                .derive_xonly_key(&self.master_appkey.to_xpub())
-                .into();
+        /// A PSBT spending `inputs` as another wallet watching this key builds one: each prevout,
+        /// and for each input the PSBT `claimed` for this key, the key origin that lets it sign.
+        fn psbt_spending(&self, inputs: &[PsbtInput]) -> Psbt {
             let fingerprint = self
                 .master_appkey
                 .derive_appkey(AppTweakKind::Bitcoin)
                 .fingerprint();
-            let derivation: DerivationPath = path
-                .path_segments_from_bitcoin_appkey()
-                .map(|i| ChildNumber::from_normal_idx(i).expect("a wallet path is unhardened"))
-                .collect();
+            let total: u64 = inputs.iter().map(|input| input.value).sum();
             let mut psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
                 version: bitcoin::transaction::Version::TWO,
                 lock_time: bitcoin::absolute::LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: coin,
-                    ..Default::default()
-                }],
+                input: inputs
+                    .iter()
+                    .map(|input| TxIn {
+                        previous_output: input.coin,
+                        ..Default::default()
+                    })
+                    .collect(),
                 output: vec![TxOut {
-                    value: Amount::from_sat(value - 1_000),
+                    value: Amount::from_sat(total - 1_000),
                     script_pubkey: self.recipient.script_pubkey(),
                 }],
             })
             .unwrap();
-            psbt.inputs[0] = psbt::Input {
-                witness_utxo: Some(TxOut {
-                    value: Amount::from_sat(value),
-                    script_pubkey: crate::bitcoin::peek_spk(self.master_appkey, path),
-                }),
-                tap_internal_key: Some(internal_key),
-                tap_key_origins: [(internal_key, (vec![], (fingerprint, derivation)))].into(),
-                ..Default::default()
-            };
+            for (psbt_input, input) in psbt.inputs.iter_mut().zip(inputs) {
+                psbt_input.witness_utxo = Some(TxOut {
+                    value: Amount::from_sat(input.value),
+                    script_pubkey: crate::bitcoin::peek_spk(self.master_appkey, input.path),
+                });
+                if input.claimed {
+                    let internal_key: XOnlyPublicKey = AppTweak::Bitcoin(input.path)
+                        .derive_xonly_key(&self.master_appkey.to_xpub())
+                        .into();
+                    let derivation: DerivationPath = input
+                        .path
+                        .path_segments_from_bitcoin_appkey()
+                        .map(|i| {
+                            ChildNumber::from_normal_idx(i).expect("a wallet path is unhardened")
+                        })
+                        .collect();
+                    psbt_input.tap_internal_key = Some(internal_key);
+                    psbt_input.tap_key_origins =
+                        [(internal_key, (vec![], (fingerprint, derivation)))].into();
+                }
+            }
             psbt
         }
 
@@ -2241,7 +2259,12 @@ pub(crate) mod test {
         let mut f = Fixture::new();
         let path = BitcoinBip32Path::external(NormalIndex::new(3).unwrap());
         let coin = f.fund(3, 500_000, 100);
-        let psbt = f.psbt_spending(coin, path, 500_000);
+        let psbt = f.psbt_spending(&[PsbtInput {
+            coin,
+            path,
+            value: 500_000,
+            claimed: true,
+        }]);
         f.wallet
             .template_from_psbt(&psbt, f.master_appkey)
             .expect("an unfrozen coin's PSBT is read as before");
@@ -2278,6 +2301,83 @@ pub(crate) mod test {
         f.wallet
             .template_from_psbt(&psbt, f.master_appkey)
             .expect("and again once it is unfrozen");
+    }
+
+    /// The check covers every input, not just the first: a frozen coin second in line is found.
+    #[test]
+    fn a_psbt_whose_second_input_is_frozen_is_refused() {
+        let mut f = Fixture::new();
+        let first = f.fund(3, 500_000, 100);
+        let second = f.fund(4, 200_000, 101);
+        let at = |index| BitcoinBip32Path::external(NormalIndex::new(index).unwrap());
+        let psbt = f.psbt_spending(&[
+            PsbtInput {
+                coin: first,
+                path: at(3),
+                value: 500_000,
+                claimed: true,
+            },
+            PsbtInput {
+                coin: second,
+                path: at(4),
+                value: 200_000,
+                claimed: true,
+            },
+        ]);
+
+        f.freeze(second);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends a frozen coin: 200,000 sats at "),
+            "got: {err}"
+        );
+    }
+
+    /// Nor only the inputs this key signs. A PSBT that leaves a frozen coin unclaimed — so the key
+    /// would sign only the rest — still builds a transaction that spends the coin and links it.
+    #[test]
+    fn a_psbt_is_refused_for_a_frozen_coin_the_key_does_not_sign() {
+        let mut f = Fixture::new();
+        let signed = f.fund(3, 500_000, 100);
+        let unsigned = f.fund(4, 200_000, 101);
+        let at = |index| BitcoinBip32Path::external(NormalIndex::new(index).unwrap());
+        let psbt = f.psbt_spending(&[
+            PsbtInput {
+                coin: signed,
+                path: at(3),
+                value: 500_000,
+                claimed: true,
+            },
+            PsbtInput {
+                coin: unsigned,
+                path: at(4),
+                value: 200_000,
+                claimed: false,
+            },
+        ]);
+        let template = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("one input is ours to sign");
+        assert!(
+            template.inputs()[1].owner().local_owner().is_none(),
+            "the unclaimed input is read as one this key does not sign"
+        );
+
+        f.freeze(unsigned);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends a frozen coin: 200,000 sats at "),
+            "got: {err}"
+        );
     }
 
     /// Starting to sign is the last step before the device does, and a transaction can be built —
