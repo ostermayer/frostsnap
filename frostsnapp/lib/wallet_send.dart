@@ -9,6 +9,7 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -16,21 +17,55 @@ import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_coins.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_send_feerate_picker.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 
 enum SendPageIndex { recipient, amount, signers }
 
+const _selectedCoinsGone =
+    'A selected coin was spent or frozen. Choose coins again.';
+
+/// The line under the coins button. Send max hides the amount field, and with it the error the
+/// field shows, so under send max this line says why ✓ is disabled, whatever the cause, in the
+/// field's error style. Without send max the field says it, and there is no line to say it twice.
+Widget? sendMaxErrorLine(
+  BuildContext context, {
+  required bool isSendMax,
+  required Widget? amountErr,
+}) {
+  if (!isSendMax || amountErr == null) return null;
+  final theme = Theme.of(context);
+  return DefaultTextStyle.merge(
+    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+    child: amountErr,
+  );
+}
+
+/// Whether the signers step must send the user back to the amount step, because the plan it
+/// shows has died: the amount is no longer valid, or a coin the user chose was spent or frozen.
+/// The amount alone misses the second — it counts only the chosen coins still there, so with
+/// one of two gone it stays valid, while the plan still spends the coin that went.
+bool signersStepMustGoBack({
+  required bool amountValid,
+  required bool selectedCoinsGone,
+}) => !amountValid || selectedCoinsGone;
+
 class WalletSendPage extends StatefulWidget {
   final SuperWallet superWallet;
   final MasterAppkey masterAppkey;
+
+  /// The transaction stream of the wallet [superWallet] and [masterAppkey] name. Passed in beside
+  /// them rather than looked up, so the page cannot follow one wallet while building for another.
+  final Stream<TxState> txStream;
   final double initialFeerate;
   final ScrollController? scrollController;
   const WalletSendPage({
     super.key,
     required this.superWallet,
     required this.masterAppkey,
+    required this.txStream,
     this.initialFeerate = 3.0,
     this.scrollController,
   });
@@ -50,6 +85,13 @@ class _WalletSendPageState extends State<WalletSendPage> {
   static const sectionPadding = EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0);
 
   late final StreamSubscription<void> _changesSub;
+
+  /// A sync can spend a chosen coin while the form is open, which only the wallet's stream
+  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then.
+  late final StreamSubscription<TxState> _txSub;
+
+  /// Whether a return to the amount step is already waiting for the frame to end.
+  bool _amountReturnPending = false;
 
   late final ScrollController scrollController;
   late final BuildTxState state;
@@ -85,6 +127,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     _changesSub = state.changes().watch().listen(
       (_) => mounted ? setState(() {}) : null,
     );
+    _txSub = widget.txStream.listen((_) => mounted ? setState(() {}) : null);
 
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
@@ -135,6 +178,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     amountController.dispose();
     addrController.dispose();
     _changesSub.cancel();
+    _txSub.cancel();
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
@@ -176,7 +220,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
         print('Must have valid amount at this point: $e');
         return true;
       }());
-      prevPageOrPop(null);
+    }
+    final selectedCoins = state.selectedCoins()?.length;
+    if (signersStepMustGoBack(
+      amountValid: liveAmount != null,
+      selectedCoinsGone:
+          selectedCoins != null && state.selectedCoinsUnavailable(),
+    )) {
+      _returnToAmountAfterBuild();
     }
     final amount = plan?.recipientValue(index: 0) ?? liveAmount;
 
@@ -184,6 +235,21 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     return Column(
       children: [
+        if (selectedCoins != null)
+          ListTile(
+            onTap: () => setState(() => pageIndex = SendPageIndex.amount),
+            leading: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              spacing: 4.0,
+              children: [
+                completedCardLabel(context, 'Coins'),
+                Flexible(child: leadingCard('$selectedCoins selected')),
+              ],
+            ),
+            title: SatoshiText(value: plan?.inputTotal()),
+          ),
         ListTile(
           onTap: () => setState(() => pageIndex = SendPageIndex.amount),
           leading: Row(
@@ -221,6 +287,20 @@ class _WalletSendPageState extends State<WalletSendPage> {
         ),
       ],
     );
+  }
+
+  /// Back to the amount step, which has become invalid while a later step was showing. Called
+  /// from build, where setState throws, so the move waits for the frame to end — and is made
+  /// once, however many rebuilds see the same invalid amount before then.
+  void _returnToAmountAfterBuild() {
+    if (_amountReturnPending) return;
+    _amountReturnPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _amountReturnPending = false;
+      if (mounted && pageIndex.index > SendPageIndex.amount.index) {
+        setState(() => pageIndex = SendPageIndex.amount);
+      }
+    });
   }
 
   Widget _buildCompletedList(BuildContext context) {
@@ -401,6 +481,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
       };
     }
 
+    // Under a manual choice the ceiling is the chosen coins, not the wallet, and the errors say so.
+    final selectedCoins = state.selectedCoins()?.length;
+    // A chosen coin that went away makes any amount look wrong, so it is named instead.
+    final selectedCoinsGone =
+        selectedCoins != null && state.selectedCoinsUnavailable();
     Widget? amountErr;
     try {
       amount = state.amount(recipient: 0);
@@ -408,12 +493,20 @@ class _WalletSendPageState extends State<WalletSendPage> {
       amountErr = switch (e) {
         AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
         AmountError_UnspecifiedAmount() => null,
-        AmountError_NoAmountAvailable() => Text('No balance available.'),
+        AmountError_NoAmountAvailable() => Text(
+          selectedCoins == null
+              ? 'No balance available.'
+              : 'The selected coins can\'t cover the fee.',
+        ),
         AmountError_TargetExceedsAvailable(:final target, :final available) =>
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('Exceeds max by '),
+              Text(
+                selectedCoins == null
+                    ? 'Exceeds max by '
+                    : 'Exceeds the selected coins by ',
+              ),
               amountDisplay(target - available),
             ],
           ),
@@ -427,6 +520,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
         ),
       };
     }
+    if (selectedCoinsGone) amountErr = Text(_selectedCoinsGone);
+    // Enter and the done button advance on the same terms.
+    final canFinishAmount = amount != null && !selectedCoinsGone;
+    final sendMaxError = sendMaxErrorLine(
+      context,
+      isSendMax: state.isSendMax(recipient: 0),
+      amountErr: amountErr,
+    );
 
     final amountInputCard = Card.outlined(
       color: cardColor,
@@ -441,7 +542,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
             if (!state.isSendMax(recipient: 0))
               AmountInput(
                 model: amountController,
-                onSubmitted: (_) => amountDone(context),
+                onSubmitted: (_) {
+                  if (canFinishAmount) amountDone(context);
+                },
                 decoration: InputDecoration(
                   filled: false,
                   errorMaxLines: 2,
@@ -449,6 +552,19 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   error: amountErr,
                 ),
               ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => pickCoins(context),
+                icon: Icon(Icons.toll_rounded),
+                label: Text(
+                  selectedCoins == null
+                      ? 'Coins: Automatic'
+                      : 'Coins: $selectedCoins selected',
+                ),
+              ),
+            ),
+            if (sendMaxError != null) sendMaxError,
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -475,7 +591,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   ),
                 ),
                 IconButton.filled(
-                  onPressed: amount == null ? null : () => amountDone(context),
+                  onPressed: canFinishAmount ? () => amountDone(context) : null,
                   icon: Icon(Icons.done),
                 ),
               ],
@@ -597,9 +713,17 @@ class _WalletSendPageState extends State<WalletSendPage> {
         plan: currentPlan,
       );
     } catch (e) {
-      // The one real failure: a planned input was spent while this page was open. The plan is
-      // dead; send the user back to re-confirm the amount, which builds a fresh one.
-      showErrorSnackbar(context, 'Wallet changed while building: $e');
+      // The one real failure: a planned input was spent, or frozen, while this page was open.
+      // The plan is dead; send the user back to re-confirm the amount, which builds a fresh one.
+      // Under a manual choice that coin was one the user picked, and the fix is to pick again.
+      final selectedCoinsGone =
+          state.selectedCoins() != null && state.selectedCoinsUnavailable();
+      showErrorSnackbar(
+        context,
+        selectedCoinsGone
+            ? _selectedCoinsGone
+            : 'Wallet changed while building: $e',
+      );
       setState(() => pageIndex = SendPageIndex.amount);
       return;
     }
@@ -630,6 +754,31 @@ class _WalletSendPageState extends State<WalletSendPage> {
     );
   }
 
+  /// Opens the coin picker on the current choice and applies what comes back. The held plan
+  /// priced the old coins, so any change drops it.
+  Future<void> pickCoins(BuildContext context) async {
+    final current = state.selectedCoins()?.map((op) => op.toString()).toSet();
+    final chosen = await showBottomSheetOrDialog<List<Coin>>(
+      context,
+      title: Text('Choose coins'),
+      builder: (context, scrollController) => CoinPicker(
+        coins: widget.superWallet.listCoins(masterAppkey: widget.masterAppkey),
+        initiallySelected: current ?? {},
+        tipHeight: widget.superWallet.height(),
+        scrollController: scrollController,
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    setState(() => plan = null);
+    if (chosen.isEmpty) {
+      state.useAutomaticCoins();
+    } else {
+      state.setSelectedCoins(
+        outpoints: chosen.map((coin) => coin.outpoint).toList(),
+      );
+    }
+  }
+
   void amountDone(BuildContext context) {
     try {
       final plan = state.tryFinish();
@@ -640,6 +789,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.missingFeerate => 'No feerate',
         TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
+        TryFinishTxError.selectedCoinsUnavailable => _selectedCoinsGone,
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;
