@@ -478,14 +478,19 @@ impl UsbSerialManager {
                                             &mut device_changes,
                                         ),
                                         // Not acked, so the signer stays out and its own timeout
-                                        // tells its user to update the app.
-                                        Some(reason) => event!(
-                                            Level::WARN,
-                                            port = port_name,
-                                            from = message.from.to_string(),
-                                            reason,
-                                            "ignoring a signer announcement"
-                                        ),
+                                        // tells its user to update the app. An announcement
+                                        // starts a new connection, so whatever this id had
+                                        // registered before goes.
+                                        Some(reason) => {
+                                            event!(
+                                                Level::WARN,
+                                                port = port_name,
+                                                from = message.from.to_string(),
+                                                reason,
+                                                "ignoring a signer announcement"
+                                            );
+                                            self.forget_device(message.from, &mut device_changes);
+                                        }
                                     }
                                 }
                             }
@@ -669,6 +674,18 @@ impl UsbSerialManager {
             id = from.to_string(),
             "Announced!"
         );
+    }
+
+    /// Drops `id`'s registration, as a disconnect of its port would.
+    fn forget_device(&mut self, id: DeviceId, changes: &mut Vec<DeviceChange>) {
+        let Some(device_port) = self.device_ports.remove(&id) else {
+            return;
+        };
+        if let Some(ids) = self.reverse_device_ports.get_mut(&device_port.port) {
+            ids.retain(|device_id| *device_id != id);
+        }
+        self.registered_devices.remove(&id);
+        changes.push(DeviceChange::Disconnected { id });
     }
 
     pub fn registered_devices(&self) -> &BTreeSet<DeviceId> {

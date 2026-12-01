@@ -245,9 +245,7 @@ fn unsupported_protocol_is_not_acked() {
         says_first: vec![
             DeviceSendBody::AnnounceSigner(acme(SignerProtocolVersion(2))),
             DeviceSendBody::NeedName,
-            DeviceSendBody::SetName {
-                name: DeviceName::try_from("Bob").unwrap(),
-            },
+            DeviceSendBody::SetName { name: bob() },
         ],
         says_after_ack: vec![DeviceSendBody::NeedName],
     };
@@ -258,6 +256,55 @@ fn unsupported_protocol_is_not_acked() {
     assert!(changes.is_empty(), "{changes:?}");
     assert_eq!(acks(&ports, "signer"), 0);
     assert_eq!(manager.identity_for_device(id), None);
+}
+
+fn registered(changes: &[DeviceChange], device: DeviceId) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(c, DeviceChange::Registered { id, .. } if *id == device))
+}
+
+fn bob() -> DeviceName {
+    DeviceName::try_from("Bob").unwrap()
+}
+
+/// A device that announces again starts a new connection. If that announcement is refused, the
+/// old connection's registration must not carry on under the same id.
+#[test]
+fn a_refused_reannouncement_drops_the_old_registration() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    manager.accept_device_name(id, "Bob".into());
+    assert!(registered(&poll(&mut manager), id));
+
+    let eve = DeviceName::try_from("Eve").unwrap();
+    ports.say(
+        "signer",
+        id,
+        DeviceSendBody::AnnounceSigner(acme(SignerProtocolVersion(2))),
+    );
+    ports.say("signer", id, DeviceSendBody::SetName { name: eve });
+    let changes = poll(&mut manager);
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, DeviceChange::Disconnected { id: gone } if *gone == id)),
+        "{changes:?}"
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(|c| matches!(c, DeviceChange::NameChange { .. })),
+        "{changes:?}"
+    );
+    assert_eq!(manager.identity_for_device(id), None);
+    assert!(!manager.registered_devices().contains(&id));
 }
 
 #[test]

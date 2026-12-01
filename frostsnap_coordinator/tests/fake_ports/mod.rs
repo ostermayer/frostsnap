@@ -112,6 +112,11 @@ impl FakePorts {
             .insert(desc.id.clone(), (desc, Arc::new(Mutex::new(state))));
     }
 
+    /// Has `from` on `port` send `body` next.
+    pub fn say(&self, port: &str, from: DeviceId, body: DeviceSendBody) {
+        self.state(port).lock().unwrap().push_message(from, body);
+    }
+
     fn state(&self, port: &str) -> SharedPortState {
         self.ports.lock().unwrap()[port].1.clone()
     }
