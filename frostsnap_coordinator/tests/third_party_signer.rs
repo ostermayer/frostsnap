@@ -1,7 +1,6 @@
 mod fake_ports;
 
 use fake_ports::{FakeDevice, FakePorts};
-use frostsnap_coordinator::firmware::FirmwareFeatures;
 use frostsnap_coordinator::firmware_upgrade::{
     FirmwareUpgradeConfirmState, FirmwareUpgradeProtocol,
 };
@@ -10,14 +9,14 @@ use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
 };
 use frostsnap_coordinator::frostsnap_comms::{
     genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage,
-    CoordinatorUpgradeMessage, DeviceSendBody, GenuineChallenge, Sha256Digest,
+    CoordinatorUpgradeMessage, DeviceName, DeviceSendBody, GenuineChallenge, Sha256Digest,
 };
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
 use frostsnap_coordinator::signer_identity::SignerIdentity;
 use frostsnap_coordinator::{
-    Completion, DeviceChange, FirmwareBin, FirmwareUpgradeEligibility, PortDesc, Sink, UiProtocol,
-    UsbSerialManager, ValidatedFirmwareBin,
+    Completion, DeviceChange, FirmwareBin, PortDesc, Sink, UiProtocol, UsbSerialManager,
+    ValidatedFirmwareBin,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -234,25 +233,31 @@ fn invalid_announcement_is_not_acked() {
     }
 }
 
+/// An app that doesn't speak the signer's version leaves it out, as an older app does, so it never
+/// reaches Ready or gets a request it might misread. The signer's own timeout tells its user.
 #[test]
-fn unsupported_protocol_registers_as_incompatible() {
+fn unsupported_protocol_is_not_acked() {
     let ports = FakePorts::default();
     let id = new_id();
-    let v2 = acme(SignerProtocolVersion(2));
-    ports.plug(signer_port("signer"), vec![signer(id, v2.clone())]);
+    // Names itself without waiting, so a name that slips through would show.
+    let impatient = FakeDevice {
+        id,
+        says_first: vec![
+            DeviceSendBody::AnnounceSigner(acme(SignerProtocolVersion(2))),
+            DeviceSendBody::NeedName,
+            DeviceSendBody::SetName {
+                name: DeviceName::try_from("Bob").unwrap(),
+            },
+        ],
+        says_after_ack: vec![DeviceSendBody::NeedName],
+    };
+    ports.plug(signer_port("signer"), vec![impatient]);
     let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
 
     let changes = poll(&mut manager);
-    let identity = connected(&changes, id).expect("it registers");
-    assert_eq!(identity, SignerIdentity::ThirdParty(v2));
-    assert_eq!(acks(&ports, "signer"), 1);
-    assert_eq!(identity.features(), FirmwareFeatures::default());
-    assert_eq!(
-        identity.upgrade_eligibility(Some(&dev_firmware().firmware_version())),
-        FirmwareUpgradeEligibility::CannotUpgrade {
-            reason: "This signer speaks protocol v2; this app supports v1.".into()
-        }
-    );
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(acks(&ports, "signer"), 0);
+    assert_eq!(manager.identity_for_device(id), None);
 }
 
 #[test]
@@ -299,8 +304,9 @@ fn upgrade_skips_third_party_port() {
         signer_port("signer"),
         vec![signer(supported, acme(SIGNER_PROTOCOL_V1))],
     );
+    // Never acked, so its port is open but carries no device.
     ports.plug(
-        signer_port("old-app-signer"),
+        signer_port("unsupported-signer"),
         vec![signer(unsupported, acme(SignerProtocolVersion(2)))],
     );
     let mut manager =
@@ -308,12 +314,8 @@ fn upgrade_skips_third_party_port() {
     poll(&mut manager);
     assert!(manager.usb_sender().chained_signers().is_empty());
 
-    let (mut protocol, states) = upgrade(
-        &manager,
-        &[device, supported, unsupported],
-        &[device],
-        firmware_bin,
-    );
+    assert_eq!(manager.identity_for_device(unsupported), None);
+    let (mut protocol, states) = upgrade(&manager, &[device, supported], &[device], firmware_bin);
     let state = states.last();
     assert_eq!(state.abort, None);
     assert_eq!(state.devices, [device]);
@@ -336,7 +338,7 @@ fn upgrade_skips_third_party_port() {
     poll(&mut manager);
     assert_eq!(upgrade_messages(&ports, "frostsnap").len(), 1);
     assert!(upgrade_messages(&ports, "signer").is_empty());
-    assert!(upgrade_messages(&ports, "old-app-signer").is_empty());
+    assert!(upgrade_messages(&ports, "unsupported-signer").is_empty());
 
     assert!(!protocol.process_comms_message(supported, CommsMisc::AckUpgradeMode));
     assert!(protocol.process_comms_message(device, CommsMisc::AckUpgradeMode));
@@ -353,7 +355,7 @@ fn upgrade_skips_third_party_port() {
         Some(firmware_bin.size() as usize)
     );
     assert_eq!(ports.firmware_bytes("signer"), None);
-    assert_eq!(ports.firmware_bytes("old-app-signer"), None);
+    assert_eq!(ports.firmware_bytes("unsupported-signer"), None);
 }
 
 #[test]

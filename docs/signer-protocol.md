@@ -151,8 +151,9 @@ id `id` is `01 01 01 <id> 05 06 01 00 03 42 6f 62`.
 | `software_version` | `String`                | Its software version, shown to the user.      |
 
 Each string MUST be 1 to 32 bytes of UTF-8 (`ANNOUNCE_FIELD_MAX`) with no control characters.
-The app neither acks nor registers an announcement that breaks these rules. It logs it, and the
-signer stays out.
+The app neither acks nor registers an announcement that breaks these rules, or that names a
+protocol version the app doesn't support (section 4). It logs it, ignores any name the signer
+sends, and the signer stays out.
 
 The announcement of protocol v1, maker "Acme", model "S1" and software version "0.1.0" is this
 `WireDeviceSendBody`:
@@ -182,7 +183,8 @@ out. Frostsnap firmware waits the same way: it queues its name message right aft
 but sends nothing more until the ack (`dequeue_message` in `device/src/lib.rs`).
 
 If no `AnnounceAck` arrives within 5 seconds of the app's magic bytes, the signer MUST tell its
-user: "This Frostsnap app doesn't support other signers yet. Update the app."
+user: "This Frostsnap app doesn't support other signers yet. Update the app." That covers both an
+app too old for any signer and one too old for the signer's protocol version.
 
 ### Naming
 
@@ -226,8 +228,10 @@ The app treats a signer that announces a supported version like this:
   "Unverified";
 - its maker and model are shown with its name.
 
-A signer that announces a version this app doesn't support is registered but incompatible, with
-the reason "This signer speaks protocol v{n}; this app supports v1." It can't join a wallet.
+An app never acks a signer that announces a version it doesn't support. It logs the announcement
+and leaves the signer out, as an older app does, so the signer never becomes ready and is never
+sent a request it might misread. The signer's 5-second rule (section 3) tells its user to update
+the app.
 
 ### What counts as breaking
 

@@ -22,9 +22,9 @@ FirmwareVersion _firmware(int byte) => FirmwareVersion(
 /// the app reads as a dev build that can upgrade a device on other dev firmware.
 final _latest = _firmware(0xcd);
 
-ConnectedDevice _signer(int seed, {int protocol = 1}) => ConnectedDevice(
-  thirdParty: SignerAnnouncement(
-    protocol: SignerProtocolVersion(field0: protocol),
+ConnectedDevice _signer(int seed) => ConnectedDevice(
+  thirdParty: const SignerAnnouncement(
+    protocol: SignerProtocolVersion(field0: 1),
     maker: 'Acme',
     model: 'S1',
     softwareVersion: '0.1.0',
@@ -61,13 +61,6 @@ void main() {
 
     test('still wants a name for it', () {
       expect(devicesStepComplete([_signer(1)], {}), isFalse);
-    });
-
-    test('stops a signer that speaks a protocol this app does not', () {
-      expect(
-        devicesStepComplete([_signer(1, protocol: 2)], {_id(1): 'Bob'}),
-        isFalse,
-      );
     });
 
     test('still stops a Frostsnap device that needs an upgrade', () {

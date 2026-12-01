@@ -3,11 +3,12 @@
 //! from it.
 
 use crate::firmware::{FirmwareFeatures, FirmwareUpgradeEligibility, FirmwareVersion};
-use frostsnap_comms::signer_protocol::{SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS};
+use frostsnap_comms::signer_protocol::SignerAnnouncement;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignerIdentity {
     Frostsnap(FirmwareVersion),
+    /// The USB manager registers only a signer that speaks a supported protocol version.
     ThirdParty(SignerAnnouncement),
 }
 
@@ -15,6 +16,7 @@ impl SignerIdentity {
     pub fn features(&self) -> FirmwareFeatures {
         match self {
             SignerIdentity::Frostsnap(firmware) => firmware.features(),
+            // A protocol version this app doesn't know promises nothing.
             SignerIdentity::ThirdParty(announcement) => {
                 announcement.protocol.features().unwrap_or_default()
             }
@@ -34,30 +36,13 @@ impl SignerIdentity {
                     reason: "No firmware available in app".to_string(),
                 },
             },
-            SignerIdentity::ThirdParty(announcement) => match announcement.protocol.features() {
-                Some(_) => FirmwareUpgradeEligibility::NotApplicable,
-                None => FirmwareUpgradeEligibility::CannotUpgrade {
-                    reason: format!(
-                        "This signer speaks protocol {}; this app supports {}.",
-                        announcement.protocol,
-                        supported_protocols()
-                    ),
-                },
-            },
+            SignerIdentity::ThirdParty(_) => FirmwareUpgradeEligibility::NotApplicable,
         }
     }
 
     pub fn is_third_party(&self) -> bool {
         matches!(self, SignerIdentity::ThirdParty(_))
     }
-}
-
-fn supported_protocols() -> String {
-    SUPPORTED_SIGNER_PROTOCOLS
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]
@@ -154,15 +139,10 @@ mod test {
     }
 
     #[test]
-    fn an_unsupported_third_party_signer_is_incompatible() {
-        let identity = acme(SignerProtocolVersion(2));
-        assert!(identity.is_third_party());
-        assert_eq!(identity.features(), FirmwareFeatures::default());
-        for latest in [None, Some(v0_3_0())] {
-            assert_eq!(
-                identity.upgrade_eligibility(latest.as_ref()),
-                cannot("This signer speaks protocol v2; this app supports v1.")
-            );
-        }
+    fn an_unknown_protocol_promises_no_features() {
+        assert_eq!(
+            acme(SignerProtocolVersion(2)).features(),
+            FirmwareFeatures::default()
+        );
     }
 }

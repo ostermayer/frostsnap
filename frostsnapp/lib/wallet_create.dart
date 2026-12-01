@@ -1584,9 +1584,7 @@ class AddDeviceRow extends StatelessWidget {
         ),
         notice: DeviceNotice(
           icon: Icons.warning_rounded,
-          title: device.thirdParty != null
-              ? 'Incompatible signer'
-              : 'Incompatible firmware',
+          title: 'Incompatible firmware',
           detail: reason,
           color: cs.error,
         ),

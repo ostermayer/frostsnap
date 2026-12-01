@@ -9,6 +9,7 @@ use crate::PortOpenError;
 use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
+use frostsnap_comms::signer_protocol::SignerAnnouncement;
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, ReceiveSerial};
 use frostsnap_comms::{
@@ -71,6 +72,20 @@ pub struct DevicePort {
 pub fn is_signer_port(desc: &PortDesc) -> bool {
     (desc.vid, desc.pid) == (USB_VID, USB_PID)
         || desc.product.as_deref() == Some(frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT)
+}
+
+/// Why a signer's announcement is left unacked, if it is: it breaks the field rules, or it names a
+/// protocol version this app doesn't speak. An unsupported signer must never reach Ready or be sent
+/// requests it might misread.
+fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
+    if let Err(e) = announcement.validate() {
+        return Some(e.to_string());
+    }
+    announcement
+        .protocol
+        .features()
+        .is_none()
+        .then(|| format!("protocol {} is not supported", announcement.protocol))
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -364,8 +379,8 @@ impl UsbSerialManager {
                             );
 
                             match decoded {
-                                // Only an announced device can be named. A signer that asks
-                                // before it is acked was never registered.
+                                // Only an announced device can be named. A signer that names
+                                // itself before it is acked, or is never acked, isn't registered.
                                 DeviceSendBody::NeedName => {
                                     if self.device_ports.contains_key(&message.from) {
                                         device_changes
@@ -396,7 +411,9 @@ impl UsbSerialManager {
                                 DeviceSendBody::SetName { name } => {
                                     let name_string = name.to_string();
                                     let existing_name = self.device_names.get(&message.from);
-                                    if existing_name != Some(&name_string) {
+                                    if self.device_ports.contains_key(&message.from)
+                                        && existing_name != Some(&name_string)
+                                    {
                                         device_changes.push(DeviceChange::NameChange {
                                             id: message.from,
                                             name: name_string,
@@ -453,20 +470,21 @@ impl UsbSerialManager {
                                     })
                                 }
                                 DeviceSendBody::AnnounceSigner(announcement) => {
-                                    match announcement.validate() {
-                                        Ok(()) => self.handle_announce(
+                                    match announcement_rejection(&announcement) {
+                                        None => self.handle_announce(
                                             &port_name,
                                             message.from,
                                             SignerIdentity::ThirdParty(announcement),
                                             &mut device_changes,
                                         ),
-                                        // Not acked, so the signer stays out.
-                                        Err(e) => event!(
+                                        // Not acked, so the signer stays out and its own timeout
+                                        // tells its user to update the app.
+                                        Some(reason) => event!(
                                             Level::WARN,
                                             port = port_name,
                                             from = message.from.to_string(),
-                                            error = e.to_string(),
-                                            "ignoring an invalid signer announcement"
+                                            reason,
+                                            "ignoring a signer announcement"
                                         ),
                                     }
                                 }

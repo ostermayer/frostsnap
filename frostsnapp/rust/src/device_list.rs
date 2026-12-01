@@ -443,22 +443,6 @@ mod test {
     }
 
     #[test]
-    fn an_unsupported_signer_is_incompatible_and_never_ready() {
-        let device = signer(
-            SignerIdentity::ThirdParty(acme(SignerProtocolVersion(2))),
-            Some("Bob"),
-        );
-        assert_eq!(
-            device.firmware_upgrade_eligibility(),
-            FirmwareUpgradeEligibility::CannotUpgrade {
-                reason: "This signer speaks protocol v2; this app supports v1.".into()
-            }
-        );
-        assert!(!device.needs_firmware_upgrade());
-        assert!(!device.ready());
-    }
-
-    #[test]
     fn a_frostsnap_device_keeps_its_firmware_and_upgrades() {
         let device = signer(frostsnap(), Some("Alice"));
         assert_eq!(device.third_party, None);
