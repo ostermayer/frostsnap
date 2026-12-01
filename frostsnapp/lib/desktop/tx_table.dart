@@ -134,17 +134,31 @@ class TxTable extends StatefulWidget {
 
 class _TxTableState extends State<TxTable> {
   final _menu = MenuController();
-  TxTableRow? _menuRow;
 
-  void _showMenu(TxTableRow row, Offset globalPosition) {
+  /// Where the menu was opened. The rows are rebuilt whenever the wallet
+  /// changes, so a choice is applied to the current row for that
+  /// transaction, not the one on screen when the menu opened.
+  (int, String)? _menuTarget;
+
+  void _showMenu(int index, Offset globalPosition) {
     final box = context.findRenderObject()! as RenderBox;
-    setState(() => _menuRow = row);
+    _menuTarget = (index, widget.rows[index].txid);
     _menu.open(position: box.globalToLocal(globalPosition));
   }
 
   void _run(ValueChanged<TxTableRow> action) {
-    final row = _menuRow;
+    final row = _currentMenuRow();
     if (row != null) action(row);
+  }
+
+  TxTableRow? _currentMenuRow() {
+    final (index, txid) = _menuTarget ?? (-1, '');
+    final rows = widget.rows;
+    if (index >= 0 && index < rows.length && rows[index].txid == txid) {
+      return rows[index];
+    }
+    // The transaction moved or left the table while the menu was open.
+    return rows.where((row) => row.txid == txid).firstOrNull;
   }
 
   @override
@@ -184,7 +198,7 @@ class _TxTableState extends State<TxTable> {
                       row: rows[index],
                       now: now,
                       onOpen: () => widget.onOpen(rows[index]),
-                      onMenu: (position) => _showMenu(rows[index], position),
+                      onMenu: (position) => _showMenu(index, position),
                     ),
                   ),
           ),
