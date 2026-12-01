@@ -1,16 +1,18 @@
 use super::signer_selection::SignerSelection;
-use super::super_wallet::{PsbtValidationError, SuperWallet};
+use super::super_wallet::{CoordSuperWallet, PsbtValidationError, SuperWallet};
 use super::{
     bitcoin::{Psbt, RTransaction, Transaction, TxOutInfo},
     coordinator::{AccessStructure, Coordinator},
 };
 use crate::{
+    coordinator::FfiCoordinator,
     frb_generated::StreamSink,
     sink_wrap::{report_start_failure, SinkWrap},
 };
 use anyhow::{anyhow, Result};
 use flutter_rust_bridge::frb;
 pub use frostsnap_coordinator::signing::SigningState;
+use frostsnap_coordinator::Sink;
 pub use frostsnap_core::bitcoin_transaction::{ScopedTo, TransactionTemplate};
 pub use frostsnap_core::coordinator::ActiveSignSession;
 pub use frostsnap_core::coordinator::{SignSessionProgress, StartSign};
@@ -20,6 +22,7 @@ use frostsnap_core::{
     WireSignTask,
 };
 use std::collections::HashSet;
+use std::sync::MutexGuard;
 use tracing::{event, Level};
 
 /// An outgoing Bitcoin transaction that has not been successfully broadcast.
@@ -125,13 +128,15 @@ impl UnsignedTx {
             })
     }
 
+    /// Read through `wallet`, which refuses a PSBT that spends one of its frozen coins.
     #[frb(ignore)]
     pub(crate) fn from_psbt(
         psbt: &Psbt,
         master_appkey: MasterAppkey,
+        wallet: &CoordSuperWallet,
         signers: &mut SignerSelection,
     ) -> Result<Self, PsbtValidationError> {
-        let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        let template = wallet.template_from_psbt(psbt, master_appkey)?;
 
         // Unreachable while one key goes in: `from_psbt` returning `Ok` already means that key
         // owns an input. It is the guard for the day more than one does.
@@ -296,18 +301,26 @@ impl Coordinator {
     /// caller still needs this one — the same transaction answers for the review screen and
     /// receives the signatures when they arrive. Nothing here wants ownership; the template is
     /// cloned onto the wire either way.
+    ///
+    /// Refuses to start when the transaction spends a coin of `super_wallet` frozen since the
+    /// transaction was built (see [`refuse_frozen_inputs`]): once the devices have it, nothing
+    /// else stands between the freeze and a signature. A session already started is not stopped
+    /// by a later freeze.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
         unsigned_tx: &UnsignedTx,
+        super_wallet: &SuperWallet,
         devices: Vec<DeviceId>,
         sink: StreamSink<SigningState>,
     ) -> Result<()> {
         report_start_failure(sink, |sink| {
-            self.0.start_signing(
+            start_signing_unfrozen_tx(
+                &self.0,
                 access_structure_ref,
-                devices.into_iter().collect(),
-                WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
+                unsigned_tx,
+                super_wallet,
+                devices,
                 sink,
             )
         })
@@ -532,4 +545,137 @@ pub struct EffectOfTx {
     /// `Option`, so a script with no address form is a row the caller renders rather than a
     /// panic — and one entry per output means two payments to one address stay two rows.
     pub foreign_outputs: Vec<TxOutInfo>,
+}
+
+/// What [`Coordinator::start_signing_tx`] does, short of reporting a refusal through the
+/// session's stream.
+pub(crate) fn start_signing_unfrozen_tx(
+    ffi: &FfiCoordinator,
+    access_structure_ref: AccessStructureRef,
+    unsigned_tx: &UnsignedTx,
+    super_wallet: &SuperWallet,
+    devices: Vec<DeviceId>,
+    sink: impl Sink<SigningState>,
+) -> Result<()> {
+    ffi.start_signing_unfrozen(
+        access_structure_ref,
+        devices.into_iter().collect(),
+        WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
+        sink,
+        || refuse_frozen_inputs(super_wallet.inner.lock().unwrap(), unsigned_tx),
+    )
+}
+
+/// Proof that a transaction spends no frozen coin, holding the wallet lock that keeps it true.
+///
+/// Only [`refuse_frozen_inputs`] makes one, from the guard it checked under, and
+/// [`FfiCoordinator::start_signing_unfrozen`] accepts nothing else, so a signing start cannot
+/// let go of the wallet between the check and the session.
+pub(crate) struct UnfrozenInputs<'w>(#[allow(dead_code)] MutexGuard<'w, CoordSuperWallet>);
+
+/// The check a signing start runs: refuse a transaction that spends a coin of `wallet` that is
+/// frozen now, naming the coin the way the coin list does. Takes the wallet's guard and, when
+/// nothing is frozen, hands it back inside the proof, so the lock outlives the check.
+pub(crate) fn refuse_frozen_inputs<'w>(
+    wallet: MutexGuard<'w, CoordSuperWallet>,
+    unsigned_tx: &UnsignedTx,
+) -> Result<UnfrozenInputs<'w>> {
+    match wallet.frozen_input(&unsigned_tx.template_tx) {
+        Some(frozen) => {
+            event!(
+                Level::DEBUG,
+                outpoint = frozen.outpoint.to_string(),
+                "refusing to sign a transaction that spends a frozen coin"
+            );
+            Err(anyhow!(
+                "This transaction spends a frozen coin: {frozen}. Unfreeze it on the Coins page \
+                 to sign it."
+            ))
+        }
+        None => Ok(UnfrozenInputs(wallet)),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{refuse_frozen_inputs, start_signing_unfrozen_tx};
+    use crate::coordinator::FfiCoordinator;
+    use crate::test_wallet::TestWallet;
+    use frostsnap_coordinator::{DesktopSerial, UsbSerialManager};
+    use frostsnap_core::{AccessStructureId, AccessStructureRef};
+    use std::sync::{Arc, Mutex};
+
+    /// `start_signing_tx` hands the devices nothing until this passes. The transaction was checked
+    /// when it was built, but a coin it spends can be frozen before signing starts.
+    #[test]
+    fn signing_does_not_start_on_a_coin_frozen_since_the_transaction_was_built() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = w
+            .super_wallet
+            .psbt_to_unsigned_tx(
+                &w.psbt_spending(coin, 3, 500_000),
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+            .unwrap();
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &unsigned_tx).map(drop)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(coin, true);
+        let err = check(&w).expect_err("the coin it spends is frozen now");
+        assert!(
+            err.to_string()
+                .starts_with("This transaction spends a frozen coin: 500,000 sats at "),
+            "got: {err}"
+        );
+    }
+
+    /// The whole start, short of reporting through Dart's stream: a transaction spending a coin
+    /// frozen since it was built is refused before anything is staged, so no session exists to
+    /// sign it.
+    #[test]
+    fn a_refused_signing_start_stages_no_session() {
+        // Never started, so no port is ever polled.
+        let ffi = FfiCoordinator::new(
+            Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            UsbSerialManager::new(Box::new(DesktopSerial)),
+            None,
+        )
+        .unwrap();
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = w
+            .super_wallet
+            .psbt_to_unsigned_tx(
+                &w.psbt_spending(coin, 3, 500_000),
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+            .unwrap();
+        w.set_frozen(coin, true);
+        // Made up: the refusal comes before the access structure is ever looked up.
+        let access_structure_ref = AccessStructureRef {
+            key_id: w.master_appkey.key_id(),
+            access_structure_id: AccessStructureId([0; 32]),
+        };
+
+        let err = start_signing_unfrozen_tx(
+            &ffi,
+            access_structure_ref,
+            &unsigned_tx,
+            &w.super_wallet,
+            vec![],
+            (),
+        )
+        .expect_err("the coin it spends is frozen");
+        assert!(
+            err.to_string()
+                .starts_with("This transaction spends a frozen coin: 500,000 sats at "),
+            "got: {err}"
+        );
+        assert_eq!(ffi.inner().active_signing_sessions().count(), 0);
+    }
 }

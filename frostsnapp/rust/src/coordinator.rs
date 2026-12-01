@@ -3,6 +3,7 @@ use crate::api;
 use crate::api::backup_run::{BackupDevice, BackupRun};
 use crate::api::coordinator::KeyState;
 use crate::api::device_list::DeviceListUpdate;
+use crate::api::signing::UnfrozenInputs;
 use crate::device_list::DeviceList;
 use crate::frb_generated::StreamSink;
 use anyhow::{anyhow, Result};
@@ -59,6 +60,8 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// A super wallet's lock goes after `coordinator` and before `db`, as in `unbroadcasted_txs` and
+/// the check [`FfiCoordinator::start_signing_unfrozen`] runs.
 pub struct FfiCoordinator {
     usb_manager: Mutex<Option<UsbSerialManager>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
@@ -589,17 +592,55 @@ impl FfiCoordinator {
         task: WireSignTask,
         sink: impl Sink<SigningState>,
     ) -> anyhow::Result<()> {
-        let session_id = self.coordinator.lock().unwrap().staged_mutate(
-            &mut self.db.lock().unwrap(),
-            |coordinator| {
-                Ok(coordinator.start_sign(
-                    access_structure_ref,
-                    task,
-                    &devices,
-                    &mut rand::thread_rng(),
-                )?)
-            },
-        )?;
+        self.start_signing_holding(access_structure_ref, devices, task, sink, || Ok(()))
+    }
+
+    /// [`Self::start_signing`] for a transaction that must not spend a frozen coin.
+    ///
+    /// `check` runs once the coordinator lock is held, and the only thing it can return is an
+    /// [`UnfrozenInputs`]: made only by [`refuse_frozen_inputs`], and holding the wallet lock that
+    /// check ran under. It is kept until the session is staged, so no freeze can land between the
+    /// check and the start — and the type, not a convention, is what keeps it.
+    ///
+    /// Takes `coordinator`, then the wallet, then `db`.
+    ///
+    /// [`refuse_frozen_inputs`]: crate::api::signing::refuse_frozen_inputs
+    pub fn start_signing_unfrozen<'w>(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        devices: BTreeSet<DeviceId>,
+        task: WireSignTask,
+        sink: impl Sink<SigningState>,
+        check: impl FnOnce() -> anyhow::Result<UnfrozenInputs<'w>>,
+    ) -> anyhow::Result<()> {
+        self.start_signing_holding(access_structure_ref, devices, task, sink, check)
+    }
+
+    /// Both starts: `check` runs under the coordinator lock, and what it returns is held until
+    /// the session is staged. The coordinator lock is let go then, before the protocol starts.
+    fn start_signing_holding<Held>(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        devices: BTreeSet<DeviceId>,
+        task: WireSignTask,
+        sink: impl Sink<SigningState>,
+        check: impl FnOnce() -> anyhow::Result<Held>,
+    ) -> anyhow::Result<()> {
+        let session_id = {
+            let mut coordinator = self.coordinator.lock().unwrap();
+            let held = check()?;
+            let session_id =
+                coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
+                    Ok(coordinator.start_sign(
+                        access_structure_ref,
+                        task,
+                        &devices,
+                        &mut rand::thread_rng(),
+                    )?)
+                })?;
+            drop(held);
+            session_id
+        };
 
         let signals = self.signing_session_signals.clone();
         let sink = sink.inspect(move |_| {

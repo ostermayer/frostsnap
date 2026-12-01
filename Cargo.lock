@@ -4137,6 +4137,7 @@ dependencies = [
  "rqrr",
  "rusqlite",
  "sha2 0.10.9",
+ "tempfile",
  "time",
  "tracing",
  "tracing-logcat",
