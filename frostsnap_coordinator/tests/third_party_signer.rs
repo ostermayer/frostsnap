@@ -615,6 +615,68 @@ fn a_refused_signer_is_forgotten_when_its_port_goes() {
 }
 
 /// The check at the start isn't enough: a signer can be chained on while the user confirms.
+/// What a port has carried stays on that port's record until the port goes. The same id
+/// announcing somewhere else, refused or not, says nothing about what is still behind the
+/// Frostsnap device.
+#[test]
+fn a_chained_signer_stays_on_its_port_record() {
+    let ports = FakePorts::default();
+    let (device, refused, accepted) = (new_id(), new_id(), new_id());
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(refused, acme(SignerProtocolVersion(2))),
+            signer(accepted, acme(SIGNER_PROTOCOL_V1)),
+        ],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    assert_eq!(
+        manager.usb_sender().chained_signers(),
+        ["Acme S1", "Acme S1"]
+    );
+
+    ports.plug(
+        signer_port("standalone"),
+        vec![
+            signer(refused, acme(SignerProtocolVersion(2))),
+            signer(accepted, acme(SIGNER_PROTOCOL_V1)),
+        ],
+    );
+    poll(&mut manager);
+    assert_eq!(
+        manager
+            .identity_for_device(accepted)
+            .map(|i| i.is_third_party()),
+        Some(true)
+    );
+    assert_eq!(
+        manager.usb_sender().chained_signers(),
+        ["Acme S1", "Acme S1"]
+    );
+}
+
+/// Only a Frostsnap device has a downstream port, so only its report that the downstream is gone
+/// clears the record.
+#[test]
+fn only_a_frostsnap_device_can_clear_its_port_record() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(signer_id, acme(SIGNER_PROTOCOL_V1)),
+        ],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    ports.say("chain", signer_id, DeviceSendBody::DisconnectDownstream);
+    poll(&mut manager);
+    assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
+}
+
 #[test]
 fn upgrade_aborts_when_a_signer_is_chained_during_it() {
     let firmware_bin = dev_firmware();

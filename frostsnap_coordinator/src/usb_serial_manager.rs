@@ -19,6 +19,7 @@ use frostsnap_comms::{
 use frostsnap_comms::{CoordinatorSendMessage, MAGIC_BYTES_PERIOD};
 use frostsnap_core::message::DeviceToCoordinatorMessage;
 use frostsnap_core::{DeviceId, Gist};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -60,17 +61,14 @@ pub struct UsbSerialManager {
     usb_enabled: Arc<AtomicBool>,
     /// What [`Self::chained_signers`] said at the end of the last poll, for [`UsbSender`].
     chained_signers: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Every signer that has sent `AnnounceSigner`, refused or not, and its port. A refused
-    /// signer is still on the wire, so a firmware upgrade has to know about it.
-    signers_seen: HashMap<DeviceId, SeenSigner>,
+    /// Every `AnnounceSigner` each port has carried, refused or not, by id. A refused signer is
+    /// still on the wire, so a firmware upgrade has to know about it. A port's record is kept
+    /// until the port goes, or a Frostsnap device on it reports its downstream gone: nothing
+    /// said on another port shows what is behind this one.
+    ports_with_signers: HashMap<String, BTreeMap<DeviceId, SignerAnnouncement>>,
     /// Connected ports with Frostsnap's USB ids. Only these can carry Frostsnap firmware; the
     /// others were opened for their product string.
     frostsnap_id_ports: HashSet<String>,
-}
-
-struct SeenSigner {
-    port: String,
-    announcement: SignerAnnouncement,
 }
 
 pub struct DevicePort {
@@ -138,7 +136,7 @@ impl UsbSerialManager {
             firmware_bin: None,
             usb_enabled: Arc::new(AtomicBool::new(true)),
             chained_signers: Default::default(),
-            signers_seen: Default::default(),
+            ports_with_signers: Default::default(),
             frostsnap_id_ports: Default::default(),
         }
     }
@@ -164,7 +162,7 @@ impl UsbSerialManager {
         self.ready.remove(port);
         self.ignored.remove(port);
         self.busy_retry_at.remove(port);
-        self.signers_seen.retain(|_, seen| seen.port != port);
+        self.ports_with_signers.remove(port);
         if let Some(device_ids) = self.reverse_device_ports.remove(port) {
             for device_id in device_ids {
                 if self.device_ports.remove(&device_id).is_some() {
@@ -583,8 +581,16 @@ impl UsbSerialManager {
                             }
                             DeviceSendBody::DisconnectDownstream => {
                                 // A v1 signer has no downstream port, so every signer on
-                                // this port was behind the device that reports it gone.
-                                self.signers_seen.retain(|_, seen| seen.port != port_name);
+                                // this port was behind the Frostsnap device that reports its
+                                // downstream gone. This is how unplugging a chained signer, as
+                                // a refused upgrade asks, shows up.
+                                let from_frostsnap =
+                                    self.device_ports.get(&message.from).is_some_and(
+                                        |device_port| !device_port.identity.is_third_party(),
+                                    );
+                                if from_frostsnap {
+                                    self.ports_with_signers.remove(port_name);
+                                }
                                 if let Some(device_list) =
                                     self.reverse_device_ports.get_mut(port_name)
                                 {
@@ -680,13 +686,10 @@ impl UsbSerialManager {
                                 })
                             }
                             DeviceSendBody::AnnounceSigner(announcement) => {
-                                self.signers_seen.insert(
-                                    message.from,
-                                    SeenSigner {
-                                        port: port_name.to_string(),
-                                        announcement: announcement.clone(),
-                                    },
-                                );
+                                self.ports_with_signers
+                                    .entry(port_name.to_string())
+                                    .or_default()
+                                    .insert(message.from, announcement.clone());
                                 match announcement_rejection(&announcement) {
                                     None => self.handle_announce(
                                         port_name,
@@ -729,9 +732,6 @@ impl UsbSerialManager {
         identity: SignerIdentity,
         device_changes: &mut Vec<DeviceChange>,
     ) {
-        if !identity.is_third_party() {
-            self.signers_seen.remove(&from);
-        }
         // A device announces once per handshake, so this is a new connection even under a known
         // id: whatever the old connection proved, this one has to prove again.
         if let Some(old_port) = self.device_ports.insert(
@@ -829,10 +829,11 @@ impl UsbSerialManager {
     pub fn chained_signers(&self) -> Vec<String> {
         let frostsnap_ports = self.frostsnap_ports();
         let mut chained: Vec<String> = self
-            .signers_seen
+            .ports_with_signers
             .iter()
-            .filter(|(_, seen)| frostsnap_ports.contains(&seen.port))
-            .map(|(id, seen)| self.signer_label(*id, &seen.announcement))
+            .filter(|(port, _)| frostsnap_ports.contains(*port))
+            .flat_map(|(_, signers)| signers)
+            .map(|(id, announcement)| self.signer_label(*id, announcement))
             .collect();
         chained.sort();
         chained
