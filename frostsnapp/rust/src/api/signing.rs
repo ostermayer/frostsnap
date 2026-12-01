@@ -1,4 +1,4 @@
-use super::super_wallet::SuperWallet;
+use super::super_wallet::{CoordSuperWallet, SuperWallet};
 use super::{
     bitcoin::{Psbt, RTransaction, Transaction, TxOutInfo},
     coordinator::Coordinator,
@@ -274,8 +274,9 @@ impl Coordinator {
     /// cloned onto the wire either way.
     ///
     /// Refuses to start when the transaction spends a coin of `super_wallet` frozen since the
-    /// transaction was built: once the devices have it, nothing else stands between the freeze
-    /// and a signature. A session already started is not stopped by a later freeze.
+    /// transaction was built (see [`refuse_frozen_inputs`]): once the devices have it, nothing
+    /// else stands between the freeze and a signature. A session already started is not stopped
+    /// by a later freeze.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
@@ -285,28 +286,18 @@ impl Coordinator {
         sink: StreamSink<SigningState>,
     ) -> Result<()> {
         report_start_failure(sink, |sink| {
-            // The wallet lock is released before `start_signing` takes the coordinator's.
-            let frozen = super_wallet
-                .inner
-                .lock()
-                .unwrap()
-                .frozen_input(&unsigned_tx.template_tx);
-            if let Some(frozen) = frozen {
-                event!(
-                    Level::DEBUG,
-                    outpoint = frozen.outpoint.to_string(),
-                    "refusing to sign a transaction that spends a frozen coin"
-                );
-                return Err(anyhow!(
-                    "This transaction spends a frozen coin: {frozen}. Unfreeze it on the Coins \
-                     page to sign it."
-                ));
-            }
-            self.0.start_signing(
+            self.0.start_signing_checked(
                 access_structure_ref,
                 devices.into_iter().collect(),
                 WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
                 sink,
+                // The wallet stays locked until the session is staged, so no freeze can land
+                // between this check and the start.
+                || {
+                    let wallet = super_wallet.inner.lock().unwrap();
+                    refuse_frozen_inputs(&wallet, unsigned_tx)?;
+                    Ok(wallet)
+                },
             )
         })
     }
@@ -525,4 +516,56 @@ pub struct EffectOfTx {
     /// `Option`, so a script with no address form is a row the caller renders rather than a
     /// panic — and one entry per output means two payments to one address stay two rows.
     pub foreign_outputs: Vec<TxOutInfo>,
+}
+
+/// The check a signing start runs: refuse a transaction that spends a coin of `wallet` that is
+/// frozen now, naming the coin the way the coin list does.
+pub(crate) fn refuse_frozen_inputs(
+    wallet: &CoordSuperWallet,
+    unsigned_tx: &UnsignedTx,
+) -> Result<()> {
+    match wallet.frozen_input(&unsigned_tx.template_tx) {
+        Some(frozen) => {
+            event!(
+                Level::DEBUG,
+                outpoint = frozen.outpoint.to_string(),
+                "refusing to sign a transaction that spends a frozen coin"
+            );
+            Err(anyhow!(
+                "This transaction spends a frozen coin: {frozen}. Unfreeze it on the Coins page \
+                 to sign it."
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::refuse_frozen_inputs;
+    use crate::test_wallet::TestWallet;
+
+    /// `start_signing_tx` hands the devices nothing until this passes. The transaction was checked
+    /// when it was built, but a coin it spends can be frozen before signing starts.
+    #[test]
+    fn signing_does_not_start_on_a_coin_frozen_since_the_transaction_was_built() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = w
+            .super_wallet
+            .psbt_to_unsigned_tx(&w.psbt_spending(coin, 3, 500_000), w.master_appkey)
+            .unwrap();
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(&w.super_wallet.inner.lock().unwrap(), &unsigned_tx)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(coin, true);
+        let err = check(&w).expect_err("the coin it spends is frozen now");
+        assert!(
+            err.to_string()
+                .starts_with("This transaction spends a frozen coin: 500,000 sats at "),
+            "got: {err}"
+        );
+    }
 }

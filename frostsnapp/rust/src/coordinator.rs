@@ -59,6 +59,8 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// A super wallet's lock goes after `coordinator` and before `db`, as in `unbroadcasted_txs` and
+/// the check [`FfiCoordinator::start_signing_checked`] runs.
 pub struct FfiCoordinator {
     usb_manager: Mutex<Option<UsbSerialManager>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
@@ -549,7 +551,26 @@ impl FfiCoordinator {
         task: WireSignTask,
         sink: impl Sink<SigningState>,
     ) -> anyhow::Result<()> {
+        self.start_signing_checked(access_structure_ref, devices, task, sink, || Ok(()))
+    }
+
+    /// [`Self::start_signing`] behind `check`, which runs once the coordinator lock is held and
+    /// may refuse the start. Whatever it returns is held until the session is staged, so a check
+    /// that returns the guard of the lock its answer rests on cannot be overtaken: nothing behind
+    /// that lock changes between the answer and the session.
+    ///
+    /// `check` runs after `coordinator` is taken and before `db` is, so the locks it takes must
+    /// come between those two in the lock order.
+    pub fn start_signing_checked<Held>(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        devices: BTreeSet<DeviceId>,
+        task: WireSignTask,
+        sink: impl Sink<SigningState>,
+        check: impl FnOnce() -> anyhow::Result<Held>,
+    ) -> anyhow::Result<()> {
         let mut coordinator = self.coordinator.lock().unwrap();
+        let held = check()?;
         let session_id =
             coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
                 Ok(coordinator.start_sign(
@@ -559,6 +580,7 @@ impl FfiCoordinator {
                     &mut rand::thread_rng(),
                 )?)
             })?;
+        drop(held);
 
         let signals = self.signing_session_signals.clone();
         let sink = sink.inspect(move |_| {
