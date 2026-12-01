@@ -2749,6 +2749,72 @@ pub(crate) mod test {
         assert_eq!(plan.fee(), fee_with_change);
     }
 
+    /// The other floor under change: a change output must be worth relaying. Where change is cheap
+    /// to make and to spend later — a 1 sat/vB send, in a wallet whose priced history paid about
+    /// that — the waste rule above allows change far smaller than the 330-sat dust limit for a
+    /// taproot output, and only the dust limit stops it. A remainder of 200 or 329 sats goes to the
+    /// fee; one of 331 comes back as change, which also shows the waste rule is not what decides
+    /// here.
+    #[test]
+    fn change_below_the_dust_limit_is_never_made() {
+        let mut f = Fixture::new();
+        let funded = f.fund(0, 100_000, 100);
+        // A transaction whose fee the wallet can price, paid at 1 sat/vB, so the long-term rate it
+        // guesses from its history is low and so is the waste rule's figure.
+        let consolidation = f
+            .wallet
+            .plan_consolidate(f.master_appkey, [funded], 1.0)
+            .unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&consolidation, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx.clone());
+        let coin = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        let value = consolidation.change_value().unwrap();
+
+        // One input, the recipient and a change output at 1 sat/vB.
+        let fee_with_change = {
+            let candidates = [Candidate {
+                input_count: 1,
+                value,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            }];
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::ZERO,
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(1.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 0)]),
+                },
+                DrainWeights::TR_KEYSPEND,
+            )
+        };
+        let paying = |remainder: u64| value - fee_with_change - remainder;
+
+        for remainder in [200, TR_DUST_RELAY_MIN_VALUE - 1] {
+            let plan = f.plan_from([coin], Some(paying(remainder)), 1.0).unwrap();
+            assert_eq!(
+                plan.change_value(),
+                None,
+                "{remainder} sats of change would be dust"
+            );
+            assert_eq!(plan.fee(), value - paying(remainder));
+        }
+        let above = TR_DUST_RELAY_MIN_VALUE + 1;
+        let plan = f.plan_from([coin], Some(paying(above)), 1.0).unwrap();
+        assert_eq!(plan.change_value(), Some(above));
+    }
+
     /// The gap-stranded rescue is something the wallet does on its own initiative, so it rides
     /// automatic sends only. Forcing a stranded coin into a manual choice would link it to coins
     /// the user deliberately kept apart from it.
