@@ -21,3 +21,19 @@ bool isDesktopPlatform(TargetPlatform platform) => switch (platform) {
 bool isDesktopLayout(BuildContext context) =>
     isDesktopPlatform(defaultTargetPlatform) &&
     MediaQuery.sizeOf(context).width >= desktopLayoutMinWidth;
+
+/// Builds [desktop] in the desktop layout and [mobile] otherwise.
+class DesktopLayoutBuilder extends StatelessWidget {
+  final WidgetBuilder desktop;
+  final WidgetBuilder mobile;
+
+  const DesktopLayoutBuilder({
+    super.key,
+    required this.desktop,
+    required this.mobile,
+  });
+
+  @override
+  Widget build(BuildContext context) =>
+      isDesktopLayout(context) ? desktop(context) : mobile(context);
+}
