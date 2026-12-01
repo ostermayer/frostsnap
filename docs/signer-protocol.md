@@ -63,8 +63,9 @@ standard configuration, which is little-endian with variable-length integers, an
 | `0x03` | `Reset`      | The sender is about to restart. Nothing follows.           |
 
 Kinds `0x04` to `0x0c` are reserved (`Unused8` to `Unused0`), and a receiver ignores them. Any
-other kind is a decode error: the app drops the port and starts over, and Frostsnap firmware
-stops.
+other kind is a decode error. The app drops the port and starts over. Frostsnap firmware treats
+one from the app as fatal: it shows a panic screen and stops until it is power cycled. One from a
+device behind it ends only that link: it reports `DisconnectDownstream` and carries on.
 
 ### Magic bytes
 
@@ -98,9 +99,16 @@ sit behind a Frostsnap device unless it also speaks that UART link. If one does,
 device forwards its messages as it would any other device's. But the app won't upgrade Frostsnap
 firmware until it is unplugged, because the image would be forwarded to it, and Frostsnap
 firmware waits for every device behind it to take each chunk. That holds for any signer that has
-announced behind a Frostsnap device, including one the app refused. The app checks when the
-upgrade starts, while the user confirms, and again just before it sends the image, and says:
+announced behind a Frostsnap device, including one the app refused. The app keeps a record of the
+signers each port has carried until the port goes, or until a Frostsnap device on it reports its
+downstream gone, which is what unplugging the signer from it does. It checks that record when
+the upgrade starts, while the user confirms, and again just before it sends the image, and says:
 "Unplug {name} before upgrading: it is chained behind a Frostsnap device."
+
+**Known limitation:** a signer chained on in the last moments before the image is sent may not
+have been read yet, and so isn't seen. The worst case is that the Frostsnap device in front of it
+stalls its upgrade until it is replugged, as it can already with any downstream device that
+misbehaves. v1 third-party signers attach directly by USB, so they don't sit in a chain.
 
 ## 2. Messages
 
@@ -337,9 +345,11 @@ Paths below are relative to those crates: `comms::` is `frostsnap_comms` and `co
 | `Cancel` | app → signer | Dismiss whatever is in progress or on screen, and the pending name.     | `comms::CoordinatorSendBody::Cancel` |
 
 The app sends `Cancel`, to one signer or to all, when the user cancels keygen, signing, nonce
-generation, address verification, a backup being shown, checked or entered, naming a new signer,
-or an erase not yet confirmed. A signer MUST then dismiss any of these it has in progress or on
-screen and drop its pending name.
+generation, address verification, showing or checking a backup, naming a new signer, or an erase
+not yet confirmed, and when the user closes a restoration. Going back from the backup-entry step
+inside a restoration doesn't send it: the signer is asked to enter a backup again when the user
+returns to that step. A signer MUST dismiss whatever it has in progress or on screen when
+`Cancel` comes, and drop its pending name.
 
 ### Keygen
 
