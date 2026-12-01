@@ -1,4 +1,6 @@
-use super::{chain_sync::ChainClient, multi_x_descriptor_for_account};
+use super::{
+    chain_sync::ChainClient, coins::FrozenCoins, multi_x_descriptor_for_account, send::CoinChoice,
+};
 use crate::persist::Persisted;
 use anyhow::{anyhow, Context, Result};
 use bdk_chain::{
@@ -49,6 +51,8 @@ pub type WalletIndexedTxGraphChangeSet =
 pub struct CoordSuperWallet {
     pub(super) tx_graph: Persisted<WalletIndexedTxGraph>,
     pub(super) chain: Persisted<local_chain::LocalChain>,
+    /// Coins the user has frozen. Local to this database — see [`super::coins`].
+    pub(super) frozen: Persisted<FrozenCoins>,
     pub(super) chain_client: ChainClient,
     pub network: bitcoin::Network,
     pub(super) db: Arc<Mutex<rusqlite::Connection>>,
@@ -88,11 +92,14 @@ impl CoordSuperWallet {
             bitcoin::constants::genesis_block(network).block_hash(),
         )
         .context("loading chain from database")?;
+        let frozen =
+            Persisted::new(&mut *db_, ()).context("loading frozen coins from the database")?;
         drop(db_);
 
         Ok(Self {
             tx_graph,
             chain,
+            frozen,
             chain_client,
             db,
             network,
@@ -520,14 +527,22 @@ impl CoordSuperWallet {
         self.chain_client.reconnect()
     }
 
+    /// The most a send to `target_addresses` can pay at `feerate` from the coins `coins` lets it
+    /// draw on, once the fee for spending them is paid: send max's amount, and the ceiling the
+    /// amount field checks against. Negative when those coins cannot cover even the fee.
+    ///
+    /// Automatic counts every unfrozen coin worth more than its own spend cost — what automatic
+    /// send max spends. Manual counts every named coin whatever it is worth, because a manual send
+    /// spends them all. It is lenient where planning is strict: a named coin since spent or frozen
+    /// is skipped rather than refused, so the figure stays a useful hint while the user fixes
+    /// their choice, and [`Self::plan_send`] refuses that coin by name.
     pub fn calculate_avaliable_value(
         &mut self,
         master_appkey: MasterAppkey,
         target_addresses: impl IntoIterator<Item = bitcoin::Address>,
         feerate: f32,
-        effective_only: bool,
+        coins: &CoinChoice,
     ) -> i64 {
-        self.lazily_initialize_key(master_appkey);
         use bdk_coin_select::{
             Candidate, CoinSelector, Drain, FeeRate, Target, TargetFee, TargetOutputs,
             TR_KEYSPEND_TXIN_WEIGHT,
@@ -545,16 +560,12 @@ impl CoordSuperWallet {
             })),
         };
         let candidates = self
-            .tx_graph
-            .graph()
-            .filter_chain_unspents(
-                self.chain.as_ref(),
-                self.chain.tip().block_id(),
-                CanonicalizationParams::default(),
-                self.tx_graph
-                    .index
-                    .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-            )
+            .unfrozen_unspent(master_appkey)
+            .into_iter()
+            .filter(|(_, utxo)| match coins {
+                CoinChoice::Automatic => true,
+                CoinChoice::Manual(named) => named.contains(&utxo.outpoint),
+            })
             .map(|(_path, utxo)| Candidate {
                 input_count: 1,
                 value: utxo.txout.value.to_sat(),
@@ -564,10 +575,9 @@ impl CoordSuperWallet {
             .collect::<Vec<_>>();
 
         let mut cs = CoinSelector::new(&candidates);
-        if effective_only {
-            cs.select_all_effective(feerate);
-        } else {
-            cs.select_all();
+        match coins {
+            CoinChoice::Automatic => cs.select_all_effective(feerate),
+            CoinChoice::Manual(_) => cs.select_all(),
         }
         cs.excess(target, Drain::NONE)
     }

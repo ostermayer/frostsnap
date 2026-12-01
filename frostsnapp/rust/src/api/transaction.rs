@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use bitcoin::Address;
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::send::CoinChoice;
 use frostsnap_core::{AccessStructureId, DeviceId, MasterAppkey};
 
 use crate::api::bitcoin::BitcoinNetworkExt;
@@ -405,7 +406,12 @@ impl BuildTxState {
             .inner
             .lock()
             .unwrap()
-            .plan_send(self.frost_key.master_appkey(), recipients, feerate)
+            .plan_send(
+                self.frost_key.master_appkey(),
+                recipients,
+                feerate,
+                &CoinChoice::Automatic,
+            )
             .map_err(|_| TryFinishTxError::InsufficientBalance)?;
         Ok(SendPlan(plan))
     }
