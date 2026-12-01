@@ -96,14 +96,7 @@ class _WalletMoreState extends State<WalletMore> {
                 title: Text('PSBT'),
                 subtitle: Text('Sign a partially signed bitcoin transaction'),
                 leading: Icon(Icons.edit_document),
-                onTap: () async {
-                  await MaybeFullscreenDialog.show(
-                    context: context,
-                    child: walletCtx.wrap(
-                      LoadPsbtPage(wallet: walletCtx.wallet),
-                    ),
-                  );
-                },
+                onTap: () => showLoadPsbt(context, walletCtx),
               ),
               if (showConsolidate)
                 ListTile(
@@ -296,6 +289,13 @@ class _WalletMoreState extends State<WalletMore> {
     );
   }
 }
+
+/// Opens PSBT signing for the wallet.
+Future<void> showLoadPsbt(BuildContext context, WalletContext walletCtx) =>
+    MaybeFullscreenDialog.show(
+      context: context,
+      child: walletCtx.wrap(LoadPsbtPage(wallet: walletCtx.wallet)),
+    );
 
 void showExportWalletDialog(BuildContext context, String descriptor) async {
   // Light in either appearance: QR codes scan most reliably dark-on-light.
