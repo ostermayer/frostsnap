@@ -650,6 +650,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
             devices: selection.selected(),
+            superWallet: widget.superWallet,
           ),
         ),
       ),
