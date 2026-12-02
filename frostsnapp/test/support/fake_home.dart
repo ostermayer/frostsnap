@@ -15,6 +15,7 @@ import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/firmware.dart';
 import 'package:frostsnap/src/rust/api/init.dart';
+import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -168,6 +169,7 @@ class _FakeSuperWallet implements SuperWallet {
   Future<bool> markAddressShared({
     required MasterAppkey masterAppkey,
     required int derivationIndex,
+    required bool receive,
   }) async {
     // As the wallet does, a newly shared address pushes a wallet update.
     final alreadyShared = wallet.shared.contains(derivationIndex);
@@ -175,6 +177,11 @@ class _FakeSuperWallet implements SuperWallet {
     if (!alreadyShared) wallet._updates.add(wallet.txState);
     return alreadyShared;
   }
+
+  /// No record has a label of its own.
+  @override
+  String? label({required MasterAppkey masterAppkey, required LabelRefFfi r}) =>
+      null;
 
   @override
   int addressScanAhead() => 50;

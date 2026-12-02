@@ -6,7 +6,7 @@ use super::{bitcoin::Transaction, signing::UnsignedTx};
 use crate::api::broadcast::Broadcast;
 use crate::frb_generated::{RustAutoOpaque, StreamSink};
 use crate::sink_wrap::SinkWrap;
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
@@ -17,9 +17,10 @@ pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
-use frostsnap_core::tweak::{BitcoinAccount, BitcoinAccountKeychain};
-
-use frostsnap_core::{DeviceId, KeyId, MasterAppkey};
+use frostsnap_core::{
+    tweak::{BitcoinAccount, BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex},
+    DeviceId, KeyId, MasterAppkey,
+};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::RwLock;
@@ -208,17 +209,37 @@ impl SuperWallet {
             .map(|path| path.label())
     }
 
+    /// Reveal the address the user is handing out, a receive address when `receive` and else a
+    /// change address handed out by hand, so neither Receive nor a send's change offers it again
+    /// (see [`CoordSuperWallet::hand_out_address`]). Returns whether it was revealed already.
+    ///
     /// Also pushes a fresh [`TxState`] to the wallet's stream when the address was not shared
-    /// yet. Nothing on chain changed, but the address list marks the next address from this, and
-    /// an address can be handed out from Receive, Check address or the list itself.
+    /// yet, or is a change address. Nothing on chain changed, but the address list marks the next
+    /// address from this, and an address can be handed out from Receive, Check address or the
+    /// list itself.
     pub fn mark_address_shared(
         &self,
         master_appkey: MasterAppkey,
         derivation_index: u32,
+        receive: bool,
     ) -> Result<bool> {
+        let account_keychain = if receive {
+            BitcoinAccountKeychain::external()
+        } else {
+            BitcoinAccountKeychain::internal()
+        };
+        let index = NormalIndex::new(derivation_index).ok_or(anyhow!("not a normal index"))?;
         let mut inner = self.inner.lock().unwrap();
-        let already_shared = inner.mark_address_shared(master_appkey, derivation_index)?;
-        if !already_shared {
+        let already_shared = inner.hand_out_address(
+            master_appkey,
+            BitcoinBip32Path {
+                account_keychain,
+                index,
+            },
+        )?;
+        // Handing out a change address marks it used even when it was revealed already, which
+        // moves the change row marked next.
+        if !already_shared || !receive {
             let wallet_streams = self.wallet_streams.lock().unwrap();
             if let Some(stream) = wallet_streams.get(&master_appkey) {
                 if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
