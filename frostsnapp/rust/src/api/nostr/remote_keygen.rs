@@ -212,6 +212,7 @@ pub struct RemoteLobbyHandle {
     state_broadcast: BehaviorBroadcast<LobbySnapshot>,
     client: Client,
     session_init: Arc<Mutex<Option<SessionInit>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
     state_changed: Arc<Notify>,
 }
 
@@ -237,6 +238,7 @@ impl RemoteLobbyHandle {
             state_broadcast: bridge.broadcast,
             client,
             session_init: bridge.session_init,
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state_changed: bridge.state_changed,
         }
     }
@@ -333,6 +335,13 @@ impl RemoteLobbyHandle {
         Ok(())
     }
 
+    #[frb(sync)]
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.handle.runner_handle().shutdown();
+        self.state_changed.notify_waiters();
+    }
+
     pub async fn await_keygen_ready(&self) -> Result<KeygenStartArgs> {
         let my_pubkey: PublicKey = self.keys.public_key().into();
         loop {
@@ -340,6 +349,9 @@ impl RemoteLobbyHandle {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow!("lobby closed"));
+            }
             if let Some(snapshot) = self.state_broadcast.latest() {
                 let state = &snapshot.state;
                 if state.cancelled {
