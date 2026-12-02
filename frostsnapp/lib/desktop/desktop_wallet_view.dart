@@ -184,7 +184,11 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
     }
     if (!await readyToReceive(context, walletCtx)) return;
     if (!await copyToClipboard(row.address)) return;
-    await walletCtx.wallet.markAddressShared(row.index);
+    await walletCtx.superWallet.markAddressShared(
+      masterAppkey: walletCtx.masterAppkey,
+      derivationIndex: row.index,
+      receive: true,
+    );
     if (context.mounted) _showInReceive(context, row, verify: true);
   }
 

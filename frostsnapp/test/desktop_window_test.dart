@@ -1011,6 +1011,7 @@ void main() {
       await wallet.superWallet.markAddressShared(
         masterAppkey: wallet.masterAppkey,
         derivationIndex: 500,
+        receive: true,
       );
       await settle(tester);
       expect(wallet.addressReads, reads + 2);
