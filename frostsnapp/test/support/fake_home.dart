@@ -183,6 +183,11 @@ class _FakeSuperWallet implements SuperWallet {
   String? label({required MasterAppkey masterAppkey, required LabelRefFfi r}) =>
       null;
 
+  /// No transaction has a label.
+  @override
+  String? txLabel({required MasterAppkey masterAppkey, required String txid}) =>
+      null;
+
   @override
   int addressScanAhead() => 50;
 

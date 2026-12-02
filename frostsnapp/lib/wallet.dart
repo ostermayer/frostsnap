@@ -455,6 +455,7 @@ class _TxListState extends State<TxList> {
                     ),
                     txDetails: txDetails,
                     signingState: unbroadcastedTx.activeSession?.state(),
+                    label: txLabel(walletCtx, unbroadcastedTx.tx),
                   );
                 });
 
@@ -486,6 +487,7 @@ class _TxListState extends State<TxList> {
                   );
                   return TxSentOrReceivedTile(
                     txDetails: txDetails,
+                    label: txLabel(walletCtx, transactions[index]),
                     onTap: () => showTxDetails(context, walletCtx, txDetails),
                   );
                 },
@@ -497,6 +499,12 @@ class _TxListState extends State<TxList> {
     );
   }
 }
+
+/// What `tx` is called in the wallet `walletCtx` names: its own label, else, for a received
+/// payment, the label of the address it pays.
+String? txLabel(WalletContext walletCtx, Transaction tx) => walletCtx
+    .superWallet
+    .txLabel(masterAppkey: walletCtx.masterAppkey, txid: tx.txid);
 
 class WalletDrawer extends StatelessWidget {
   final GlobalKey<ScaffoldState> scaffoldKey;
@@ -983,6 +991,7 @@ Future<void> showPickOutgoingTxDialog(
                 return TxSentOrReceivedTile(
                   txDetails: txDetails,
                   signingState: uncanonicalTx.activeSession?.state(),
+                  label: txLabel(walletCtx, uncanonicalTx.tx),
                   onTap: () {
                     Navigator.popUntil(context, (r) => r.isFirst);
                     showUnbroadcastedTxDetails(
