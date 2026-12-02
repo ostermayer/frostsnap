@@ -16,6 +16,7 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/serialport.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet_key_mismatch.dart';
@@ -48,6 +49,8 @@ Future<void> main(List<String> args) async {
 
   await RustLib.init();
   api = Api();
+  // A labels export the app died during can leave the wallet's history in the documents folder.
+  if (Platform.isIOS) unawaited(forgetStagedLabelsExport());
 
   String? startupError;
   // // set logging up first before doing anything else
