@@ -210,6 +210,33 @@ Future<void> showAddressInReceive(
 
 enum ReceivePageFocus { share, verify, awaitTx }
 
+/// Mark the wallet's address at `index` handed out, a receive address when `receive` and else a
+/// change address, and wait until the wallet has written the mark. False when the wallet refused,
+/// after saying why.
+Future<bool> markHandedOut(
+  BuildContext context,
+  Wallet wallet, {
+  required int index,
+  required bool receive,
+}) async {
+  try {
+    await wallet.superWallet.markAddressShared(
+      masterAppkey: wallet.masterAppkey,
+      derivationIndex: index,
+      receive: receive,
+    );
+    return true;
+  } catch (e) {
+    if (context.mounted) {
+      showErrorSnackbar(
+        context,
+        'Handing out the address failed. ${displayExceptionMessage(e)}',
+      );
+    }
+    return false;
+  }
+}
+
 class ReceivePage extends StatefulWidget {
   final ScrollController? scrollController;
   final Wallet wallet;
@@ -218,7 +245,8 @@ class ReceivePage extends StatefulWidget {
   /// The address to open on, or the next receive address when null.
   final AddressInfo? address;
 
-  /// Start verifying [address] on the device as soon as the page opens.
+  /// Start verifying [address] on the device as soon as the page opens, when it has a label.
+  /// Without one, the page waits on its Label field, as Verify Address does.
   final bool verifyOnOpen;
 
   const ReceivePage({
@@ -367,9 +395,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     _loadLabel();
     if (widget.verifyOnOpen) {
       // After the first frame: verifying pushes the device prompt.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) focus = ReceivePageFocus.verify;
-      });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _verify());
     }
 
     txStreamSub = widget.txStream.listen((txState) {
@@ -675,11 +701,7 @@ class _ReceiverPageState extends State<ReceivePage> {
         title: Text('Verify Address'),
         contentPadding: tilePadding,
         enabled: hasLabel,
-        onTap: () async {
-          // The device shows the address for the payer to read, which hands it out.
-          if (!await _handOut(_address!)) return;
-          focus = ReceivePageFocus.verify;
-        },
+        onTap: _verify,
       ),
     );
     return AnimatedSize(
@@ -786,6 +808,16 @@ class _ReceiverPageState extends State<ReceivePage> {
     );
   }
 
+  /// Check the address showing on a device. The device shows the address for the payer to read,
+  /// which hands it out, so a label comes first, and the address is marked shared before the
+  /// check starts.
+  Future<void> _verify() async {
+    final address = _address;
+    if (!mounted || address == null || !hasLabel) return;
+    if (!await _handOut(address)) return;
+    focus = ReceivePageFocus.verify;
+  }
+
   /// Whether the page still shows `address`.
   bool _isShowing(AddressInfo address) =>
       _address?.index == address.index &&
@@ -797,18 +829,13 @@ class _ReceiverPageState extends State<ReceivePage> {
   /// write failed, after saying why, and then nothing hands the address out.
   Future<bool> _handOut(AddressInfo address) async {
     if (!_saveLabel()) return false;
-    try {
-      await wallet.markAddressShared(address);
-    } catch (e) {
-      if (mounted) {
-        showErrorSnackbar(
-          context,
-          'Handing out the address failed. ${displayExceptionMessage(e)}',
-        );
-      }
-      return false;
-    }
-    if (!mounted) return false;
+    final marked = await markHandedOut(
+      context,
+      wallet,
+      index: address.index,
+      receive: address.external,
+    );
+    if (!marked || !mounted) return false;
     // Only a receive address has a fresher view to show: the address list is receive-only.
     if (address.external) updateToIndex(address.index);
     return true;

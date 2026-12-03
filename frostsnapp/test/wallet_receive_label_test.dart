@@ -218,6 +218,7 @@ Future<_FakeSuperWallet> _openReceive(
   _FakeSuperWallet? superWallet,
   AddressInfo? address,
   Stream<TxState> txStream = const Stream.empty(),
+  bool verifyOnOpen = false,
 }) async {
   final fake = superWallet ?? _FakeSuperWallet();
   final wallet = Wallet(superWallet: fake, masterAppkey: _masterAppkey);
@@ -239,6 +240,7 @@ Future<_FakeSuperWallet> _openReceive(
                   wallet: wallet,
                   txStream: txStream,
                   address: address,
+                  verifyOnOpen: verifyOnOpen,
                 ),
               ),
             ),
@@ -247,7 +249,14 @@ Future<_FakeSuperWallet> _openReceive(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (verifyOnOpen) {
+    // Verifying animates without end, so a page that opens into it never settles. Two frames
+    // run the first frame's callback and whatever it waits on.
+    await tester.pump();
+    await tester.pump();
+  } else {
+    await tester.pumpAndSettle();
+  }
   return fake;
 }
 
@@ -535,6 +544,34 @@ void main() {
     expect(wallet.shared, [(0, true)]);
     await _close(tester);
   });
+
+  /// The desktop Addresses table opens Receive straight into Verify. The device shows the address
+  /// for the payer to read, so that path waits for a label like the Verify Address tile.
+  testWidgets('opening straight into Verify waits for a label', (tester) async {
+    final wallet = await _openReceive(tester, verifyOnOpen: true);
+    expect(_coordinator.verifies, 0);
+    expect(wallet.shared, isEmpty);
+    expect(_field, findsOneWidget);
+
+    await tester.enterText(_field, 'Acme payroll');
+    await tester.pump();
+    await tester.tap(find.text('Verify Address'));
+    await tester.pump();
+    expect(wallet.labels, {_addr0: 'Acme payroll'});
+    expect(wallet.shared, [(0, true)]);
+    await _close(tester);
+  });
+
+  testWidgets(
+    'opening straight into Verify with a label marks it shared first',
+    (tester) async {
+      final wallet = _FakeSuperWallet()..labels[_addr0] = 'Acme payroll';
+      await _openReceive(tester, superWallet: wallet, verifyOnOpen: true);
+      expect(wallet.shared, [(0, true)]);
+      expect(_coordinator.verifies, 1);
+      await _close(tester);
+    },
+  );
 
   testWidgets('a lone variation selector can\'t enable sharing', (
     tester,

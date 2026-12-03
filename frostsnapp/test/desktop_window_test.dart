@@ -284,6 +284,14 @@ Future<void> press(WidgetTester tester, LogicalKeyboardKey digit) async {
   await settle(tester);
 }
 
+/// Labels the busiest wallet's receive address, which every row shares, and
+/// the bridge's test address #24, which Receive opens on, so both can be
+/// handed out.
+void labelAddresses(FakeHomeWallet wallet) {
+  wallet.labels[wallet.receiveRows.first.address] = 'Rent';
+  wallet.labels[SuperWallet.testAddressInfo().address.toString()] = 'Rent';
+}
+
 /// The clipboard, as the app last wrote it, or a refusal when [works] is off.
 class FakeClipboard {
   String? text;
@@ -814,6 +822,7 @@ void main() {
       await loadAppFonts(tester);
       final clipboard = FakeClipboard(tester);
       final wallet = busiestWallet();
+      labelAddresses(wallet);
       tester.view.physicalSize = desktopDefaultWindowSize;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -866,6 +875,7 @@ void main() {
       await loadAppFonts(tester);
       final clipboard = FakeClipboard(tester);
       final wallet = busiestWallet();
+      labelAddresses(wallet);
       tester.view.physicalSize = desktopDefaultWindowSize;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -908,11 +918,12 @@ void main() {
   );
 
   testWidgets(
-    'a copy that fails hands nothing out',
+    'a copy that fails opens nothing',
     (tester) async {
       await loadAppFonts(tester);
       FakeClipboard(tester).works = false;
       final wallet = busiestWallet(backupsUnfinished: false);
+      labelAddresses(wallet);
       tester.view.physicalSize = desktopDefaultWindowSize;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -932,7 +943,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Copy address'));
       await settle(tester);
-      expect(wallet.shared, isEmpty);
+      // As in Receive, the address was marked shared before the copy, so the
+      // wallet never offers it again whatever the clipboard did.
+      expect(wallet.shared, [24]);
       expect(find.byType(ReceivePage), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
@@ -943,6 +956,7 @@ void main() {
     (tester) async {
       await loadAppFonts(tester);
       final wallet = busiestWallet();
+      labelAddresses(wallet);
       tester.view.physicalSize = desktopDefaultWindowSize;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);

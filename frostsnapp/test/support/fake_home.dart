@@ -52,6 +52,13 @@ class FakeHomeWallet {
   /// Change indices the app marked as handed out.
   final sharedChange = <int>[];
 
+  /// What marking an address handed out throws, if anything.
+  Object? sharingFails;
+
+  /// When set, marking an address handed out waits for this, as a database
+  /// write does.
+  Completer<void>? sharing;
+
   /// Labels by what they name: a txid, an address or a `txid:vout`.
   final labels = <String, String>{};
 
@@ -202,11 +209,13 @@ class _FakeSuperWallet implements SuperWallet {
     required int derivationIndex,
     required bool receive,
   }) async {
+    await wallet.sharing?.future;
+    if (wallet.sharingFails case final error?) throw error;
     // As the wallet does, a newly shared address pushes a wallet update, and
     // a change address handed out moves the change row marked next.
     final shared = receive ? wallet.shared : wallet.sharedChange;
     final alreadyShared = shared.contains(derivationIndex);
-    shared.add(derivationIndex);
+    if (!alreadyShared) shared.add(derivationIndex);
     if (!alreadyShared || !receive) wallet._updates.add(wallet.txState);
     return alreadyShared;
   }
@@ -283,12 +292,21 @@ class _FakeSuperWallet implements SuperWallet {
     );
   }
 
-  /// Always the bridge's test address, #24: Dart cannot make another.
+  /// The row of the wallet's own `address`, receive or change, as Receive
+  /// opens it.
   @override
   AddressInfo? ownedAddressInfo({
     required MasterAppkey masterAppkey,
     required Address address,
-  }) => SuperWallet.testAddressInfo();
+  }) {
+    final text = address.toString();
+    for (final row in [...wallet.receiveRows, ...wallet.changeRows]) {
+      if (row.address == text) {
+        return _FakeAddressInfo(row.index, address, external: !row.isChange);
+      }
+    }
+    return null;
+  }
 
   /// `row` with the label the wallet keeps on its address.
   AddressRow _labelled(AddressRow row) => AddressRow(
@@ -403,6 +421,27 @@ class _FakeCoordinator implements Coordinator {
   Stream<DeviceListUpdate> subDeviceEvents() => Stream.value(
     DeviceListUpdate(changes: const [], state: deviceListState()),
   );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// One of the wallet's addresses, as Receive reads it.
+class _FakeAddressInfo implements AddressInfo {
+  @override
+  final int index;
+  @override
+  final Address address;
+  @override
+  final bool external;
+
+  _FakeAddressInfo(this.index, this.address, {required this.external});
+
+  @override
+  bool get used => false;
+
+  @override
+  bool get revealed => true;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

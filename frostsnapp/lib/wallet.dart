@@ -60,14 +60,6 @@ class Wallet {
   List<AddressInfo> addressesState() {
     return superWallet.addressesState(masterAppkey: masterAppkey);
   }
-
-  /// Reveal `address`, which the user is handing out, receive or change.
-  Future<bool> markAddressShared(AddressInfo address) =>
-      superWallet.markAddressShared(
-        masterAppkey: masterAppkey,
-        derivationIndex: address.index,
-        receive: address.external,
-      );
 }
 
 class WalletHome extends StatelessWidget {

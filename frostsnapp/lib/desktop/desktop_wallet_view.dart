@@ -11,7 +11,6 @@ import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/theme.dart';
-import 'package:frostsnap/wallet_receive.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
@@ -145,7 +144,13 @@ class _WalletCoinsTable extends StatelessWidget {
           coins: [for (final coin in coins) coin.outpoint],
         ),
         onSetFrozen: (coins, frozen) => _setFrozen(context, coins, frozen),
-        onCopyAddress: (coin) => copyToClipboard(coin.address),
+        onCopyAddress: (coin) => copyOwnedAddress(
+          context,
+          walletCtx,
+          address: coin.address,
+          index: coin.derivationIndex,
+          change: coin.isChange,
+        ),
         onCopyOutpoint: (coin) => copyToClipboard('${coin.outpoint}'),
         onEditLabel: (coin) => editCoinLabel(context, coin),
         onExplore: (coin) =>
@@ -176,23 +181,24 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
       .map((_) => _reservations())
       .distinct();
 
-  /// Copying a receive address hands it out, as Copy in Receive does. The
-  /// unfinished backup comes up first, the copy marks the address shared so
-  /// Receive offers a fresh one next, and the device checks it right after.
-  /// A change address is only copied: the table has already warned.
+  /// Copying an address hands it out, as Copy in Receive does, through the
+  /// same Label gate (see [copyOwnedAddress]). For a receive address the
+  /// unfinished backup comes up first, and the device checks the address
+  /// right after the copy. A change address is only copied: the table has
+  /// already warned.
   Future<void> _copy(BuildContext context, AddressRow row) async {
-    if (row.isChange) {
-      await copyToClipboard(row.address);
-      return;
-    }
-    if (!await readyToReceive(context, walletCtx)) return;
-    if (!await copyToClipboard(row.address)) return;
-    await walletCtx.superWallet.markAddressShared(
-      masterAppkey: walletCtx.masterAppkey,
-      derivationIndex: row.index,
-      receive: true,
+    if (!row.isChange && !await readyToReceive(context, walletCtx)) return;
+    if (!context.mounted) return;
+    final copied = await copyOwnedAddress(
+      context,
+      walletCtx,
+      address: row.address,
+      index: row.index,
+      change: row.isChange,
     );
-    if (context.mounted) _showInReceive(context, row, verify: true);
+    if (copied && !row.isChange && context.mounted) {
+      _showInReceive(context, row, verify: true);
+    }
   }
 
   /// Receive hands its address out, so it waits on the backup too.
@@ -209,14 +215,14 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
     BuildContext context,
     AddressRow row, {
     required bool verify,
-  }) {
-    // Receive derives the receive keychain from an index, so a change row
-    // never gets this far.
-    if (row.isChange) return;
-    final address = walletCtx.wallet.getAddressInfo(row.index);
-    if (address == null) return;
-    showAddressInReceive(context, walletCtx, address, verify: verify);
-  }
+  }) => showOwnedAddressInReceive(
+    context,
+    walletCtx,
+    address: row.address,
+    index: row.index,
+    change: row.isChange,
+    verify: verify,
+  );
 
   /// The transactions still being signed or broadcast. Their sessions hold
   /// change addresses, so the table re-reads when one starts or ends, not on
