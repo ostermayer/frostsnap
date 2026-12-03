@@ -29,6 +29,8 @@ List<AppMenu> appMenus(
   AppMenu('File', [
     const AppMenuItem('New or Restore Wallet…', NewWalletIntent()),
     const AppMenuItem('Open PSBT…', OpenPsbtIntent()),
+    const AppMenuItem('Export Labels…', ExportLabelsIntent()),
+    const AppMenuItem('Import Labels…', ImportLabelsIntent()),
     // macOS keeps Settings in the application menu.
     if (platform != TargetPlatform.macOS)
       const AppMenuItem('Settings…', OpenSettingsIntent()),

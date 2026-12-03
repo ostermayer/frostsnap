@@ -37,6 +37,17 @@ class ToggleHideBalanceIntent extends Intent {
   const ToggleHideBalanceIntent();
 }
 
+class ExportLabelsIntent extends Intent {
+  const ExportLabelsIntent();
+}
+
+class ImportLabelsIntent extends Intent {
+  const ImportLabelsIntent();
+}
+
+/// Commands the menu bar offers without a key of their own.
+const menuOnlyIntents = <Intent>[ExportLabelsIntent(), ImportLabelsIntent()];
+
 /// Every app command and the key that runs it. The keyboard and the menu bar
 /// both read this, so a key is defined once.
 ///

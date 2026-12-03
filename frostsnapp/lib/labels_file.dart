@@ -8,7 +8,9 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/labels.dart';
+import 'package:frostsnap/wallet_list_controller.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// Shown before an export is saved. A BIP-329 file is not encrypted, and it holds the wallet's
@@ -137,8 +139,19 @@ String _failed(String what) =>
 /// Whether the page that started a file flow still shows the wallet the flow started from. A
 /// desktop picker leaves the app usable, so the user can switch wallets while it's open.
 bool _stillShowing(BuildContext context, WalletContext started) =>
-    context.mounted &&
-    WalletContext.of(context)?.masterAppkey == started.masterAppkey;
+    context.mounted && _showing(context) == started.masterAppkey;
+
+/// The wallet `context` shows: its own wallet, or for the desktop menu bar, which sits above
+/// every wallet, the wallet selected in the sidebar.
+MasterAppkey? _showing(BuildContext context) =>
+    WalletContext.of(context)?.masterAppkey ??
+    switch (context
+        .getInheritedWidgetOfExactType<HomeContext>()
+        ?.walletListController
+        .selected) {
+      WalletItemKey item => item.frostKey.masterAppkey(),
+      _ => null,
+    };
 
 /// Whether the file picker reads and writes files itself, in the app's own storage. A desktop
 /// picker only names a path.
@@ -146,9 +159,13 @@ bool get _isPhone =>
     defaultTargetPlatform == TargetPlatform.android ||
     defaultTargetPlatform == TargetPlatform.iOS;
 
-/// Warn what the file shows, then save the wallet's labels where the user picks.
-Future<void> exportLabels(BuildContext context) async {
-  final walletCtx = WalletContext.of(context)!;
+/// Warn what the file shows, then save the wallet's labels where the user picks. `walletCtx` is
+/// the wallet showing, for a flow started from above any wallet, such as the menu bar.
+Future<void> exportLabels(
+  BuildContext context, {
+  WalletContext? walletCtx,
+}) async {
+  walletCtx ??= WalletContext.of(context)!;
   final walletName = walletCtx.wallet.frostKey()?.keyName() ?? '';
   final save = await showDialog<bool>(
     context: context,
@@ -303,9 +320,13 @@ String? decodeLabelsFile(List<int> bytes) {
 }
 
 /// Open a BIP-329 file, apply it to the wallet and say what changed. A file picked after the
-/// page closed is not applied, since nothing is left to say what it changed.
-Future<void> importLabels(BuildContext context) async {
-  final walletCtx = WalletContext.of(context)!;
+/// page closed is not applied, since nothing is left to say what it changed. `walletCtx` is the
+/// wallet showing, for a flow started from above any wallet, such as the menu bar.
+Future<void> importLabels(
+  BuildContext context, {
+  WalletContext? walletCtx,
+}) async {
+  walletCtx ??= WalletContext.of(context)!;
   final String? text;
   try {
     final picked = await FilePicker.platform.pickFiles(

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
@@ -53,6 +54,11 @@ class FakeHomeWallet {
 
   /// Labels by what they name: a txid, an address or a `txid:vout`.
   final labels = <String, String>{};
+
+  /// Each label file the app imported, with the wallet it went to. Every
+  /// wallet here shares the first one's [SuperWallet], as the app's wallets
+  /// of one network share theirs.
+  final imported = <(MasterAppkey, String)>[];
 
   /// Wallet updates after the first, which the wallet pushes when something
   /// it lists changes without a transaction.
@@ -247,6 +253,35 @@ class _FakeSuperWallet implements SuperWallet {
     r: LabelRefFfi.tx(tx.txid),
     label: label,
   );
+
+  /// The wallet's labels as one line, named for the wallet they came from.
+  @override
+  Future<String> exportLabels({
+    required Coordinator coord,
+    required MasterAppkey masterAppkey,
+  }) async => '{"type":"tx","ref":"${masterAppkey.keyId().toHex()}"}\n';
+
+  @override
+  Future<ImportSummaryFfi> importLabels({
+    required Coordinator coord,
+    required MasterAppkey masterAppkey,
+    required String text,
+  }) async {
+    wallet.imported.add((masterAppkey, text));
+    return const ImportSummaryFfi(
+      labelsSet: 1,
+      freezesChanged: 0,
+      skippedMalformed: 0,
+      skippedNotStored: 0,
+      skippedUnknownType: 0,
+      skippedNotInWallet: 0,
+      skippedOtherWallet: 0,
+      labelsTruncated: 0,
+      addressesRevealed: 0,
+      skippedAmbiguous: 0,
+      keptSendLabels: 0,
+    );
+  }
 
   /// Always the bridge's test address, #24: Dart cannot make another.
   @override

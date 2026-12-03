@@ -1,14 +1,21 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/id_ext.dart';
+import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 
 import 'support/fake_home.dart';
 import 'support/fakes.dart';
+import 'support/native_menu.dart';
 import 'support/rust_lib.dart';
 
 const btc = 100000000;
@@ -77,15 +84,78 @@ FakeHomeWallet labelsWallet({bool backupsUnfinished = false}) => FakeHomeWallet(
   ),
 );
 
-/// The real home screen at the default window size, with `wallet` selected.
-Future<void> pumpWallet(WidgetTester tester, FakeHomeWallet wallet) async {
+/// The real home screen at the default window size, with `wallet` selected
+/// above `others`.
+Future<void> pumpWallet(
+  WidgetTester tester,
+  FakeHomeWallet wallet, {
+  List<FakeHomeWallet> others = const [],
+}) async {
   tester.view.physicalSize = desktopDefaultWindowSize;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
-    fakeHome([wallet], theme: appTheme(darkColorScheme())),
+    fakeHome([wallet, ...others], theme: appTheme(darkColorScheme())),
   );
   await settle(tester);
+}
+
+/// A desktop file picker, which names a path and leaves the app usable while
+/// its dialog is open.
+class _Picker extends FilePicker {
+  /// Where the user saves. The picker answers when this completes.
+  final Future<String?>? saveTo;
+
+  /// The file the user opens. The picker answers when this completes.
+  final Future<String?>? picked;
+
+  _Picker({this.saveTo, this.picked});
+
+  @override
+  Future<String?> saveFile({
+    String? dialogTitle,
+    String? fileName,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Uint8List? bytes,
+    bool lockParentWindow = false,
+  }) async => await saveTo;
+
+  @override
+  Future<FilePickerResult?> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    bool allowCompression = true,
+    int compressionQuality = 30,
+    bool allowMultiple = false,
+    bool withData = false,
+    bool withReadStream = false,
+    bool lockParentWindow = false,
+    bool readSequential = false,
+  }) async {
+    final path = await picked;
+    if (path == null) return null;
+    return FilePickerResult([
+      PlatformFile(path: path, name: 'labels.jsonl', size: 0),
+    ]);
+  }
+}
+
+/// Lets a flow's file IO run until `done`, drawing frames as it goes: the
+/// flow moves in the test's clock, while the files need real time.
+Future<void> settleFiles(WidgetTester tester, bool Function() done) async {
+  for (var i = 0; i < 200 && !done(); i++) {
+    await tester.runAsync(
+      () => Future.delayed(const Duration(milliseconds: 5)),
+    );
+    await tester.pump();
+  }
+  await tester.pumpAndSettle();
+  expect(done(), isTrue);
 }
 
 /// Lets the fake wallet's streams land.
@@ -134,6 +204,104 @@ final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 
 void main() {
   setUpAll(initRustLibForTests);
+
+  group('the File menu', () {
+    late Directory folder;
+    setUp(() => folder = Directory.systemTemp.createTempSync('labels_menu'));
+    tearDown(() => folder.deleteSync(recursive: true));
+
+    const file = '{"type":"addr","ref":"bc1q","label":"Rent"}\n';
+    final spending = FakeHomeWallet(
+      'Spending',
+      txState: TxState(txs: const [], balance: 0, untrustedPendingBalance: 0),
+    );
+
+    testWidgets('exports the selected wallet\'s labels', (tester) async {
+      final menu = NativeMenu(tester);
+      final wallet = labelsWallet();
+      final saved = File('${folder.path}/saved.jsonl');
+      FilePicker.platform = _Picker(saveTo: Future.value(saved.path));
+      await pumpWallet(tester, wallet, others: [spending]);
+
+      await menu.select(tester, 'Export Labels…');
+      await tester.pumpAndSettle();
+      expect(find.text(exportWarning), findsOneWidget);
+      await tester.tap(find.text('Save'));
+      await settleFiles(
+        tester,
+        () => find.text('The labels were saved.').evaluate().isNotEmpty,
+      );
+
+      expect(
+        await tester.runAsync(saved.readAsString),
+        '{"type":"tx","ref":"${wallet.keyId.toHex()}"}\n',
+      );
+    }, variant: macOS);
+
+    testWidgets('exports nothing once another wallet is selected', (
+      tester,
+    ) async {
+      final menu = NativeMenu(tester);
+      final saved = File('${folder.path}/saved.jsonl');
+      final choice = Completer<String?>();
+      FilePicker.platform = _Picker(saveTo: choice.future);
+      await pumpWallet(tester, labelsWallet(), others: [spending]);
+
+      await menu.select(tester, 'Export Labels…');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pump();
+      // A desktop picker leaves the sidebar usable.
+      await tester.tap(find.text('Spending'));
+      await settle(tester);
+      choice.complete(saved.path);
+      const refused =
+          'The wallet changed while the file was being picked, so nothing '
+          'was saved.';
+      await settleFiles(tester, () => find.text(refused).evaluate().isNotEmpty);
+
+      expect(saved.existsSync(), isFalse);
+    }, variant: macOS);
+
+    testWidgets('imports into the selected wallet and says what changed', (
+      tester,
+    ) async {
+      final menu = NativeMenu(tester);
+      final wallet = labelsWallet();
+      final picked = File('${folder.path}/picked.jsonl')
+        ..writeAsStringSync(file);
+      FilePicker.platform = _Picker(picked: Future.value(picked.path));
+      await pumpWallet(tester, wallet, others: [spending]);
+
+      await menu.select(tester, 'Import Labels…');
+      await settleFiles(tester, () => find.text('Done').evaluate().isNotEmpty);
+
+      expect(wallet.imported, [(wallet.masterAppkey, file)]);
+      expect(find.text('The file updated 1 label.'), findsOneWidget);
+    }, variant: macOS);
+
+    testWidgets('imports nothing once another wallet is selected', (
+      tester,
+    ) async {
+      final menu = NativeMenu(tester);
+      final wallet = labelsWallet();
+      final picked = File('${folder.path}/picked.jsonl')
+        ..writeAsStringSync(file);
+      final choice = Completer<String?>();
+      FilePicker.platform = _Picker(picked: choice.future);
+      await pumpWallet(tester, wallet, others: [spending]);
+
+      await menu.select(tester, 'Import Labels…');
+      // A desktop picker leaves the sidebar usable.
+      await tester.tap(find.text('Spending'));
+      await settle(tester);
+      choice.complete(picked.path);
+      await settleFiles(tester, () => find.text('Done').evaluate().isNotEmpty);
+
+      expect(wallet.imported, isEmpty);
+      expect(find.text(walletChanged), findsOneWidget);
+    }, variant: macOS);
+  });
 
   group('Edit label…', () {
     testWidgets('labels an address, and its row shows the label', (

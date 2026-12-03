@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
@@ -44,5 +45,11 @@ AppCommands homeCommands(
         ? null
         : () => showPickOutgoingTxDialog(context, walletCtx),
     receive: walletCtx == null ? null : () => showReceive(context, walletCtx),
+    exportLabels: walletCtx == null
+        ? null
+        : () => exportLabels(context, walletCtx: walletCtx),
+    importLabels: walletCtx == null
+        ? null
+        : () => importLabels(context, walletCtx: walletCtx),
   );
 }

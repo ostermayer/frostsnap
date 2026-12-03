@@ -42,6 +42,8 @@ class CommandLog {
     openPsbt: walletSelected ? _count('openPsbt') : null,
     send: walletSelected ? _count('send') : null,
     receive: walletSelected ? _count('receive') : null,
+    exportLabels: walletSelected ? _count('exportLabels') : null,
+    importLabels: walletSelected ? _count('importLabels') : null,
   );
 }
 
@@ -534,6 +536,47 @@ void main() {
       ],
     );
   }, variant: macOS);
+
+  testWidgets('the File menu exports and imports labels', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    final menu = NativeMenu(tester);
+    final log = CommandLog();
+    await tester.pumpWidget(harness(log.commands()));
+
+    await menu.select(tester, 'Export Labels…');
+    await menu.select(tester, 'Import Labels…');
+    expect(log.counts, {'exportLabels': 1, 'importLabels': 1});
+    // Under File, after Open PSBT…, and without a key of their own.
+    final file = menu.item('File')!['children'] as List<Object?>;
+    final labels = [for (final item in file) (item as Map)['label']];
+    expect(
+      labels.sublist(labels.indexOf('Open PSBT…')),
+      containsAllInOrder(['Open PSBT…', 'Export Labels…', 'Import Labels…']),
+    );
+    expect(menu.item('Export Labels…')!['shortcutTrigger'], isNull);
+  }, variant: macOS);
+
+  testWidgets('the Material File menu offers the labels without a wallet '
+      'greyed out', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    final log = CommandLog();
+    await tester.pumpWidget(harness(log.commands(walletSelected: false)));
+
+    await tester.tap(find.text('File'));
+    await tester.pumpAndSettle();
+    for (final label in ['Export Labels…', 'Import Labels…']) {
+      final item = tester.widget<MenuItemButton>(
+        find.widgetWithText(MenuItemButton, label),
+      );
+      expect(item.onPressed, isNull, reason: label);
+    }
+
+    await tester.pumpWidget(harness(log.commands()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Import Labels…'));
+    await tester.pumpAndSettle();
+    expect(log.counts, {'importLabels': 1});
+  }, variant: linux);
 
   testWidgets('⌘2 does nothing while a dialog is open', (tester) async {
     await setWindow(tester, const Size(1280, 800));

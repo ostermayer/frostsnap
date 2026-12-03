@@ -16,6 +16,8 @@ class AppCommands {
   final VoidCallback? showCoins;
   final VoidCallback? showAddresses;
   final VoidCallback? toggleHideBalance;
+  final VoidCallback? exportLabels;
+  final VoidCallback? importLabels;
 
   /// Whether the balance is hidden now, which names the toggle in the menu.
   final bool balanceHidden;
@@ -30,6 +32,8 @@ class AppCommands {
     this.showCoins,
     this.showAddresses,
     this.toggleHideBalance,
+    this.exportLabels,
+    this.importLabels,
     this.balanceHidden = false,
   });
 
@@ -43,6 +47,8 @@ class AppCommands {
     ShowCoinsIntent() => showCoins,
     ShowAddressesIntent() => showAddresses,
     ToggleHideBalanceIntent() => toggleHideBalance,
+    ExportLabelsIntent() => exportLabels,
+    ImportLabelsIntent() => importLabels,
     _ => null,
   };
 }
@@ -103,7 +109,10 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
       shortcuts: appShortcuts(platform),
       child: Actions(
         actions: {
-          for (final (intent, _) in appKeyBindings(platform))
+          for (final intent in [
+            for (final (intent, _) in appKeyBindings(platform)) intent,
+            ...menuOnlyIntents,
+          ])
             intent.runtimeType: _CommandAction(
               run: commands[intent],
               enabled: () =>
