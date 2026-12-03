@@ -56,12 +56,19 @@ class RunningBalances {
 class TxRows extends ListBase<TxTableRow> {
   final List<(Transaction, SigningState?)> unbroadcast;
   final List<Transaction> history;
+
+  /// What each transaction is called, if anything.
+  final String? Function(Transaction tx) labelOf;
   final RunningBalances _balances;
   final _rows = <int, TxTableRow>{};
 
   /// [total] is what [runningBalances] starts from.
-  TxRows({required this.unbroadcast, required this.history, required int total})
-    : _balances = RunningBalances(history, total);
+  TxRows({
+    required this.unbroadcast,
+    required this.history,
+    required int total,
+    required this.labelOf,
+  }) : _balances = RunningBalances(history, total);
 
   @override
   int get length => unbroadcast.length + history.length;
@@ -73,10 +80,11 @@ class TxRows extends ListBase<TxTableRow> {
   TxTableRow operator [](int index) => _rows.putIfAbsent(index, () {
     if (index < unbroadcast.length) {
       final (tx, signing) = unbroadcast[index];
-      return TxTableRow.unbroadcast(tx, signing);
+      return TxTableRow.unbroadcast(tx, signing, label: labelOf(tx));
     }
     final at = index - unbroadcast.length;
-    return TxTableRow.canonical(history[at], balance: _balances[at]);
+    final tx = history[at];
+    return TxTableRow.canonical(tx, balance: _balances[at], label: labelOf(tx));
   });
 
   @override
@@ -119,6 +127,9 @@ class TxTableRow {
   final DateTime? time;
   final String type;
 
+  /// What the user called the transaction, or a received payment's address.
+  final String? label;
+
   /// The change to our balance; for a self-transfer, just the fee.
   final int amount;
 
@@ -133,7 +144,7 @@ class TxTableRow {
   /// Looking up a txid before then would tell the explorer about it.
   final bool canExplore;
 
-  TxTableRow.canonical(this.tx, {required this.balance})
+  TxTableRow.canonical(this.tx, {required this.balance, this.label})
     : txid = tx.txid,
       time = _timeOf(tx),
       type = _directionOf(tx),
@@ -145,7 +156,7 @@ class TxTableRow {
       canExplore = true;
 
   /// A transaction we are signing or have signed but not broadcast.
-  TxTableRow.unbroadcast(this.tx, SigningState? signing)
+  TxTableRow.unbroadcast(this.tx, SigningState? signing, {this.label})
     : txid = tx.txid,
       time = _timeOf(tx),
       type = _isSigning(signing)
@@ -341,18 +352,25 @@ const _dateWidth = 150.0;
 const _typeWidth = 110.0;
 const _statusWidth = 160.0;
 
-/// Room for an amount such as "- 0.00 012 345 ₿". A longer one scales down.
-const _amountMinWidth = 120.0;
+/// Room for an amount such as "- 12.34 567 890 ₿". A longer one scales down.
+/// The amounts keep this width, and the Label column takes what a wider
+/// window adds.
+const _amountWidth = 155.0;
 const _minTableWidth =
-    _dateWidth + _typeWidth + _statusWidth + 2 * _amountMinWidth;
+    _dateWidth +
+    _typeWidth +
+    labelColumnMinWidth +
+    2 * _amountWidth +
+    _statusWidth;
 
-/// Lays the five columns out the same way for the header and every row.
+/// Lays the six columns out the same way for the header and every row.
 class _Columns extends StatelessWidget {
-  final Widget date, type, amount, balance, status;
+  final Widget date, type, label, amount, balance, status;
 
   const _Columns({
     required this.date,
     required this.type,
+    required this.label,
     required this.amount,
     required this.balance,
     required this.status,
@@ -368,14 +386,20 @@ class _Columns extends StatelessWidget {
         child: child,
       ),
     );
-    Widget amountCell(Widget child) =>
-        cell(FittedAmount(child: child), align: AlignmentDirectional.centerEnd);
+    Widget amountCell(Widget child) => SizedBox(
+      width: _amountWidth * scale,
+      child: cell(
+        FittedAmount(child: child),
+        align: AlignmentDirectional.centerEnd,
+      ),
+    );
     return Row(
       children: [
         SizedBox(width: _dateWidth * scale, child: cell(date)),
         SizedBox(width: _typeWidth * scale, child: cell(type)),
-        Expanded(child: amountCell(amount)),
-        Expanded(child: amountCell(balance)),
+        Expanded(child: cell(label)),
+        amountCell(amount),
+        amountCell(balance),
         SizedBox(width: _statusWidth * scale, child: cell(status)),
       ],
     );
@@ -398,6 +422,7 @@ class _TxHeaderRow extends StatelessWidget {
         child: const _Columns(
           date: Text('Date'),
           type: Text('Type'),
+          label: Text('Label'),
           amount: Text('Amount'),
           balance: Text('Balance'),
           status: Text('Status'),
@@ -460,6 +485,7 @@ class _TxRow extends StatelessWidget {
                   child: _Columns(
                     date: Text(txTimeLabel(row.time, now), style: muted),
                     type: Text(row.type),
+                    label: LabelCell(row.label),
                     amount: SatoshiText(
                       value: row.amount,
                       showSign: true,

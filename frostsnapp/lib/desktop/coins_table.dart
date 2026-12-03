@@ -470,26 +470,30 @@ const _originWidth = 115.0;
 const _confirmationsWidth = 135.0;
 const _statusWidth = 95.0;
 
-/// Room for an amount such as "0.00 012 345 ₿". A longer one scales down.
-const _amountMinWidth = 120.0;
+/// Room for an amount such as "12.34 567 890 ₿". A longer one scales down.
+/// The amount keeps this width, and the Label column takes what a wider
+/// window adds.
+const _amountWidth = 155.0;
 
 /// The narrowest the columns go before the table scrolls sideways. The
 /// checkbox keeps its size, and the text columns widen with the text.
 double _minTableWidth(BuildContext context) =>
     _checkWidth +
     columnScale(context) *
-        (_amountMinWidth +
+        (_amountWidth +
+            labelColumnMinWidth +
             _addressWidth +
             _originWidth +
             _confirmationsWidth +
             _statusWidth);
 
 class _CoinColumns extends StatelessWidget {
-  final Widget check, amount, address, origin, confirmations, status;
+  final Widget check, amount, label, address, origin, confirmations, status;
 
   const _CoinColumns({
     required this.check,
     required this.amount,
+    required this.label,
     required this.address,
     required this.origin,
     required this.confirmations,
@@ -512,12 +516,14 @@ class _CoinColumns extends StatelessWidget {
           width: _checkWidth,
           child: Center(child: check),
         ),
-        Expanded(
+        SizedBox(
+          width: _amountWidth * scale,
           child: cell(
             FittedAmount(child: amount),
             align: AlignmentDirectional.centerEnd,
           ),
         ),
+        Expanded(child: cell(label)),
         SizedBox(width: _addressWidth * scale, child: cell(address)),
         SizedBox(width: _originWidth * scale, child: cell(origin)),
         SizedBox(
@@ -546,6 +552,7 @@ class _CoinHeaderRow extends StatelessWidget {
         child: const _CoinColumns(
           check: SizedBox.shrink(),
           amount: Text('Amount'),
+          label: Text('Label'),
           address: Text('Address'),
           origin: Text('Origin'),
           confirmations: Text('Confirmations'),
@@ -648,6 +655,7 @@ class _CoinRowState extends State<_CoinRow> {
                       ),
                     ),
                     amount: SatoshiText(value: coin.value, style: text),
+                    label: LabelCell(coin.label),
                     address: Text(
                       shortAddress(coin.address),
                       style: monospaceTextStyle.copyWith(

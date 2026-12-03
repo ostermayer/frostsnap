@@ -17,6 +17,7 @@ import 'package:frostsnap/wallet.dart';
 
 import 'support/fakes.dart';
 import 'support/fonts.dart';
+import 'support/label_cells.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 
@@ -195,6 +196,56 @@ void main() {
     expect(opened, ['abc']);
   });
 
+  testWidgets('a labelled row shows its label in the Label column', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    await tester.pumpWidget(
+      app(
+        TxTable(
+          rows: [
+            TxTableRow.canonical(
+              FakeTx('abc', delta: 5),
+              balance: 5,
+              label: longLabel,
+            ),
+            TxTableRow.canonical(FakeTx('def', delta: 7), balance: 0),
+          ],
+          onOpen: (_) {},
+          onCopyTxid: (_) {},
+          onExplore: (_) {},
+        ),
+      ),
+    );
+    expect(find.text('Label'), findsOneWidget);
+    expectLabelCell(tester, longLabel);
+    // A row without a label leaves the cell empty.
+    expect(find.byType(Tooltip), findsOneWidget);
+  });
+
+  testWidgets('the table asks for each transaction\'s label', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    final unsent = FakeTx('unsent', delta: -5, seconds: null);
+    final paid = FakeTx('paid', delta: 7);
+    await tester.pumpWidget(
+      app(
+        TxTable(
+          rows: TxRows(
+            unbroadcast: [(unsent, null)],
+            history: [paid],
+            total: 7,
+            labelOf: (tx) => '${tx.txid} label',
+          ),
+          onOpen: (_) {},
+          onCopyTxid: (_) {},
+          onExplore: (_) {},
+        ),
+      ),
+    );
+    expect(find.text('unsent label'), findsOneWidget);
+    expect(find.text('paid label'), findsOneWidget);
+  });
+
   testWidgets('Tab reaches each row and Enter opens it', (tester) async {
     await setWindow(tester, const Size(1280, 800));
     final opened = <String>[];
@@ -349,7 +400,12 @@ void main() {
     final opened = <String>[];
     Widget table(List<Transaction> txs) => app(
       TxTable(
-        rows: TxRows(unbroadcast: const [], history: txs, total: 10000),
+        rows: TxRows(
+          unbroadcast: const [],
+          history: txs,
+          total: 10000,
+          labelOf: (_) => null,
+        ),
         onOpen: (row) => opened.add(row.txid),
         onCopyTxid: (_) {},
         onExplore: (_) {},
@@ -395,7 +451,12 @@ void main() {
     final opened = <String>[];
     Widget table(List<(Transaction, SigningState?)> unbroadcast) => app(
       TxTable(
-        rows: TxRows(unbroadcast: unbroadcast, history: history, total: 1000),
+        rows: TxRows(
+          unbroadcast: unbroadcast,
+          history: history,
+          total: 1000,
+          labelOf: (_) => null,
+        ),
         onOpen: (row) => opened.add(row.txid),
         onCopyTxid: (_) {},
         onExplore: (_) {},
@@ -745,7 +806,12 @@ void main() {
       await tester.pumpWidget(
         app(
           TxTable(
-            rows: TxRows(unbroadcast: const [], history: history, total: total),
+            rows: TxRows(
+              unbroadcast: const [],
+              history: history,
+              total: total,
+              labelOf: (_) => null,
+            ),
             onOpen: (_) {},
             onCopyTxid: (_) {},
             onExplore: (_) {},

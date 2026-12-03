@@ -231,14 +231,20 @@ const _addressMinWidth = 160.0;
 /// widen with the text.
 double _minTableWidth(BuildContext context) =>
     columnScale(context) *
-    (_indexWidth + _addressMinWidth + _txsWidth + _balanceWidth + _statusWidth);
+    (_indexWidth +
+        _addressMinWidth +
+        labelColumnMinWidth +
+        _txsWidth +
+        _balanceWidth +
+        _statusWidth);
 
 class _AddressColumns extends StatelessWidget {
-  final Widget index, address, txs, balance, status;
+  final Widget index, address, label, txs, balance, status;
 
   const _AddressColumns({
     required this.index,
     required this.address,
+    required this.label,
     required this.txs,
     required this.balance,
     required this.status,
@@ -260,7 +266,10 @@ class _AddressColumns extends StatelessWidget {
           width: _indexWidth * scale,
           child: cell(index, align: AlignmentDirectional.centerEnd),
         ),
-        Expanded(child: cell(address)),
+        // The address and its label share what the window leaves, in step
+        // with their minimums, so neither drops below its own.
+        Expanded(flex: _addressMinWidth.round(), child: cell(address)),
+        Expanded(flex: labelColumnMinWidth.round(), child: cell(label)),
         SizedBox(
           width: _txsWidth * scale,
           child: cell(txs, align: AlignmentDirectional.centerEnd),
@@ -294,6 +303,7 @@ class _AddressHeaderRow extends StatelessWidget {
         child: const _AddressColumns(
           index: Text('#'),
           address: Text('Address'),
+          label: Text('Label'),
           txs: Text('Transactions'),
           balance: Text('Balance'),
           status: Text('Status'),
@@ -362,6 +372,7 @@ class _AddressRowTile extends StatelessWidget {
                         color: row.used ? muted.color : text.color,
                       ),
                     ),
+                    label: LabelCell(row.label),
                     txs: Text('${row.txCount}'),
                     balance: SatoshiText(value: row.balance, style: text),
                     status: Text(

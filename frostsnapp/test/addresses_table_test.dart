@@ -11,6 +11,7 @@ import 'package:frostsnap/wallet.dart';
 
 import 'support/fakes.dart';
 import 'support/fonts.dart';
+import 'support/label_cells.dart';
 
 AddressRow row(
   int index, {
@@ -19,6 +20,7 @@ AddressRow row(
   int txs = 0,
   int balance = 0,
   bool next = false,
+  String? label,
 }) => AddressRow(
   index: index,
   address: '${change ? 'change' : 'receive'}-address-$index',
@@ -27,6 +29,7 @@ AddressRow row(
   txCount: txs,
   balance: balance,
   isNext: next,
+  label: label,
 );
 
 final receive = [
@@ -84,6 +87,24 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('change-address-0'), findsOneWidget);
     expect(find.text('receive-address-1'), findsNothing);
+  });
+
+  testWidgets('a labelled address shows its label in the Label column', (
+    tester,
+  ) async {
+    await setWindow(tester);
+    await tester.pumpWidget(
+      table(
+        Calls(),
+        receiveRows: [
+          row(0, used: true, label: longLabel),
+          row(1, next: true),
+        ],
+      ),
+    );
+    expect(find.text('Label'), findsOneWidget);
+    expectLabelCell(tester, longLabel);
+    expect(find.byType(Tooltip), findsOneWidget);
   });
 
   testWidgets('rows show counts, balance, the next marker and the gap', (

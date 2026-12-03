@@ -13,6 +13,7 @@ import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/status_bar.dart';
+import 'package:frostsnap/desktop/table_layout.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
@@ -169,6 +170,12 @@ List<String> cutOff(WidgetTester tester) {
       problems.add('shrunk to fit');
     }
   }
+  // A table that scrolls sideways hides some of its columns.
+  final sideways = find.descendant(
+    of: find.byType(ScrollsWhenNarrow),
+    matching: find.byType(SingleChildScrollView),
+  );
+  if (sideways.evaluate().isNotEmpty) problems.add('a table scrolls sideways');
   return problems;
 }
 
