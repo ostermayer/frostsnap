@@ -50,6 +50,7 @@ class Calls {
   final spent = <List<String>>[];
   final frozen = <String>[];
   final copied = <String>[];
+  final edited = <String>[];
   final explored = <String>[];
 }
 
@@ -68,6 +69,7 @@ Widget table(List<Coin> coins, Calls calls, {ThemeData? theme}) => MaterialApp(
             calls.frozen.add('${keys(c).join(',')} frozen: $frozen'),
         onCopyAddress: (c) => calls.copied.add('address ${c.outpoint}'),
         onCopyOutpoint: (c) => calls.copied.add('outpoint ${c.outpoint}'),
+        onEditLabel: (c) => calls.edited.add('${c.outpoint}'),
         onExplore: (c) => calls.explored.add('${c.outpoint}'),
       ),
     ),
@@ -277,6 +279,20 @@ void main() {
     expect(tester.widget<FilledButton>(spend).onPressed, isNull);
   }, variant: macOS);
 
+  testWidgets('Edit label… in the row menu edits that coin\'s label', (
+    tester,
+  ) async {
+    await setWindow(tester);
+    final calls = Calls();
+    await tester.pumpWidget(table([coin('a', 1000), coin('b', 2000)], calls));
+
+    await tester.tap(row('b'), buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit label…'));
+    await tester.pumpAndSettle();
+    expect(calls.edited, ['b']);
+  });
+
   testWidgets('the row menu offers what applies to the coin', (tester) async {
     await setWindow(tester);
     final calls = Calls();
@@ -481,6 +497,7 @@ void main() {
                   onSetFrozen: (_, _) {},
                   onCopyAddress: (_) {},
                   onCopyOutpoint: (_) {},
+                  onEditLabel: (_) {},
                   onExplore: (_) {},
                 ),
               ),
@@ -555,6 +572,7 @@ void main() {
                       onSetFrozen: (_, _) {},
                       onCopyAddress: (_) {},
                       onCopyOutpoint: (_) {},
+                      onEditLabel: (_) {},
                       onExplore: (_) {},
                     ),
                   ),
@@ -607,6 +625,7 @@ void main() {
                   onSetFrozen: (_, _) {},
                   onCopyAddress: (_) {},
                   onCopyOutpoint: (_) {},
+                  onEditLabel: (_) {},
                   onExplore: (_) {},
                 ),
               ),

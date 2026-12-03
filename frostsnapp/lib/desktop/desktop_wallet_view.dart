@@ -5,6 +5,7 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
+import 'package:frostsnap/desktop/owned_address.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -16,6 +17,7 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_coins.dart';
 import 'package:frostsnap/wallet_more.dart';
 import 'package:frostsnap/wallet_stranded_coins.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
@@ -145,6 +147,7 @@ class _WalletCoinsTable extends StatelessWidget {
         onSetFrozen: (coins, frozen) => _setFrozen(context, coins, frozen),
         onCopyAddress: (coin) => copyToClipboard(coin.address),
         onCopyOutpoint: (coin) => copyToClipboard('${coin.outpoint}'),
+        onEditLabel: (coin) => editCoinLabel(context, coin),
         onExplore: (coin) =>
             explorerAction(context, txid: '${coin.outpoint}'.split(':').first),
       ),
@@ -243,6 +246,8 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
           ),
           scanAhead: superWallet.addressScanAhead(),
           onCopy: (row) => _copy(context, row),
+          onEditLabel: (row) =>
+              editAddressLabel(context, walletCtx, row.address),
           onVerify: (row) => _openInReceive(context, row, verify: true),
           onShowInReceive: (row) => _openInReceive(context, row, verify: false),
         ),
@@ -514,6 +519,7 @@ class _WalletTxTable extends StatelessWidget {
       rows: rows,
       onOpen: open,
       onCopyTxid: (row) => copyToClipboard(row.txid),
+      onEditLabel: (row) => editTxLabel(context, walletCtx, row.tx),
       onExplore: (row) => explorerAction(context, txid: row.txid),
     );
   }

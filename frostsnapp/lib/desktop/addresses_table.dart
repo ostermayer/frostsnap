@@ -17,6 +17,7 @@ class AddressesTable extends StatefulWidget {
   /// How many addresses past the next one the wallet asks its server about.
   final int scanAhead;
   final ValueChanged<AddressRow> onCopy;
+  final ValueChanged<AddressRow> onEditLabel;
 
   /// Receive addresses only: the device derives just the receive keychain
   /// from an index, and change is never handed out.
@@ -28,6 +29,7 @@ class AddressesTable extends StatefulWidget {
     required this.rowsFor,
     required this.scanAhead,
     required this.onCopy,
+    required this.onEditLabel,
     required this.onVerify,
     required this.onShowInReceive,
   });
@@ -130,6 +132,11 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
             child: const Text('Show in Receive'),
           ),
         ],
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.edit_rounded),
+          onPressed: () => onMenuRow(widget.onEditLabel),
+          child: const Text('Edit label…'),
+        ),
       ],
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

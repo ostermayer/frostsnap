@@ -203,7 +203,7 @@ class CoinsPage extends StatelessWidget {
                         coin: coins[index],
                         tipHeight: tipHeight,
                         trailing: _FreezeButton(coin: coins[index]),
-                        onTap: () => _editLabel(context, coins[index]),
+                        onTap: () => editCoinLabel(context, coins[index]),
                         onTapHint: 'Edit label',
                       ),
                     ),
@@ -218,7 +218,7 @@ class CoinsPage extends StatelessWidget {
 /// Label a coin, or change its label. The editor starts from the coin's own label, with the
 /// label it inherits as the hint when it has none, and what the user saves becomes the coin's
 /// own label.
-void _editLabel(BuildContext context, Coin coin) {
+void editCoinLabel(BuildContext context, Coin coin) {
   final walletCtx = WalletContext.of(context)!;
   final ref = LabelRefFfi.output(coinKey(coin));
   final own = walletCtx.superWallet.label(

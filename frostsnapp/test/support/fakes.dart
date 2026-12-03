@@ -89,6 +89,10 @@ class FakeTx implements Transaction {
     for (final mine in outputsMine) FakeOutput(isMine: mine),
   ];
 
+  /// A send spends the wallet's coins, which a lower balance stands in for.
+  @override
+  bool spendsOurs() => (delta ?? 0) < 0;
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

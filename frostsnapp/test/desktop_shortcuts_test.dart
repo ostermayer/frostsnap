@@ -272,6 +272,7 @@ void main() {
             rows: [TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5)],
             onOpen: (_) {},
             onCopyTxid: (_) {},
+            onEditLabel: (_) {},
             onExplore: (_) {},
           ),
         ),
