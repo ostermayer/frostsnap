@@ -12,6 +12,7 @@ import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet_receive.dart';
 
 import 'support/fake_home.dart';
 import 'support/fakes.dart';
@@ -23,11 +24,12 @@ const _receive0 =
     'bc1pp7w6kxnj7lzgm29pmuhezwl0vjdlcrthqukll5gn9xuqfq5n673smy4m63';
 const _receive1 =
     'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr';
+const _receive2 = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
 const _change0 = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
 final _coinKey = '${'cd' * 32}:0';
 
-/// A wallet with a payment in and a send out, a coin, two receive addresses
-/// and one change address, none labelled yet.
+/// A wallet with a payment in and a send out, a coin, three receive
+/// addresses and one change address, none labelled yet.
 FakeHomeWallet labelsWallet({bool backupsUnfinished = false}) => FakeHomeWallet(
   'Family savings',
   backupsUnfinished: backupsUnfinished,
@@ -37,7 +39,7 @@ FakeHomeWallet labelsWallet({bool backupsUnfinished = false}) => FakeHomeWallet(
       value: 2 * btc,
       address: _receive0,
       isChange: false,
-      derivationIndex: 0,
+      derivationIndex: 24,
       confirmationHeight: 285000,
       confirmationTime: 1700000000,
       frozen: false,
@@ -45,7 +47,17 @@ FakeHomeWallet labelsWallet({bool backupsUnfinished = false}) => FakeHomeWallet(
   ],
   receiveRows: [
     AddressRow(
-      index: 0,
+      index: 23,
+      address: _receive1,
+      isChange: false,
+      used: true,
+      txCount: 1,
+      balance: 0,
+      isNext: false,
+    ),
+    // The bridge's test address, the one receive address the fake derives.
+    AddressRow(
+      index: 24,
       address: _receive0,
       isChange: false,
       used: true,
@@ -54,8 +66,8 @@ FakeHomeWallet labelsWallet({bool backupsUnfinished = false}) => FakeHomeWallet(
       isNext: false,
     ),
     AddressRow(
-      index: 1,
-      address: _receive1,
+      index: 25,
+      address: _receive2,
       isChange: false,
       used: false,
       txCount: 0,
@@ -202,6 +214,23 @@ Future<void> saveLabel(WidgetTester tester, String label) async {
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 
+/// The clipboard, as the app last wrote it.
+class _Clipboard {
+  String? text;
+
+  _Clipboard(WidgetTester tester) {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          text = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+  }
+}
+
 void main() {
   setUpAll(initRustLibForTests);
 
@@ -303,6 +332,191 @@ void main() {
     }, variant: macOS);
   });
 
+  group('handing out an address', () {
+    testWidgets('copying a receive address without a label opens Receive '
+        'and copies nothing', (tester) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet();
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+
+      await pickFromRowMenu(tester, find.text(_receive0), 'Copy address');
+      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(clipboard.text, isNull);
+      expect(wallet.shared, isEmpty);
+    }, variant: macOS);
+
+    testWidgets('copying a receive address with a label marks it shared, '
+        'then copies it', (tester) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet()..labels[_receive0] = 'Rent';
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+
+      await tester.tap(find.text(_receive0), buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Copy address'));
+      // The device check that follows animates without end, so the page
+      // never settles.
+      await settle(tester);
+      expect(wallet.shared, [24]);
+      expect(clipboard.text, _receive0);
+      // Then the device checks it, as after Copy in Receive.
+      await tester.pump(const Duration(seconds: 1));
+      expect(wallet.verified, [24]);
+    }, variant: macOS);
+
+    testWidgets('copying a change address without a label opens Receive '
+        'and copies nothing', (tester) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet();
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+      await tester.tap(find.text('Change'));
+      await tester.pumpAndSettle();
+
+      await pickFromRowMenu(
+        tester,
+        find.text(_change0),
+        'Copy change address…',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ReceivePage),
+          matching: find.text('Change #0'),
+        ),
+        findsWidgets,
+        reason: 'the change address, not some other',
+      );
+      expect(clipboard.text, isNull);
+      expect(wallet.sharedChange, isEmpty);
+
+      // Receive hands the change address out once it has a label.
+      await tester.enterText(find.widgetWithText(TextField, 'Label'), 'Kim');
+      await tester.pump();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ReceivePage),
+          matching: find.text('Copy'),
+        ),
+      );
+      await settle(tester);
+      expect(wallet.labels[_change0], 'Kim');
+      expect(wallet.sharedChange, [0]);
+      expect(clipboard.text, _change0);
+      await tester.pump(const Duration(seconds: 1));
+    }, variant: macOS);
+
+    testWidgets('copying a change address with a label marks it used, then '
+        'copies it', (tester) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet()..labels[_change0] = 'Refund to Kim';
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+      await tester.tap(find.text('Change'));
+      await tester.pumpAndSettle();
+
+      await pickFromRowMenu(
+        tester,
+        find.text(_change0),
+        'Copy change address…',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
+      await tester.pumpAndSettle();
+      expect(wallet.sharedChange, [0]);
+      expect(clipboard.text, _change0);
+      expect(find.byType(ReceivePage), findsNothing);
+    }, variant: macOS);
+
+    testWidgets('copying a coin\'s address without a label opens Receive', (
+      tester,
+    ) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet();
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit2);
+
+      await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
+      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(clipboard.text, isNull);
+      expect(wallet.shared, isEmpty);
+    }, variant: macOS);
+
+    testWidgets('copying a coin\'s address with a label copies it', (
+      tester,
+    ) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet()..labels[_receive0] = 'Rent';
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit2);
+
+      await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
+      expect(wallet.shared, [24]);
+      expect(clipboard.text, _receive0);
+      expect(find.byType(ReceivePage), findsNothing);
+    }, variant: macOS);
+
+    testWidgets('nothing is copied once another wallet is selected', (
+      tester,
+    ) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet()
+        ..labels[_receive0] = 'Rent'
+        ..sharing = Completer();
+      final spending = FakeHomeWallet(
+        'Spending',
+        txState: TxState(txs: const [], balance: 0, untrustedPendingBalance: 0),
+      );
+      await pumpWallet(tester, wallet, others: [spending]);
+      await press(tester, LogicalKeyboardKey.digit3);
+
+      await pickFromRowMenu(tester, find.text(_receive0), 'Copy address');
+      // The user picks another wallet while the mark is being written.
+      await tester.tap(find.text('Spending'));
+      await settle(tester);
+      wallet.sharing!.complete();
+      await settle(tester);
+
+      expect(wallet.shared, [24]);
+      expect(clipboard.text, isNull);
+      expect(find.byType(ReceivePage), findsNothing);
+    }, variant: macOS);
+
+    testWidgets('an address the wallet can\'t mark shared is never copied', (
+      tester,
+    ) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet()
+        ..labels[_receive0] = 'Rent'
+        ..sharingFails = StateError('the database is locked');
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+
+      await pickFromRowMenu(tester, find.text(_receive0), 'Copy address');
+      expect(clipboard.text, isNull);
+      expect(find.byType(ReceivePage), findsNothing);
+      expect(
+        find.textContaining('Handing out the address failed.'),
+        findsOneWidget,
+      );
+    }, variant: macOS);
+
+    testWidgets('Verify on device waits for a label', (tester) async {
+      final wallet = labelsWallet();
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+
+      await pickFromRowMenu(tester, find.text(_receive0), 'Verify on device');
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(wallet.verified, isEmpty);
+      expect(wallet.shared, isEmpty);
+    }, variant: macOS);
+  });
+
   group('Edit label…', () {
     testWidgets('labels an address, and its row shows the label', (
       tester,
@@ -344,7 +558,7 @@ void main() {
       await pumpWallet(tester, wallet);
       await press(tester, LogicalKeyboardKey.digit2);
 
-      await pickFromRowMenu(tester, find.text('Receive #0'), 'Edit label…');
+      await pickFromRowMenu(tester, find.text('Receive #24'), 'Edit label…');
       await saveLabel(tester, 'Birthday gift');
 
       expect(wallet.labels, {_coinKey: 'Birthday gift'});
