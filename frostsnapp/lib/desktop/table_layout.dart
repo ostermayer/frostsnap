@@ -109,3 +109,27 @@ class ScrollsWhenShort extends StatelessWidget {
     ],
   );
 }
+
+/// How narrow a Label column gets before its table scrolls sideways: its
+/// heading and the start of a label. A wider table gives the column the rest.
+const labelColumnMinWidth = 100.0;
+
+/// A label in a table cell: one line, cut short with an ellipsis, and whole
+/// in a tooltip. Empty for a record without one.
+class LabelCell extends StatelessWidget {
+  final String? label;
+
+  const LabelCell(this.label, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final label = this.label;
+    if (label == null) return const SizedBox.shrink();
+    return Tooltip(
+      message: label,
+      // The row reads the label out already.
+      excludeFromSemantics: true,
+      child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+    );
+  }
+}

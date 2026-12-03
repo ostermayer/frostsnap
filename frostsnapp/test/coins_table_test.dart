@@ -11,6 +11,7 @@ import 'package:frostsnap/theme.dart';
 
 import 'support/fakes.dart';
 import 'support/fonts.dart';
+import 'support/label_cells.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 
@@ -26,7 +27,13 @@ class FakeOutPoint implements OutPoint {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-Coin coin(String key, int value, {bool frozen = false, int index = 0}) => Coin(
+Coin coin(
+  String key,
+  int value, {
+  bool frozen = false,
+  int index = 0,
+  String? label,
+}) => Coin(
   outpoint: FakeOutPoint(key),
   value: value,
   address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
@@ -35,6 +42,7 @@ Coin coin(String key, int value, {bool frozen = false, int index = 0}) => Coin(
   confirmationHeight: 100,
   confirmationTime: 1700000000,
   frozen: frozen,
+  label: label,
 );
 
 /// What the table asked its owner to do.
@@ -93,6 +101,18 @@ Set<String> selected(WidgetTester tester) =>
 final abc = [coin('a', 1000), coin('b', 2000), coin('c', 4000)];
 
 void main() {
+  testWidgets('a labelled coin shows its label in the Label column', (
+    tester,
+  ) async {
+    await setWindow(tester);
+    await tester.pumpWidget(
+      table([coin('a:0', 5000, label: longLabel), coin('b:0', 7000)], Calls()),
+    );
+    expect(find.text('Label'), findsOneWidget);
+    expectLabelCell(tester, longLabel);
+    expect(find.byType(Tooltip), findsOneWidget);
+  });
+
   testWidgets('a click picks one coin; ⌘-click and Shift-click extend', (
     tester,
   ) async {

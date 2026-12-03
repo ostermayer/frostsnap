@@ -12,6 +12,7 @@ use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::chain_sync::WATCHED_PAST_NEXT;
+use frostsnap_coordinator::bitcoin::labels::LabelRef;
 use frostsnap_coordinator::bitcoin::send::CoinChoice;
 pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
@@ -158,12 +159,16 @@ impl SuperWallet {
         } else {
             BitcoinAccountKeychain::external()
         };
-        self.inner
-            .lock()
-            .unwrap()
+        let mut inner = self.inner.lock().unwrap();
+        inner
             .address_rows(master_appkey, keychain, reserved_change)
             .into_iter()
-            .map(AddressRow::from)
+            .map(|row| {
+                let label = inner
+                    .label(master_appkey, &LabelRef::Addr(row.address.to_string()))
+                    .map(str::to_owned);
+                AddressRow::new(row, label)
+            })
             .collect()
     }
 
@@ -393,10 +398,12 @@ pub struct AddressRow {
     /// Unspent value on the address, frozen coins included.
     pub balance: u64,
     pub is_next: bool,
+    /// The address's own label, the one Receive asks for before handing it out.
+    pub label: Option<String>,
 }
 
-impl From<frostsnap_coordinator::bitcoin::wallet::AddressRow> for AddressRow {
-    fn from(row: frostsnap_coordinator::bitcoin::wallet::AddressRow) -> Self {
+impl AddressRow {
+    fn new(row: frostsnap_coordinator::bitcoin::wallet::AddressRow, label: Option<String>) -> Self {
         Self {
             index: row.index,
             address: row.address.to_string(),
@@ -405,6 +412,7 @@ impl From<frostsnap_coordinator::bitcoin::wallet::AddressRow> for AddressRow {
             tx_count: row.tx_count,
             balance: row.balance,
             is_next: row.is_next,
+            label,
         }
     }
 }
@@ -440,6 +448,7 @@ impl super::coordinator::Coordinator {
 
 #[cfg(test)]
 mod test {
+    use crate::api::labels::LabelRefFfi;
     use crate::test_wallet::TestWallet;
 
     #[test]
@@ -456,6 +465,25 @@ mod test {
         let change = w.super_wallet.rows_reserving(w.master_appkey, true, []);
         assert!(change.iter().all(|row| row.is_change));
         assert_eq!(change.iter().map(|row| row.balance).sum::<u64>(), 0);
+    }
+
+    /// The desktop Addresses table shows each address's label from its row, so a row carries the
+    /// address's own label and nothing else's.
+    #[test]
+    fn address_rows_carry_each_address_label() {
+        let w = TestWallet::new();
+        w.fund(1, 20_000);
+        let rows = |w: &TestWallet| w.super_wallet.rows_reserving(w.master_appkey, false, []);
+        let paid = rows(&w)[1].address.clone();
+        w.super_wallet
+            .set_label(w.master_appkey, LabelRefFfi::Addr(paid), "Rent".into())
+            .unwrap();
+
+        let labels = rows(&w)
+            .into_iter()
+            .map(|row| row.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [None, Some("Rent".into()), None]);
     }
 
     /// The app imports every PSBT through this, so it is where a PSBT spending a frozen coin has

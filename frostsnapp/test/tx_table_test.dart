@@ -17,6 +17,7 @@ import 'package:frostsnap/wallet.dart';
 
 import 'support/fakes.dart';
 import 'support/fonts.dart';
+import 'support/label_cells.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 
@@ -186,6 +187,56 @@ void main() {
     );
     await tester.tap(find.text('Received'));
     expect(opened, ['abc']);
+  });
+
+  testWidgets('a labelled row shows its label in the Label column', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    await tester.pumpWidget(
+      app(
+        TxTable(
+          rows: [
+            TxTableRow.canonical(
+              FakeTx('abc', delta: 5),
+              balance: 5,
+              label: longLabel,
+            ),
+            TxTableRow.canonical(FakeTx('def', delta: 7), balance: 0),
+          ],
+          onOpen: (_) {},
+          onCopyTxid: (_) {},
+          onExplore: (_) {},
+        ),
+      ),
+    );
+    expect(find.text('Label'), findsOneWidget);
+    expectLabelCell(tester, longLabel);
+    // A row without a label leaves the cell empty.
+    expect(find.byType(Tooltip), findsOneWidget);
+  });
+
+  testWidgets('the table asks for each transaction\'s label', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    final unsent = FakeTx('unsent', delta: -5, seconds: null);
+    final paid = FakeTx('paid', delta: 7);
+    await tester.pumpWidget(
+      app(
+        TxTable(
+          rows: TxRows(
+            unbroadcast: [(unsent, null)],
+            history: [paid],
+            balance: 7,
+            labelOf: (tx) => '${tx.txid} label',
+          ),
+          onOpen: (_) {},
+          onCopyTxid: (_) {},
+          onExplore: (_) {},
+        ),
+      ),
+    );
+    expect(find.text('unsent label'), findsOneWidget);
+    expect(find.text('paid label'), findsOneWidget);
   });
 
   testWidgets('Tab reaches each row and Enter opens it', (tester) async {
@@ -637,7 +688,12 @@ void main() {
     await tester.pumpWidget(
       app(
         TxTable(
-          rows: TxRows(unbroadcast: const [], history: history, balance: 1000),
+          rows: TxRows(
+            unbroadcast: const [],
+            history: history,
+            balance: 1000,
+            labelOf: (_) => null,
+          ),
           onOpen: (_) {},
           onCopyTxid: (_) {},
           onExplore: (_) {},

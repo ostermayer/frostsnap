@@ -48,6 +48,12 @@ class FakeHomeWallet {
   /// Receive indices the app marked as handed out.
   final shared = <int>[];
 
+  /// Change indices the app marked as handed out.
+  final sharedChange = <int>[];
+
+  /// Labels by what they name: a txid, an address or a `txid:vout`.
+  final labels = <String, String>{};
+
   /// Wallet updates after the first, which the wallet pushes when something
   /// it lists changes without a transaction.
   final _updates = StreamController<TxState>.broadcast();
@@ -134,8 +140,26 @@ class _FakeSuperWallet implements SuperWallet {
   @override
   int height() => 285123;
 
+  /// Each coin with the label the wallet shows for it: its own, else its
+  /// address's, else the one it was made with.
   @override
-  List<Coin> listCoins({required MasterAppkey masterAppkey}) => wallet.coins;
+  List<Coin> listCoins({required MasterAppkey masterAppkey}) => [
+    for (final coin in wallet.coins)
+      Coin(
+        outpoint: coin.outpoint,
+        value: coin.value,
+        address: coin.address,
+        isChange: coin.isChange,
+        derivationIndex: coin.derivationIndex,
+        confirmationHeight: coin.confirmationHeight,
+        confirmationTime: coin.confirmationTime,
+        frozen: coin.frozen,
+        label:
+            wallet.labels['${coin.outpoint}'] ??
+            wallet.labels[coin.address] ??
+            coin.label,
+      ),
+  ];
 
   @override
   List<AddressRow> addressRows({
@@ -144,8 +168,8 @@ class _FakeSuperWallet implements SuperWallet {
     required bool change,
   }) {
     wallet.addressReads++;
-    if (change) return wallet.changeRows;
-    final rows = wallet.receiveRows;
+    if (change) return [for (final row in wallet.changeRows) _labelled(row)];
+    final rows = [for (final row in wallet.receiveRows) _labelled(row)];
     final next = rows.lastOrNull;
     if (next == null || !wallet.shared.contains(next.index)) return rows;
     // Handing out the next address reveals the one after it, as the wallet does.
@@ -157,6 +181,7 @@ class _FakeSuperWallet implements SuperWallet {
       txCount: index == row.index ? row.txCount : 0,
       balance: index == row.index ? row.balance : 0,
       isNext: isNext,
+      label: row.label,
     );
     return [
       for (final row in rows.take(rows.length - 1)) row,
@@ -171,22 +196,76 @@ class _FakeSuperWallet implements SuperWallet {
     required int derivationIndex,
     required bool receive,
   }) async {
-    // As the wallet does, a newly shared address pushes a wallet update.
-    final alreadyShared = wallet.shared.contains(derivationIndex);
-    wallet.shared.add(derivationIndex);
-    if (!alreadyShared) wallet._updates.add(wallet.txState);
+    // As the wallet does, a newly shared address pushes a wallet update, and
+    // a change address handed out moves the change row marked next.
+    final shared = receive ? wallet.shared : wallet.sharedChange;
+    final alreadyShared = shared.contains(derivationIndex);
+    shared.add(derivationIndex);
+    if (!alreadyShared || !receive) wallet._updates.add(wallet.txState);
     return alreadyShared;
   }
 
-  /// No record has a label of its own.
+  static String _key(LabelRefFfi r) => switch (r) {
+    LabelRefFfi_Tx(:final field0) => field0,
+    LabelRefFfi_Addr(:final field0) => field0,
+    LabelRefFfi_Output(:final field0) => field0,
+  };
+
   @override
   String? label({required MasterAppkey masterAppkey, required LabelRefFfi r}) =>
-      null;
+      wallet.labels[_key(r)];
 
-  /// No transaction has a label.
   @override
   String? txLabel({required MasterAppkey masterAppkey, required String txid}) =>
-      null;
+      wallet.labels[txid];
+
+  /// As the wallet does, a blank label clears, and every change pushes an
+  /// update so the rows redraw.
+  @override
+  void setLabel({
+    required MasterAppkey masterAppkey,
+    required LabelRefFfi r,
+    required String label,
+  }) {
+    final key = _key(r);
+    final trimmed = label.trim();
+    if (trimmed.isEmpty) {
+      wallet.labels.remove(key);
+    } else {
+      wallet.labels[key] = trimmed;
+    }
+    wallet._updates.add(wallet.txState);
+  }
+
+  @override
+  void setTxLabel({
+    required MasterAppkey masterAppkey,
+    required Transaction tx,
+    required String label,
+  }) => setLabel(
+    masterAppkey: masterAppkey,
+    r: LabelRefFfi.tx(tx.txid),
+    label: label,
+  );
+
+  /// Always the bridge's test address, #24: Dart cannot make another.
+  @override
+  AddressInfo? ownedAddressInfo({
+    required MasterAppkey masterAppkey,
+    required Address address,
+  }) => SuperWallet.testAddressInfo();
+
+  /// `row` with the label the wallet keeps on its address.
+  AddressRow _labelled(AddressRow row) => AddressRow(
+    index: row.index,
+    address: row.address,
+    isChange: row.isChange,
+    used: row.used,
+    txCount: row.txCount,
+    balance: row.balance,
+    isNext: row.isNext,
+    label: wallet.labels[row.address],
+  );
 
   @override
   int addressScanAhead() => 50;
@@ -222,6 +301,7 @@ class _FakeSuperWallet implements SuperWallet {
       confirmationHeight: coin.confirmationHeight,
       confirmationTime: coin.confirmationTime,
       frozen: frozen,
+      label: coin.label,
     );
     wallet._updates.add(wallet.txState);
   }

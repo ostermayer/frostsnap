@@ -496,6 +496,7 @@ class _WalletTxTable extends StatelessWidget {
       ],
       history: txState.txs,
       balance: txState.balance,
+      labelOf: (tx) => txLabel(walletCtx, tx),
     );
 
     void open(TxTableRow row) {
