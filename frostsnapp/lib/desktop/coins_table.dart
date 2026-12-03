@@ -42,6 +42,7 @@ class CoinsTable extends StatefulWidget {
   final void Function(List<Coin> coins, bool frozen) onSetFrozen;
   final ValueChanged<Coin> onCopyAddress;
   final ValueChanged<Coin> onCopyOutpoint;
+  final ValueChanged<Coin> onEditLabel;
   final ValueChanged<Coin> onExplore;
 
   const CoinsTable({
@@ -52,6 +53,7 @@ class CoinsTable extends StatefulWidget {
     required this.onSetFrozen,
     required this.onCopyAddress,
     required this.onCopyOutpoint,
+    required this.onEditLabel,
     required this.onExplore,
   });
 
@@ -235,6 +237,11 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
           leadingIcon: const Icon(Icons.open_in_new_rounded),
           onPressed: () => _onMenuCoin(widget.onExplore),
           child: const Text('View transaction in block explorer'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.edit_rounded),
+          onPressed: () => _onMenuCoin(widget.onEditLabel),
+          child: const Text('Edit label…'),
         ),
       ],
       // ⌘A (Ctrl+A elsewhere) and the Edit menu's Select All both arrive as

@@ -1051,9 +1051,6 @@ Widget buildDetailsColumn(
     children: [
       _TxLabelRow(
         tx: txDetails.tx,
-        // A send by what it spends, not by its balance: a payjoin pays the wallet back more
-        // than it spends, yet signing it required a label.
-        isSend: txDetails.tx.spendsOurs(),
         dense: dense,
         contentPadding: contentPadding,
         onChanged: onLabelChanged,
@@ -1183,19 +1180,44 @@ Widget buildDetailsColumn(
   );
 }
 
+/// Label `tx`, or change its label, in the wallet `walletCtx` names. The editor starts from the
+/// transaction's own label, with the label it shows as the hint when it has none. A send's label
+/// is replace-only, like an address label: signing required one.
+Future<void> editTxLabel(
+  BuildContext context,
+  WalletContext walletCtx,
+  Transaction tx,
+) => editLabel(
+  context,
+  title: 'Transaction',
+  current: walletCtx.superWallet.label(
+    masterAppkey: walletCtx.masterAppkey,
+    r: LabelRefFfi.tx(tx.txid),
+  ),
+  inherited: walletCtx.superWallet.txLabel(
+    masterAppkey: walletCtx.masterAppkey,
+    txid: tx.txid,
+  ),
+  // A send by what it spends, not by its balance: a payjoin pays the wallet back more than it
+  // spends, yet signing it required a label.
+  required: tx.spendsOurs(),
+  save: (label) => walletCtx.superWallet.setTxLabel(
+    masterAppkey: walletCtx.masterAppkey,
+    tx: tx,
+    label: label,
+  ),
+);
+
 /// The transaction's label, tapped to change it. Reads the label each build and rebuilds after
 /// an edit, so the row shows the new label whichever screen it sits in, and tells `onChanged`.
-/// A send's label is replace-only, like an address label: signing required one.
 class _TxLabelRow extends StatefulWidget {
   final Transaction tx;
-  final bool isSend;
   final bool dense;
   final EdgeInsetsGeometry contentPadding;
   final VoidCallback? onChanged;
 
   const _TxLabelRow({
     required this.tx,
-    required this.isSend,
     required this.dense,
     required this.contentPadding,
     this.onChanged,
@@ -1210,7 +1232,6 @@ class _TxLabelRowState extends State<_TxLabelRow> {
   Widget build(BuildContext context) {
     final walletCtx = WalletContext.of(context)!;
     final theme = Theme.of(context);
-    final ref = LabelRefFfi.tx(widget.tx.txid);
     final shown = walletCtx.superWallet.txLabel(
       masterAppkey: walletCtx.masterAppkey,
       txid: widget.tx.txid,
@@ -1233,21 +1254,7 @@ class _TxLabelRowState extends State<_TxLabelRow> {
         ),
         trailing: Icon(Icons.edit_rounded, size: 18),
         onTap: () async {
-          await editLabel(
-            context,
-            title: 'Transaction',
-            current: walletCtx.superWallet.label(
-              masterAppkey: walletCtx.masterAppkey,
-              r: ref,
-            ),
-            inherited: shown,
-            required: widget.isSend,
-            save: (label) => walletCtx.superWallet.setTxLabel(
-              masterAppkey: walletCtx.masterAppkey,
-              tx: widget.tx,
-              label: label,
-            ),
-          );
+          await editTxLabel(context, walletCtx, widget.tx);
           if (mounted) setState(() {});
           widget.onChanged?.call();
         },

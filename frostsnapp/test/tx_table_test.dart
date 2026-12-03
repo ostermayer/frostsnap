@@ -129,6 +129,7 @@ void main() {
           rows: rows,
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -181,6 +182,7 @@ void main() {
           rows: [TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5)],
           onOpen: (row) => opened.add(row.txid),
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -206,6 +208,7 @@ void main() {
           ],
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -231,6 +234,7 @@ void main() {
           ),
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -251,6 +255,7 @@ void main() {
           ],
           onOpen: (row) => opened.add(row.txid),
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -275,6 +280,7 @@ void main() {
           ],
           onOpen: (row) => calls.add('open ${row.txid}'),
           onCopyTxid: (row) => calls.add('copy ${row.txid}'),
+          onEditLabel: (_) {},
           onExplore: (row) => calls.add('explore ${row.txid}'),
         ),
       ),
@@ -307,6 +313,33 @@ void main() {
     expect(calls, ['copy abc', 'explore def', 'open abc']);
   });
 
+  testWidgets('Edit label… in the row menu edits that row\'s label', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    final edited = <String>[];
+    await tester.pumpWidget(
+      app(
+        TxTable(
+          rows: [
+            TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5),
+            TxTableRow.canonical(FakeTx('def', delta: 7), balance: 0),
+          ],
+          onOpen: (_) {},
+          onCopyTxid: (_) {},
+          onEditLabel: (row) => edited.add(row.txid),
+          onExplore: (_) {},
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Received').last, buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit label…'));
+    await tester.pumpAndSettle();
+    expect(edited, ['def']);
+  });
+
   testWidgets('a menu opened from the keyboard takes the keyboard', (
     tester,
   ) async {
@@ -321,6 +354,7 @@ void main() {
           ],
           onOpen: (row) => calls.add('open ${row.txid}'),
           onCopyTxid: (row) => calls.add('copy ${row.txid}'),
+          onEditLabel: (_) {},
           onExplore: (row) => calls.add('explore ${row.txid}'),
         ),
       ),
@@ -366,6 +400,7 @@ void main() {
             rows: [row],
             onOpen: (row) => opened.add(opens[row]!),
             onCopyTxid: (_) {},
+            onEditLabel: (_) {},
             onExplore: (_) {},
           ),
         );
@@ -429,6 +464,7 @@ void main() {
                         ],
                         onOpen: (_) {},
                         onCopyTxid: (_) {},
+                        onEditLabel: (_) {},
                         onExplore: (_) {},
                       ),
                     ),
@@ -631,6 +667,7 @@ void main() {
           ],
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (row) => explored.add(row.txid),
         ),
       ),
@@ -663,6 +700,7 @@ void main() {
           rows: [TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5)],
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -696,6 +734,7 @@ void main() {
           ),
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),
@@ -738,6 +777,7 @@ void main() {
                   ],
                   onOpen: (_) {},
                   onCopyTxid: (_) {},
+                  onEditLabel: (_) {},
                   onExplore: (_) {},
                 ),
               ),
@@ -790,6 +830,7 @@ void main() {
             rows: rows,
             onOpen: (_) {},
             onCopyTxid: (_) {},
+            onEditLabel: (_) {},
             onExplore: (_) {},
           ),
         ),
@@ -826,6 +867,7 @@ void main() {
           rows: [TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5)],
           onOpen: (_) {},
           onCopyTxid: (_) {},
+          onEditLabel: (_) {},
           onExplore: (_) {},
         ),
       ),

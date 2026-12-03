@@ -211,6 +211,7 @@ class TxTable extends StatefulWidget {
   final List<TxTableRow> rows;
   final ValueChanged<TxTableRow> onOpen;
   final ValueChanged<TxTableRow> onCopyTxid;
+  final ValueChanged<TxTableRow> onEditLabel;
   final ValueChanged<TxTableRow> onExplore;
 
   const TxTable({
@@ -218,6 +219,7 @@ class TxTable extends StatefulWidget {
     required this.rows,
     required this.onOpen,
     required this.onCopyTxid,
+    required this.onEditLabel,
     required this.onExplore,
   });
 
@@ -298,6 +300,11 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
               ? () => _run(widget.onExplore)
               : null,
           child: const Text('View in block explorer'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.edit_rounded),
+          onPressed: () => _run(widget.onEditLabel),
+          child: const Text('Edit label…'),
         ),
       ],
       child: ScrollsWhenNarrow(

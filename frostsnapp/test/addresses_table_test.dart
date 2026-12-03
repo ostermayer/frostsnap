@@ -61,6 +61,7 @@ Widget table(Calls calls, {ThemeData? theme, List<AddressRow>? receiveRows}) =>
             },
             scanAhead: 50,
             onCopy: (r) => calls.log.add('copy ${r.address}'),
+            onEditLabel: (r) => calls.log.add('label ${r.address}'),
             onVerify: (r) => calls.log.add('verify ${r.address}'),
             onShowInReceive: (r) => calls.log.add('show ${r.address}'),
           ),
@@ -158,6 +159,27 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(calls.log, ['verify receive-address-3', 'copy change-address-0']);
+  });
+
+  testWidgets('Edit label… edits a receive or a change address\'s label', (
+    tester,
+  ) async {
+    await setWindow(tester);
+    final calls = Calls();
+    await tester.pumpWidget(table(calls));
+
+    Future<void> editLabelOf(String address) async {
+      await tester.tap(find.text(address), buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Edit label…'));
+      await tester.pumpAndSettle();
+    }
+
+    await editLabelOf('receive-address-1');
+    await tester.tap(find.text('Change'));
+    await tester.pumpAndSettle();
+    await editLabelOf('change-address-0');
+    expect(calls.log, ['label receive-address-1', 'label change-address-0']);
   });
 
   testWidgets('a change address is copied only past a warning', (tester) async {
@@ -383,6 +405,7 @@ void main() {
                   ],
                   scanAhead: 51,
                   onCopy: (_) {},
+                  onEditLabel: (_) {},
                   onVerify: (_) {},
                   onShowInReceive: (_) {},
                 ),
