@@ -90,6 +90,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
     amountController = AmountInputController(state: state);
+    amountController.addListener(_onAmountInputChanged);
+  }
+
+  // The amount errors are drawn in the field's unit. Switching the unit keeps
+  // the amount in sats, so the state's change stream stays quiet and only the
+  // controller says the unit changed.
+  void _onAmountInputChanged() {
+    if (mounted) setState(() {});
   }
 
   // The page doesn't otherwise rebuild while typing — the TextField repaints
