@@ -148,21 +148,25 @@ void main() {
       );
     });
 
-    test('names what the database refused, and that no label changed', () {
+    test('names what the database refused, and that nothing was saved', () {
+      const unsaved =
+          ' failed, so none of the file\'s labels or frozen coins were saved. '
+          'Try the import again.';
+      expect(
+        importErrorText(ImportLabelsError.addressesNotSaved),
+        'Marking the file\'s addresses as used$unsaved',
+      );
       expect(
         importErrorText(ImportLabelsError.labelsNotSaved),
-        'Saving the labels failed, so no label or frozen coin changed. '
-        'Try the import again.',
+        'Saving the labels$unsaved',
       );
       expect(
         importErrorText(ImportLabelsError.freezesNotSaved),
-        'Saving the frozen coins failed, so no label or frozen coin changed. '
-        'Try the import again.',
+        'Saving the frozen coins$unsaved',
       );
       expect(
         importErrorText(ImportLabelsError.notCommitted),
-        'Saving the import failed, so no label or frozen coin changed. '
-        'Try the import again.',
+        'Saving the import$unsaved',
       );
     });
   });

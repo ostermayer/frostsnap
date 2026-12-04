@@ -116,8 +116,12 @@ pub struct ImportSummary {
     pub kept_send_labels: usize,
 }
 
-/// Why an import changed nothing. An import is written in one database transaction, so a
-/// refused write takes every change from the file back out with the change that failed.
+/// Why an import saved none of the file's labels or frozen coins. The labels and freezes are
+/// written in one database transaction, so a refused write takes every one of them back out.
+/// The addresses the file shows were handed out are marked used before that, each mark on its
+/// own, and a mark written before a refusal stays. Such a mark only keeps Receive from offering
+/// the address and sends from paying their change there. An earlier deletion of the wallet finishes before all of these, so the deleted
+/// wallet's labels and freezes can be gone even when the import fails.
 #[derive(Debug)]
 pub enum ImportError {
     /// The file names other wallets and never this one. It carries no origin from the file, so
@@ -126,6 +130,8 @@ pub enum ImportError {
     /// An earlier deletion of this wallet couldn't finish forgetting the deleted wallet's labels
     /// and frozen coins. Its late finish would undo the import, so nothing was written.
     Deletion(anyhow::Error),
+    /// The database refused to mark an address the file shows was handed out as used.
+    Addresses(anyhow::Error),
     /// The database refused the file's labels.
     Labels(anyhow::Error),
     /// The database refused the file's freezes or unfreezes.
@@ -150,11 +156,15 @@ impl fmt::Display for ImportError {
                      failed, so nothing was imported."
                 )
             }
-            ImportError::Labels(_) => "the labels",
-            ImportError::Freezes(_) => "the frozen coins",
-            ImportError::Commit(_) => "the import",
+            ImportError::Addresses(_) => "Marking the file's addresses as used",
+            ImportError::Labels(_) => "Saving the labels",
+            ImportError::Freezes(_) => "Saving the frozen coins",
+            ImportError::Commit(_) => "Saving the import",
         };
-        write!(f, "Saving {failed} failed, so the file changed nothing.")
+        write!(
+            f,
+            "{failed} failed, so none of the file's labels or frozen coins were saved."
+        )
     }
 }
 
@@ -1029,7 +1039,7 @@ fn reveal_handed_out(
     for (keychain, index) in reveal {
         wallet
             .reveal_to(key, keychain, index)
-            .map_err(ImportError::Labels)?;
+            .map_err(ImportError::Addresses)?;
     }
     for path in within
         .iter()
@@ -1037,7 +1047,7 @@ fn reveal_handed_out(
     {
         wallet
             .mark_change_used(key, index(path))
-            .map_err(ImportError::Labels)?;
+            .map_err(ImportError::Addresses)?;
     }
     Ok(unmarked)
 }
@@ -1771,7 +1781,7 @@ mod test {
         assert!(matches!(err, ImportError::Freezes(_)), "got {err:?}");
         assert_eq!(
             err.to_string(),
-            "Saving the frozen coins failed, so the file changed nothing."
+            "Saving the frozen coins failed, so none of the file's labels or frozen coins were saved."
         );
         let unchanged = |f: &Fixture| {
             assert_eq!(label(f, LabelRef::Tx(coin.txid)).as_deref(), Some("Rent"));
@@ -1801,7 +1811,7 @@ mod test {
         assert!(matches!(err, ImportError::Labels(_)), "got {err:?}");
         assert_eq!(
             err.to_string(),
-            "Saving the labels failed, so the file changed nothing."
+            "Saving the labels failed, so none of the file's labels or frozen coins were saved."
         );
         let unchanged = |f: &Fixture| {
             assert!(!frozen(f, to_freeze));
@@ -2310,6 +2320,62 @@ mod test {
             1,
             "a successful retry must persist the reveal, not hand address #0 out again"
         );
+    }
+
+    /// The file's addresses are marked used before its labels, each mark on its own, so a label
+    /// refused after them leaves the addresses marked. The error says none of the file's labels
+    /// or frozen coins were saved, which holds, and Receive goes on skipping the addresses.
+    #[test]
+    fn a_refused_label_keeps_the_addresses_the_file_marked_used() {
+        let mut f = Fixture::on_disk();
+        let address = receive_address(&f, 3);
+        refuse_rows(&f, "fs_labels");
+        let text = lines(&[json!({"type": "addr", "ref": address, "label": "Payer"})]);
+
+        let err = import(&mut f, &text).expect_err("the label is refused");
+        assert!(matches!(err, ImportError::Labels(_)), "got {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "Saving the labels failed, so none of the file's labels or frozen coins were saved."
+        );
+        assert_eq!(label(&f, LabelRef::Addr(address)), None);
+        f.restart();
+        assert_eq!(f.wallet.next_address(f.master_appkey).index, 4);
+    }
+
+    /// A reveal or a change mark the database refuses is the addresses' failure, and the error
+    /// says so rather than blaming the labels.
+    #[test]
+    fn a_refused_address_mark_is_named_as_the_addresses() {
+        fn change_address(f: &Fixture, index: u32) -> String {
+            let path = BitcoinBip32Path::internal(NormalIndex::new(index).unwrap());
+            bitcoin::Address::from_script(
+                &crate::bitcoin::peek_spk(f.master_appkey, path),
+                f.wallet.network,
+            )
+            .unwrap()
+            .to_string()
+        }
+        type AddressAt = fn(&Fixture, u32) -> String;
+        let refusals: [(&str, AddressAt); 2] = [
+            ("bdk_descriptor_last_revealed", receive_address),
+            ("fs_handed_out_change", change_address),
+        ];
+        for (table, address) in refusals {
+            let mut f = Fixture::new();
+            let text = lines(&[json!({"type": "addr", "ref": address(&f, 3), "label": "Payer"})]);
+            refuse_rows(&f, table);
+            let err = import(&mut f, &text).expect_err("the mark is refused");
+            assert!(
+                matches!(err, ImportError::Addresses(_)),
+                "{table}: got {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "Marking the file's addresses as used failed, so none of the file's labels or frozen \
+                 coins were saved."
+            );
+        }
     }
 
     /// An export can name addresses past the wallet's lookahead. Each address found widens the

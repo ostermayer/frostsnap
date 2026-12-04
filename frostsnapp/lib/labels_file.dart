@@ -112,21 +112,26 @@ String importSummaryText(ImportSummaryFfi summary) {
   return sentences.join(' ');
 }
 
-/// Why an import changed nothing. An import lands whole or not at all, so every refusal leaves
-/// the wallet as it was.
+/// Why an import saved none of the file's labels or frozen coins. The labels and freezes land
+/// whole or not at all. Addresses the file showed were handed out can stay marked used, which
+/// only keeps Receive from offering them and sends from paying their change there, so no message
+/// says the file changed nothing.
 String importErrorText(ImportLabelsError error) => switch (error) {
   ImportLabelsError.otherWallet =>
     'This file belongs to another wallet, so nothing was imported.',
   ImportLabelsError.earlierDeletion =>
     'Forgetting the labels and frozen coins from before this wallet was '
         'deleted failed, so nothing was imported. Try the import again.',
-  ImportLabelsError.labelsNotSaved => _notSaved('the labels'),
-  ImportLabelsError.freezesNotSaved => _notSaved('the frozen coins'),
-  ImportLabelsError.notCommitted => _notSaved('the import'),
+  ImportLabelsError.addressesNotSaved => _failed(
+    'Marking the file\'s addresses as used',
+  ),
+  ImportLabelsError.labelsNotSaved => _failed('Saving the labels'),
+  ImportLabelsError.freezesNotSaved => _failed('Saving the frozen coins'),
+  ImportLabelsError.notCommitted => _failed('Saving the import'),
 };
 
-String _notSaved(String what) =>
-    'Saving $what failed, so no label or frozen coin changed. '
+String _failed(String what) =>
+    '$what failed, so none of the file\'s labels or frozen coins were saved. '
     'Try the import again.';
 
 /// Whether the page that started a file flow still shows the wallet the flow started from. A
