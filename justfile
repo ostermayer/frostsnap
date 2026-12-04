@@ -342,6 +342,10 @@ test-app +ARGS="": maybe-gen
 
 test: test-ordinary
 
+# Test Frostsnap devices and an OpenFROST signer in one wallet over Nostr. Needs ../openfrost.
+test-openfrost +ARGS="":
+    cargo test --manifest-path openfrost_e2e/Cargo.toml {{ARGS}}
+
 check-ordinary +ARGS="":
     cargo check {{ARGS}} --all-features --tests --bins
 

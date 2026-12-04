@@ -1,0 +1,37 @@
+# This crate tests Frostsnap together with OpenFROST's signer (https://github.com/Open-FROST/openfrost).
+# It sits outside the main workspace on purpose. It needs an OpenFROST checkout next to this repo, at
+# ../../openfrost, and keeping it out means the workspace still builds without one.
+#
+# Run it with `just test-openfrost`.
+
+[package]
+name = "openfrost_e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+frostsnap_core = { path = "../frostsnap_core", features = ["coordinator", "test-util"] }
+frostsnap_coordinator = { path = "../frostsnap_coordinator" }
+frostsnap_nostr = { path = "../frostsnap_nostr" }
+signer-core = { path = "../../openfrost/crates/signer-core" }
+nostr-sdk = "0.44"
+nostr-relay-builder = "0.44"
+tokio = { version = "1", features = ["full"] }
+rand_chacha = "0.3"
+sha2 = "0.10"
+tempfile = "3"
+
+# OpenFROST pins these crates to a commit of the third-party-signers branch. This points them at
+# this checkout, so its signer runs on the same frostsnap_core and frostsnap_comms as the app.
+[patch."https://github.com/ostermayer/frostsnap"]
+frostsnap_core = { path = "../frostsnap_core" }
+frostsnap_comms = { path = "../frostsnap_comms" }
+frost_backup = { path = "../frost_backup" }
+frostsnap_coordinator = { path = "../frostsnap_coordinator" }
+
+[profile.dev]
+# The same as the main workspace. Keygen and the signer's Argon2id crawl without it.
+opt-level = "s"
+
+[workspace]

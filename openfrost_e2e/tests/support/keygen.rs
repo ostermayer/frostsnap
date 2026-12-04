@@ -1,0 +1,171 @@
+//! A remote keygen over Nostr, as the app's lobby runs one. The first site hosts the lobby. Every
+//! site registers each device it can reach, and the host starts the keygen once all are in.
+
+use super::site::Site;
+use super::{identity, Tagged};
+use frostsnap_coordinator::Sink;
+use frostsnap_core::coordinator::remote_keygen::RemoteKeygenMessage;
+use frostsnap_core::device::KeyPurpose;
+use frostsnap_core::KeygenId;
+use frostsnap_nostr::channel::{ChannelSecret, LobbyInvite};
+use frostsnap_nostr::keygen::{
+    DeviceKind, DeviceRegistration, LobbyChannelMetadata, LobbyClient, LobbyEvent, LobbyHandle,
+    ProtocolClient, ProtocolHandle, SelectedCoordinator,
+};
+use nostr_sdk::Client;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// How long the relay takes to hand a new subscription what it already holds.
+const SUBSCRIPTION_SETTLES: Duration = Duration::from_secs(1);
+/// How long the keygen may go without any event before the test gives up.
+const QUIET_LIMIT: Duration = Duration::from_secs(30);
+
+enum Event {
+    Lobby(LobbyEvent),
+    Keygen(RemoteKeygenMessage),
+}
+
+impl Sink<LobbyEvent> for Tagged<Event> {
+    fn send(&self, event: LobbyEvent) {
+        let _ = self.tx.try_send((self.site, Event::Lobby(event)));
+    }
+}
+
+impl Sink<RemoteKeygenMessage> for Tagged<Event> {
+    fn send(&self, message: RemoteKeygenMessage) {
+        let _ = self.tx.try_send((self.site, Event::Keygen(message)));
+    }
+}
+
+struct Member {
+    client: Client,
+    lobby: LobbyHandle,
+    protocol: Option<ProtocolHandle>,
+}
+
+/// Runs a keygen over every device at every site, with `threshold` of them needed to sign.
+pub async fn keygen(
+    sites: &mut [Site],
+    relay_url: &str,
+    key_name: &str,
+    threshold: u16,
+) -> KeygenId {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let secret = ChannelSecret::random(sites[0].rng());
+    let invite = LobbyInvite {
+        secret,
+        host: sites[0].nostr_keys.public_key().into(),
+    };
+    let mut members = Vec::new();
+    for (i, site) in sites.iter().enumerate() {
+        members.push(join_lobby(site, i, relay_url, &invite, key_name, &tx).await);
+    }
+    tokio::time::sleep(SUBSCRIPTION_SETTLES).await;
+
+    let mut selected = Vec::new();
+    for (site, member) in sites.iter().zip(&members) {
+        let registrations = site
+            .local_devices()
+            .into_iter()
+            .enumerate()
+            .map(|(j, device_id)| DeviceRegistration {
+                device_id,
+                name: format!("device {j}"),
+                // The app registers every device it can reach as a Frostsnap device.
+                kind: DeviceKind::Frostsnap,
+            })
+            .collect();
+        let sent = member
+            .lobby
+            .register_devices(&site.nostr_keys, registrations);
+        selected.push(SelectedCoordinator {
+            register_event_id: sent.await.unwrap().inner_event_id,
+            pubkey: site.nostr_keys.public_key().into(),
+        });
+    }
+    tokio::time::sleep(SUBSCRIPTION_SETTLES).await;
+    let host = &sites[0].nostr_keys;
+    let start = members[0].lobby.start_keygen(host, &selected, threshold);
+    start.await.unwrap();
+
+    let mut keygen_id = None;
+    while !keygen_id.is_some_and(|id| sites.iter().all(|site| site.finalized.contains(&id))) {
+        let (i, event) = tokio::time::timeout(QUIET_LIMIT, rx.recv())
+            .await
+            .expect("the keygen stalled")
+            .unwrap();
+        let site = &mut sites[i];
+        match event {
+            Event::Lobby(LobbyEvent::KeygenResolved {
+                resolved,
+                channel_keys,
+            }) if members[i].protocol.is_none() => {
+                keygen_id = Some(resolved.keygen_event_id.into());
+                let sink = Tagged::new(i, &tx);
+                let protocol = ProtocolClient::run(
+                    members[i].client.clone(),
+                    channel_keys,
+                    resolved.keygen_event_id,
+                    resolved.allowed_senders(),
+                    sink,
+                );
+                members[i].protocol = Some(protocol.await.unwrap());
+                site.begin_remote_keygen(resolved.to_begin_keygen(), &resolved.coordinator_ids());
+            }
+            Event::Keygen(message) => {
+                let id = keygen_id.expect("keygen messages come after the keygen starts");
+                let sends = site.coordinator.apply_keygen_message(id, message);
+                site.route(sends.unwrap());
+            }
+            Event::Lobby(_) => continue,
+        }
+        site.settle();
+        publish(site, members[i].protocol.as_ref()).await;
+    }
+    for site in sites.iter_mut() {
+        site.settle();
+    }
+    keygen_id.unwrap()
+}
+
+async fn join_lobby(
+    site: &Site,
+    i: usize,
+    relay_url: &str,
+    invite: &LobbyInvite,
+    key_name: &str,
+    tx: &mpsc::Sender<(usize, Event)>,
+) -> Member {
+    let client = Client::builder().build();
+    client.add_relay(relay_url).await.unwrap();
+    client.connect().await;
+    let lobby_client = LobbyClient::new(invite.clone());
+    let creation = match i {
+        0 => {
+            let metadata = LobbyChannelMetadata {
+                key_name: key_name.into(),
+                purpose: KeyPurpose::Test,
+            };
+            let event = lobby_client.build_creation_event(&site.nostr_keys, &metadata);
+            Some(event.await.unwrap())
+        }
+        _ => None,
+    };
+    let me = identity(&site.nostr_keys, &format!("site {i}"));
+    let lobby = lobby_client.run(client.clone(), me, creation, Tagged::new(i, tx));
+    Member {
+        client,
+        lobby: lobby.await.unwrap(),
+        protocol: None,
+    }
+}
+
+/// Carries the site's keygen messages to the other coordinators over Nostr.
+async fn publish(site: &mut Site, protocol: Option<&ProtocolHandle>) {
+    for (_, from, payload) in std::mem::take(&mut site.broadcasts) {
+        let protocol = protocol.expect("a site broadcasts only once its keygen started");
+        let sent = protocol.send_keygen_payload(&site.nostr_keys, from, payload);
+        sent.await.unwrap();
+    }
+}
