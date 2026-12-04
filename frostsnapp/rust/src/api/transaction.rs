@@ -513,7 +513,19 @@ impl BuildTxState {
                 .iter()
                 .filter_map(|r| Some((r.address.clone()?, r.amount?.value())))
                 .collect::<Vec<_>>();
-            if recipients.len() != inner.recipients.len() {
+            // The amount field says so too, but a form that shows every field at once must not
+            // be able to plan past it: a payment below dust makes a transaction no node relays.
+            let below_dust = recipients.iter().any(|(address, value)| {
+                value.is_some_and(|value| {
+                    value < address.script_pubkey().minimal_non_dust().to_sat()
+                })
+            });
+            if below_dust {
+                return Err(TryFinishTxError::AmountBelowDust);
+            }
+            // A form that pays nobody is not finished. Planning it would move a coin to change
+            // and call that a send.
+            if recipients.len() != inner.recipients.len() || recipients.is_empty() {
                 return Err(TryFinishTxError::IncompleteRecipientValues);
             }
             let mut request = SendRequest {
@@ -810,6 +822,8 @@ pub enum TryFinishTxError {
     /// A coin the user selected can no longer be spent: it was spent since they chose it, or it
     /// has been frozen. The selection needs fixing, not the amount.
     SelectedCoinsUnavailable,
+    /// A fixed amount is below the dust limit of the address it pays.
+    AmountBelowDust,
 }
 
 impl TryFinishTxError {
@@ -1116,6 +1130,57 @@ mod test {
             state.try_finish(100),
             Err(TryFinishTxError::IncompleteRecipientValues)
         ));
+    }
+
+    /// A form nobody has filled in pays nobody, and planning refuses it. A plan of no recipients
+    /// would move a coin to change, and a form that shows every field at once could sign that
+    /// with nothing but a label typed.
+    #[test]
+    fn a_form_that_pays_nobody_does_not_plan() {
+        use crate::frb_generated::RustAutoOpaque;
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = w
+            .super_wallet
+            .build_tx(
+                RustAutoOpaque::new(signer.coordinator),
+                signer.master_appkey,
+            )
+            .unwrap();
+        state.set_confirmation_target(ConfirmationTarget::Custom(1.0));
+        assert_eq!(state.recipient_count(), 0);
+        assert!(matches!(
+            state.try_finish(100),
+            Err(TryFinishTxError::IncompleteRecipientValues)
+        ));
+    }
+
+    /// The amount field shows a payment below dust as an error, and planning refuses it too, so a
+    /// form that shows every field at once can't sign a transaction no node relays.
+    #[test]
+    fn a_payment_below_dust_does_not_plan() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        let address = state.recipient(0).unwrap().address.unwrap();
+        let minimum = address.script_pubkey().minimal_non_dust().to_sat();
+        state.set_amount(0, minimum - 1);
+        assert!(matches!(
+            state.amount(0, 100),
+            Err(AmountError::AmountBelowDust { .. })
+        ));
+        assert!(matches!(
+            state.try_finish(100),
+            Err(TryFinishTxError::AmountBelowDust)
+        ));
+        state.set_amount(0, minimum);
+        assert!(state.try_finish(100).is_ok());
     }
 
     /// A link asking for more than there can ever be is no payment request. The address it names

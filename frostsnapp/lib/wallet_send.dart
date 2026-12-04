@@ -111,6 +111,7 @@ String planErrorText(
           'Lower it, or consolidate your coins from the More menu',
   },
   TryFinishTxError.selectedCoinsUnavailable => selectedCoinsGoneMessage,
+  TryFinishTxError.amountBelowDust => 'Amount below the minimum',
 };
 
 /// Opens the coin picker on the send's current choice and applies what comes back: the chosen
