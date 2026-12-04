@@ -622,7 +622,8 @@ impl FrostCoordinator {
         let message_kind = message.kind();
         match message {
             DeviceToCoordinatorMessage::Signing(
-                crate::message::signing::DeviceSigning::NonceResponse { segments },
+                crate::message::signing::DeviceSigning::NonceResponse { segments }
+                | crate::message::signing::DeviceSigning::NonceResponse2 { segments, .. },
             ) => {
                 let mut outgoing = vec![];
                 for new_segment in segments {
