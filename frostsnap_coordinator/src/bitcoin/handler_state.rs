@@ -320,7 +320,7 @@ impl HandlerState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::bitcoin::chain_sync::ElectrumConfig;
     use crate::bitcoin::tofu::verifier::UntrustedCertificate;
@@ -378,7 +378,7 @@ mod tests {
     }
 
     /// A url that always refuses fast (a port we bound then immediately freed).
-    async fn refused_url() -> String {
+    pub(in crate::bitcoin) async fn refused_url() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
@@ -401,7 +401,7 @@ mod tests {
 
     /// A minimal fake electrum server that answers the network check with the signet genesis
     /// header, so `Conn::new` succeeds against it. Deterministically "working".
-    async fn spawn_fake_signet_server() -> String {
+    pub(in crate::bitcoin) async fn spawn_fake_signet_server() -> String {
         let header_hex =
             consensus::encode::serialize_hex(&genesis_block(Params::new(Network::Signet)).header);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

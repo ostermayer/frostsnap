@@ -694,14 +694,33 @@ impl ConnLoop {
         if failover {
             self.handler.prefer_other_server(was_on_backup);
         }
-        select_biased! {
-            res = self.config_rx.changed().fuse() => match res {
-                Ok(()) => self.handler.on_config_changed(),
-                Err(_) => return Next::Stop,
-            },
-            _ = tokio::time::sleep(HandlerState::RECONNECT_DELAY).fuse() => {}
+        let delay = tokio::time::sleep(HandlerState::RECONNECT_DELAY).fuse();
+        pin_mut!(delay);
+        loop {
+            select_biased! {
+                res = self.config_rx.changed().fuse() => {
+                    return match res {
+                        Ok(()) => {
+                            self.handler.on_config_changed();
+                            Next::Connect
+                        }
+                        Err(_) => Next::Stop,
+                    };
+                }
+                // A loop whose servers keep failing spends its time connecting or here, so here
+                // is where it answers messages, such as a probe of another server or a
+                // certificate the user trusted. `connect` never reads them.
+                msg_opt = self.req_recv.next() => match msg_opt {
+                    Some(msg) => {
+                        if self.handler.handle_msg(msg).await {
+                            return Next::Connect;
+                        }
+                    }
+                    None => return Next::Stop,
+                },
+                _ = delay => return Next::Connect,
+            }
         }
-        Next::Connect
     }
 
     /// Run the sync loop with an established connection. `Ok` is a graceful stop; `Err` is a
@@ -758,6 +777,74 @@ pub enum ChainStatusState {
 
 #[cfg(test)]
 mod test {
+    use crate::bitcoin::handler_state::tests::{refused_url, spawn_fake_signet_server};
+    use crate::bitcoin::tofu::connection::TargetServerReq;
+    use bdk_chain::{
+        bitcoin::{constants::genesis_block, params::Params, Network},
+        BlockId,
+    };
+
+    /// Offline, or with both servers down, the loop only ever connects and backs off. A probe of
+    /// another server, as Change… sends, still gets its answer.
+    #[tokio::test]
+    async fn a_loop_whose_servers_keep_failing_still_answers_a_probe() {
+        let refused = refused_url().await;
+        let working = spawn_fake_signet_server().await;
+        let genesis_hash = genesis_block(Params::new(Network::Signet)).block_hash();
+        let (_config_tx, config_rx) = watch::channel(ElectrumConfig {
+            enabled: ElectrumEnabled::All,
+            primary: refused.clone(),
+            backup: refused,
+        });
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let certs = Persisted::<TrustedCertificates>::new(&mut db, Network::Signet).unwrap();
+        let mut handler = HandlerState::new(
+            genesis_hash,
+            config_rx.clone(),
+            certs,
+            Arc::new(sync::Mutex::new(db)),
+        );
+        handler.started = true;
+        let (req_sender, req_recv) = mpsc::unbounded();
+        let (client, client_recv) = KeychainClient::new();
+        let (update_sender, _updates) = mpsc::unbounded();
+        let mut conn_loop = ConnLoop {
+            handler,
+            client,
+            req_recv,
+            client_recv,
+            update_sender,
+            electrum_state: AsyncState::new(
+                ReqCoord::new(0),
+                Cache::default(),
+                DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD),
+                CheckPoint::new(BlockId {
+                    height: 0,
+                    hash: genesis_hash,
+                }),
+            ),
+            config_rx,
+        };
+
+        let (req, response) = ReqAndResponse::new(TargetServerReq {
+            url: working,
+            is_backup: false,
+        });
+        req_sender
+            .unbounded_send(Message::ChangeUrlReq(req))
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(10), response).fuse();
+        let drive = conn_loop.drive().fuse();
+        pin_mut!(answer, drive);
+        select! {
+            _ = drive => panic!("the loop stopped"),
+            answer = answer => {
+                let answer = answer.expect("no answer within 10s").unwrap().unwrap();
+                assert!(matches!(answer, ConnectionResult::Success), "{answer:?}");
+            }
+        }
+    }
+
     use super::*;
     use bdk_electrum_streaming::electrum_streaming_client::ElectrumScriptHash;
     use frostsnap_core::schnorr_fun::fun::Point;
