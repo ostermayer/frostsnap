@@ -163,10 +163,7 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
           ? null
           : () => _load(
               context,
-              () => MaybeFullscreenDialog.show<Uint8List>(
-                context: context,
-                child: PsbtCameraReader(),
-              ),
+              () => showScanner<Uint8List>(context, PsbtCameraReader()),
             ),
       label: Text("Scan"),
       icon: Icon(Icons.qr_code_scanner),

@@ -1,10 +1,20 @@
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/src/rust/api/qr.dart';
 import 'package:frostsnap/src/rust/api/camera.dart' as camera;
 import 'camera_native.dart';
 import 'camera_mobile.dart';
+
+/// Opens [scanner] over the page. A viewfinder paints black edge to edge, so
+/// on a phone the strip under the gesture bar is black as well.
+Future<T?> showScanner<T>(BuildContext context, Widget scanner) =>
+    MaybeFullscreenDialog.show<T>(
+      context: context,
+      blackSurface: true,
+      child: scanner,
+    );
 
 class FrameScanResult<T> {
   final T? result;

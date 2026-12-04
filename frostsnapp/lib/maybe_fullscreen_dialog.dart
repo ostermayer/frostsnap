@@ -1,5 +1,6 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'theme.dart';
 
 enum WindowSizeClass {
@@ -53,21 +54,26 @@ class WindowSizeContext extends InheritedWidget {
 class MaybeFullscreenDialog extends StatefulWidget {
   final Widget? child;
   final Color? backgroundColor;
-  final bool blurCompactBackground;
+
+  /// The page paints black edge to edge, like a camera viewfinder or a
+  /// device prompt. Full screen, the strip under the gesture bar is black
+  /// too, under light system icons.
+  final bool blackSurface;
+
   const MaybeFullscreenDialog({
     super.key,
     this.child,
     this.backgroundColor,
-    this.blurCompactBackground = false,
+    this.blackSurface = false,
   });
 
   static Future<T?> show<T>({
     required BuildContext context,
     bool barrierDismissible = false,
-    bool blurCompactBackground = false,
     Duration? animationDuration,
     bool animationIsFade = false,
     Color? backgroundColor,
+    bool blackSurface = false,
     Widget? child,
   }) {
     return showGeneralDialog(
@@ -76,9 +82,9 @@ class MaybeFullscreenDialog extends StatefulWidget {
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       pageBuilder: (context, animation, secondaryAnimation) =>
           MaybeFullscreenDialog(
-            blurCompactBackground: blurCompactBackground,
             backgroundColor:
                 backgroundColor ?? Theme.of(context).colorScheme.surface,
+            blackSurface: blackSurface,
             child: child,
           ),
       transitionDuration: Durations.medium2,
@@ -151,25 +157,16 @@ class _MaybeFullscreenDialogState extends State<MaybeFullscreenDialog>
       builder: (context, sizeClass, child) => WindowSizeContext(
         windowSizeClass: _sizeClass.value,
         child: BackdropFilter(
-          filter:
-              (sizeClass == WindowSizeClass.compact &&
-                  !widget.blurCompactBackground)
+          filter: sizeClass == WindowSizeClass.compact
               ? ImageFilter.blur()
               : blurFilter,
-          // filter: switch (sizeClass) {
-          //   WindowSizeClass.compact => ImageFilter.blur(),
-          //   _ => blurFilter,
-          // },
           child: switch (_sizeClass.value) {
             // Compact = fullscreen on mobile, where the Android gesture/nav bar
             // overlaps the bottom edge. This is the single owner of the bottom
             // inset for every fullscreen dialog; leaves must not re-add it
             // (SafeArea is idempotent, so a stray nested one is a harmless
             // no-op). Top stays edge-to-edge so top bars reach the status bar.
-            WindowSizeClass.compact => Dialog.fullscreen(
-              backgroundColor: widget.backgroundColor,
-              child: SafeArea(top: false, child: child!),
-            ),
+            WindowSizeClass.compact => _fullscreen(child!),
             WindowSizeClass.medium || WindowSizeClass.expanded => Dialog(
               insetPadding: EdgeInsets.zero,
               clipBehavior: Clip.hardEdge,
@@ -179,6 +176,22 @@ class _MaybeFullscreenDialogState extends State<MaybeFullscreenDialog>
           },
         ),
       ),
+    );
+  }
+
+  Widget _fullscreen(Widget page) {
+    final dialog = Dialog.fullscreen(
+      backgroundColor: widget.blackSurface
+          ? Colors.black
+          : widget.backgroundColor,
+      child: SafeArea(top: false, child: page),
+    );
+    if (!widget.blackSurface) return dialog;
+    // The page's own style stops above the gesture bar, and Flutter reads
+    // the navigation bar's style from the strip under the bar.
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: blackSurfaceOverlayStyle,
+      child: dialog,
     );
   }
 }

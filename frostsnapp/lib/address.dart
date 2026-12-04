@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/camera/camera.dart';
 import 'package:frostsnap/contexts.dart';
-import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/src/rust/api/address_search.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -38,10 +37,7 @@ class CheckAddressPage extends StatelessWidget {
           ),
         ),
       ),
-      onScan: (context) => MaybeFullscreenDialog.show<String>(
-        context: context,
-        child: AddressScanner(),
-      ),
+      onScan: (context) => showScanner<String>(context, AddressScanner()),
     );
   }
 }

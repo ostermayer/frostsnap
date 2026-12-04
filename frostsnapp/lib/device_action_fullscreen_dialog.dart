@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/global.dart';
@@ -279,19 +278,17 @@ Future<T?> showFullscreenActionDialog<T>(
       ),
     );
 
-    final scaffold = AnnotatedRegion<SystemUiOverlayStyle>(
-      value: blackSurfaceOverlayStyle,
-      child: Scaffold(
-        // Black like the device's own screen, which this prompt points to.
-        backgroundColor: Colors.black,
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16.0),
-            child: bodyColumn,
-          ),
+    // Black like the device's own screen, which this prompt points to.
+    // MaybeFullscreenDialog asks for light system icons over the black.
+    final scaffold = Scaffold(
+      backgroundColor: Colors.black,
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16.0),
+          child: bodyColumn,
         ),
-        persistentFooterButtons: [footerRow],
       ),
+      persistentFooterButtons: [footerRow],
     );
 
     final isCompact = WindowSizeContext.of(context) == WindowSizeClass.compact;
@@ -326,7 +323,7 @@ Future<T?> showFullscreenActionDialog<T>(
   final res = await MaybeFullscreenDialog.show(
     context: context,
     backgroundColor: Colors.transparent,
-    blurCompactBackground: true,
+    blackSurface: true,
     animationDuration: Durations.medium4,
     animationIsFade: true,
     child: DevicePromptTheme(

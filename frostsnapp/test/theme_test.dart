@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/camera/camera.dart';
 import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/main.dart';
@@ -363,25 +364,12 @@ void main() {
     expect(bodyBrightness, Brightness.dark);
   });
 
-  testWidgets('a phone device prompt asks for light system icons', (
+  testWidgets('a phone device prompt is black under light system icons', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    _phoneWithGestureBar(tester);
     final device = DeviceId(field0: U8Array33(Uint8List(33)..[0] = 2));
-    late BuildContext home;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: ThemeData(colorScheme: lightColorScheme()),
-        home: Builder(
-          builder: (context) {
-            home = context;
-            return const SizedBox();
-          },
-        ),
-      ),
-    );
+    final home = await _lightHome(tester);
     final connected = StreamController<Set<DeviceId>>();
     addTearDown(connected.close);
     final controller = FullscreenActionDialogController<void>(
@@ -399,18 +387,88 @@ void main() {
 
     // The prompt paints black edge to edge, so dark icons from the light
     // page under it would vanish.
-    final style = tester
-        .widget<AnnotatedRegion<SystemUiOverlayStyle>>(
-          find
-              .ancestor(
-                of: find.text('prompt body'),
-                matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
-              )
-              .first,
-        )
-        .value;
-    expect(style.statusBarIconBrightness, Brightness.light);
-    expect(style.statusBarBrightness, Brightness.dark);
-    expect(style.systemNavigationBarIconBrightness, Brightness.light);
+    expect(_blackSurfaceBottom(tester, 'prompt body'), _phoneSize.height);
+    expect(_systemBarStyles(tester), (
+      blackSurfaceOverlayStyle,
+      blackSurfaceOverlayStyle,
+    ));
   });
+
+  testWidgets('a phone scanner is black under light system icons', (
+    tester,
+  ) async {
+    _phoneWithGestureBar(tester);
+    final home = await _lightHome(tester);
+    // A stand-in for a viewfinder, which needs a camera.
+    showScanner<void>(
+      home,
+      const ColoredBox(
+        color: Colors.black,
+        child: Center(child: Text('viewfinder')),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(_blackSurfaceBottom(tester, 'viewfinder'), _phoneSize.height);
+    expect(_systemBarStyles(tester), (
+      blackSurfaceOverlayStyle,
+      blackSurfaceOverlayStyle,
+    ));
+  });
+}
+
+const _phoneSize = Size(390, 844);
+
+/// A phone whose status bar and gesture bar overlap the window's edges.
+void _phoneWithGestureBar(WidgetTester tester) {
+  tester.view.physicalSize = _phoneSize;
+  tester.view.devicePixelRatio = 1;
+  tester.view.padding = const FakeViewPadding(top: 47, bottom: 34);
+  addTearDown(tester.view.reset);
+}
+
+/// Pumps an empty page in the light theme and returns its context.
+Future<BuildContext> _lightHome(WidgetTester tester) async {
+  late BuildContext home;
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: ThemeData(colorScheme: lightColorScheme()),
+      home: Builder(
+        builder: (context) {
+          home = context;
+          return const SizedBox();
+        },
+      ),
+    ),
+  );
+  return home;
+}
+
+/// Where the outermost black surface under [text] ends: the window's bottom
+/// edge when it reaches under the gesture bar.
+double _blackSurfaceBottom(WidgetTester tester, String text) {
+  final black = find.ancestor(
+    of: find.text(text),
+    matching: find.byWidgetPredicate(
+      (widget) => widget is Material && widget.color == Colors.black,
+    ),
+  );
+  return tester.getRect(black.last).bottom;
+}
+
+/// The styles Flutter gives the status bar and the navigation bar. It reads
+/// each from the region painted at the middle of the bar, the way
+/// RenderView does.
+(SystemUiOverlayStyle?, SystemUiOverlayStyle?) _systemBarStyles(
+  WidgetTester tester,
+) {
+  final view = tester.view;
+  final layer = tester.binding.renderViews.first.debugLayer!;
+  final x = view.physicalSize.width / 2;
+  return (
+    layer.find<SystemUiOverlayStyle>(Offset(x, view.padding.top / 2)),
+    layer.find<SystemUiOverlayStyle>(
+      Offset(x, view.physicalSize.height - 1 - view.padding.bottom / 2),
+    ),
+  );
 }
