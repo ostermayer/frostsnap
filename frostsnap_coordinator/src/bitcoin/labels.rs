@@ -150,15 +150,39 @@ fn breaks_line(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
+/// The labels store's schema, by version.
+const SCHEMA_NAME: &str = "frostsnap_labels";
+const MIGRATIONS: &[&str] = &[
+    // Version 0
+    "CREATE TABLE IF NOT EXISTS fs_labels ( \
+        master_appkey TEXT NOT NULL, \
+        kind TEXT NOT NULL, \
+        ref TEXT NOT NULL, \
+        label TEXT NOT NULL, \
+        PRIMARY KEY (master_appkey, kind, ref) \
+    )",
+    // Version 1
+    "CREATE TABLE IF NOT EXISTS fs_signed_sends ( \
+        master_appkey TEXT NOT NULL, \
+        txid TEXT NOT NULL, \
+        PRIMARY KEY (master_appkey, txid) \
+    )",
+];
+
 /// Every label the user has kept, by wallet.
 #[derive(Debug, Default)]
 pub struct Labels {
     labels: BTreeMap<MasterAppkey, BTreeMap<LabelRef, String>>,
+    /// Each wallet's sends that a signing session finished, by txid. A signed send can still go
+    /// out from an exported PSBT after its session is forgotten, so its labels stay (see
+    /// [`CoordSuperWallet::unlabel_send`]).
+    signed_sends: BTreeMap<MasterAppkey, BTreeSet<Txid>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelsMutation {
-    /// Every label of the wallet `key`, for a wallet the app deletes.
+    /// Every label of the wallet `key`, and its record of signed sends, for a wallet the app
+    /// deletes.
     ForgetWallet {
         key: MasterAppkey,
     },
@@ -171,6 +195,11 @@ pub enum LabelsMutation {
         key: MasterAppkey,
         r: LabelRef,
     },
+    /// A signing session of the send `txid` finished.
+    SendSigned {
+        key: MasterAppkey,
+        txid: Txid,
+    },
 }
 
 impl LabelsMutation {
@@ -179,7 +208,8 @@ impl LabelsMutation {
         match self {
             LabelsMutation::ForgetWallet { key }
             | LabelsMutation::Set { key, .. }
-            | LabelsMutation::Clear { key, .. } => *key,
+            | LabelsMutation::Clear { key, .. }
+            | LabelsMutation::SendSigned { key, .. } => *key,
         }
     }
 }
@@ -198,10 +228,18 @@ impl Labels {
             .map(|(r, label)| (r, label.as_str()))
     }
 
+    /// Whether a signing session of the wallet `key`'s send `txid` finished.
+    pub fn send_signed(&self, key: MasterAppkey, txid: Txid) -> bool {
+        self.signed_sends
+            .get(&key)
+            .is_some_and(|signed| signed.contains(&txid))
+    }
+
     pub(super) fn apply(&mut self, mutation: LabelsMutation) {
         match mutation {
             LabelsMutation::ForgetWallet { key } => {
                 self.labels.remove(&key);
+                self.signed_sends.remove(&key);
             }
             LabelsMutation::Set { key, r, label } => {
                 self.labels.entry(key).or_default().insert(r, label);
@@ -210,6 +248,9 @@ impl Labels {
                 if let Some(wallet) = self.labels.get_mut(&key) {
                     wallet.remove(&r);
                 }
+            }
+            LabelsMutation::SendSigned { key, txid } => {
+                self.signed_sends.entry(key).or_default().insert(txid);
             }
         }
     }
@@ -220,18 +261,6 @@ impl Persist<rusqlite::Connection> for Labels {
     type LoadParams = ();
 
     fn migrate(conn: &mut rusqlite::Connection) -> Result<()> {
-        const SCHEMA_NAME: &str = "frostsnap_labels";
-        const MIGRATIONS: &[&str] = &[
-            // Version 0
-            "CREATE TABLE IF NOT EXISTS fs_labels ( \
-                master_appkey TEXT NOT NULL, \
-                kind TEXT NOT NULL, \
-                ref TEXT NOT NULL, \
-                label TEXT NOT NULL, \
-                PRIMARY KEY (master_appkey, kind, ref) \
-            )",
-        ];
-
         let db_tx = conn.transaction()?;
         migrate_schema(&db_tx, SCHEMA_NAME, MIGRATIONS)?;
         db_tx.commit()?;
@@ -265,6 +294,27 @@ impl Persist<rusqlite::Connection> for Labels {
                 None => event!(Level::WARN, kind, "skipping a label of an unknown record"),
             }
         }
+        drop(stmt);
+
+        let mut stmt = conn.prepare("SELECT master_appkey, txid FROM fs_signed_sends")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, ToStringWrapper<MasterAppkey>>(0)?.0,
+                row.get::<_, ToStringWrapper<Txid>>(1)?.0,
+            ))
+        })?;
+        for row in rows {
+            match row {
+                Ok((key, txid)) => labels.apply(LabelsMutation::SendSigned { key, txid }),
+                Err(err) => {
+                    event!(
+                        Level::WARN,
+                        error = err.to_string(),
+                        "skipping a signed send row"
+                    )
+                }
+            }
+        }
         Ok(labels)
     }
 
@@ -274,10 +324,16 @@ impl Persist<rusqlite::Connection> for Labels {
         let db_tx = conn.savepoint()?;
         for mutation in update {
             match mutation {
-                LabelsMutation::ForgetWallet { key } => db_tx.execute(
-                    "DELETE FROM fs_labels WHERE master_appkey = ?1",
-                    params![ToStringWrapper(key)],
-                )?,
+                LabelsMutation::ForgetWallet { key } => {
+                    db_tx.execute(
+                        "DELETE FROM fs_signed_sends WHERE master_appkey = ?1",
+                        params![ToStringWrapper(key)],
+                    )?;
+                    db_tx.execute(
+                        "DELETE FROM fs_labels WHERE master_appkey = ?1",
+                        params![ToStringWrapper(key)],
+                    )?
+                }
                 LabelsMutation::Set { key, r, label } => db_tx.execute(
                     "INSERT OR REPLACE INTO fs_labels (master_appkey, kind, ref, label) \
                      VALUES (?1, ?2, ?3, ?4)",
@@ -286,6 +342,10 @@ impl Persist<rusqlite::Connection> for Labels {
                 LabelsMutation::Clear { key, r } => db_tx.execute(
                     "DELETE FROM fs_labels WHERE master_appkey = ?1 AND kind = ?2 AND ref = ?3",
                     params![ToStringWrapper(key), r.kind(), r.reference()],
+                )?,
+                LabelsMutation::SendSigned { key, txid } => db_tx.execute(
+                    "INSERT OR IGNORE INTO fs_signed_sends (master_appkey, txid) VALUES (?1, ?2)",
+                    params![ToStringWrapper(key), ToStringWrapper(txid)],
                 )?,
             };
         }
@@ -401,13 +461,15 @@ impl CoordSuperWallet {
 
     /// Forget the labels [`Self::label_send`] gave a send that never reached the network,
     /// cancelled or forgotten unbroadcast: its transaction and change never existed. A send the
-    /// wallet has seen on the network keeps its labels.
+    /// wallet has seen on the network keeps its labels, and so does a send a session signed,
+    /// since its signed transaction can go out from an exported PSBT.
     pub fn unlabel_send(
         &mut self,
         master_appkey: MasterAppkey,
         template: &TransactionTemplate,
     ) -> Result<()> {
-        if self.get_tx(template.txid()).is_some() {
+        let txid = template.txid();
+        if self.get_tx(txid).is_some() || self.labels.send_signed(master_appkey, txid) {
             return Ok(());
         }
         let mutations = send_records(master_appkey, template)
@@ -417,6 +479,21 @@ impl CoordSuperWallet {
             })
             .collect();
         self.apply_label_mutations(mutations)
+    }
+
+    /// Record that a signing session of the send `txid` finished, before the session can be
+    /// forgotten. The send keeps its labels from then on, though no session holds its signatures
+    /// any more (see [`Self::unlabel_send`]).
+    pub fn note_send_signed(&mut self, master_appkey: MasterAppkey, txid: Txid) -> Result<()> {
+        // A deleted wallet's record of the send must not stand in for this wallet's.
+        self.finish_gone_deletion(master_appkey)?;
+        if self.labels.send_signed(master_appkey, txid) {
+            return Ok(());
+        }
+        self.apply_label_mutations(vec![LabelsMutation::SendSigned {
+            key: master_appkey,
+            txid,
+        }])
     }
 
     /// The label the wallet `master_appkey` keeps on `r` itself, if any.
@@ -958,5 +1035,105 @@ mod test {
             get(&f, &LabelRef::Tx(template.txid())).as_deref(),
             Some("Rent")
         );
+    }
+
+    /// A send a session signed keeps its labels, even after a relaunch and with no session
+    /// left, since its signed transaction can go out from an exported PSBT.
+    #[test]
+    fn a_signed_send_keeps_its_labels_after_a_restart() {
+        let mut f = Fixture::on_disk();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        let key = f.master_appkey;
+        f.wallet.label_send(key, &template, "Rent").unwrap();
+        f.wallet.note_send_signed(key, template.txid()).unwrap();
+
+        f.restart();
+        f.wallet.unlabel_send(key, &template).unwrap();
+        assert_eq!(
+            get(&f, &LabelRef::Tx(template.txid())).as_deref(),
+            Some("Rent")
+        );
+        assert_eq!(
+            get(&f, &LabelRef::Output(change_of(&f, &template))).as_deref(),
+            Some("Rent")
+        );
+    }
+
+    /// A deleted wallet's record of a signed send never stands in for the restored wallet's.
+    /// Recording the send finishes the old deletion first, and is refused while the deletion
+    /// can't finish, since the finish would take the record later.
+    #[test]
+    fn recording_a_signed_send_finishes_an_old_deletion_first() {
+        let mut f = Fixture::on_disk();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let txid = f.wallet.commit_send(&plan, []).unwrap().txid();
+        let key = f.master_appkey;
+        f.wallet.note_send_signed(key, txid).unwrap();
+        f.wallet.begin_forget_wallet(key).unwrap();
+        let refuse = |f: &Fixture, sql: &str| f.wallet.db.lock().unwrap().execute_batch(sql);
+        refuse(
+            &f,
+            "CREATE TRIGGER refuse_forget BEFORE DELETE ON fs_signed_sends \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        assert!(f.wallet.finish_forget_wallet(key).is_err());
+
+        assert!(f.wallet.note_send_signed(key, txid).is_err());
+        refuse(&f, "DROP TRIGGER refuse_forget").unwrap();
+        f.wallet.note_send_signed(key, txid).unwrap();
+        f.wallet.list_transactions(key);
+        assert!(f.wallet.labels.send_signed(key, txid));
+    }
+
+    /// A database from before signed sends were recorded gets their table on the next launch and
+    /// keeps its labels.
+    #[test]
+    fn an_older_labels_database_upgrades() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let key = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let txid = Txid::from_byte_array([7; 32]);
+        let db_tx = conn.transaction().unwrap();
+        migrate_schema(&db_tx, SCHEMA_NAME, &MIGRATIONS[..1]).unwrap();
+        db_tx
+            .execute(
+                "INSERT INTO fs_labels (master_appkey, kind, ref, label) VALUES (?1, 'tx', ?2, 'Rent')",
+                params![ToStringWrapper(key), txid.to_string()],
+            )
+            .unwrap();
+        db_tx.commit().unwrap();
+
+        Labels::migrate(&mut conn).unwrap();
+        let labels = Labels::load(&mut conn, ()).unwrap();
+        assert_eq!(labels.get(key, &LabelRef::Tx(txid)), Some("Rent"));
+        assert!(!labels.send_signed(key, txid));
+        let mut labels = labels;
+        let signed = LabelsMutation::SendSigned { key, txid };
+        labels
+            .persist_update(&mut conn, vec![signed.clone()])
+            .unwrap();
+        labels.apply(signed);
+        assert!(Labels::load(&mut conn, ()).unwrap().send_signed(key, txid));
+    }
+
+    /// Deleting a wallet forgets which of its sends were signed along with its labels, so a
+    /// restored wallet starts with no such record.
+    #[test]
+    fn a_deleted_wallet_forgets_its_signed_sends() {
+        let mut f = Fixture::on_disk();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        let key = f.master_appkey;
+        f.wallet.note_send_signed(key, template.txid()).unwrap();
+
+        f.wallet.begin_forget_wallet(key).unwrap();
+        f.wallet.finish_forget_wallet(key).unwrap();
+        assert!(!f.wallet.labels.send_signed(key, template.txid()));
+        f.restart();
+        assert!(!f.wallet.labels.send_signed(key, template.txid()));
     }
 }

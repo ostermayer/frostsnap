@@ -8,9 +8,9 @@
 //! When that transaction fails, the note records that the key is gone, in memory first and then
 //! on disk. Anything that touches the wallet again finishes the deletion first, so a wallet the
 //! user restores never shows the deleted wallet's labels, and a late finish never takes the
-//! labels the restored wallet gained. A label, a freeze, an import or a handed-out change
-//! address is refused while the deletion can't finish, since the finish would undo the write
-//! later. An unfreeze and a receive address still go through, since the finish only unfreezes
+//! labels the restored wallet gained. A label, a freeze, an import, a handed-out change address
+//! or the record that a send was signed is refused while the deletion can't finish, since the
+//! finish would undo the write later. An unfreeze and a receive address still go through, since the finish only unfreezes
 //! and leaves reveals alone. A new deletion of the wallet waits for the old one. A
 //! launch finishes a deletion when the key is gone or the note says it went, and drops the note
 //! when the key was never deleted. So a wallet that remains never loses its labels or freezes,
@@ -203,8 +203,9 @@ impl CoordSuperWallet {
         Ok(())
     }
 
-    /// Forget the wallet `master_appkey`, whose key is gone: every label, the frozen coins its
-    /// note names, and the note, in one database transaction. Memory changes only after the
+    /// Forget the wallet `master_appkey`, whose key is gone: every label, the record of which
+    /// sends were signed, the frozen coins its note names, and the note, in one database
+    /// transaction. Memory changes only after the
     /// transaction commits. A write the database refuses leaves the labels, freezes and note,
     /// and the note records that the key is gone. The deletion then finishes the next time
     /// anything touches the wallet or the app launches, even if the user restores the key first.

@@ -1,5 +1,6 @@
 //! A coordinator holding a real 1-of-1 bitcoin key, generated with a simulated device that has
-//! also given it nonces, so a test can start a signing session that core accepts.
+//! also given it nonces, so a test can start a signing session that core accepts. A test that
+//! keeps the device can have it sign, so the session finishes.
 
 use crate::api::coordinator::Coordinator;
 use crate::coordinator::FfiCoordinator;
@@ -11,7 +12,7 @@ use frostsnap_core::coordinator::{
 };
 use frostsnap_core::device::{DevicePrf, DeviceToUserMessage, FrostSigner, KeyPurpose};
 use frostsnap_core::message::{signing::DeviceSigning, DeviceSend, DeviceToCoordinatorMessage};
-use frostsnap_core::{AccessStructureRef, DeviceId, MasterAppkey, SymmetricKey};
+use frostsnap_core::{AccessStructureRef, DeviceId, MasterAppkey, SignSessionId, SymmetricKey};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +38,11 @@ impl TestSigner {
     /// A signer whose device holds `streams` nonce streams, one for each signing session it can
     /// have open at once.
     pub(crate) fn with_streams(network: bitcoin::Network, streams: usize) -> Self {
+        Self::with_device(network, streams).0
+    }
+
+    /// [`Self::with_streams`], with the device kept, so a test can have it sign.
+    pub(crate) fn with_device(network: bitcoin::Network, streams: usize) -> (Self, TestDevice) {
         let ffi = FfiCoordinator::new(
             Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             UsbSerialManager::new(Box::new(DesktopSerial)),
@@ -65,12 +71,34 @@ impl TestSigner {
             })
             .unwrap();
         let access_structure = ffi.inner().iter_access_structures().next().unwrap();
-        Self {
+        let signer = Self {
             access_structure_ref: access_structure.access_structure_ref(),
             master_appkey: access_structure.master_appkey(),
             coordinator: Coordinator(ffi),
             device_id,
-        }
+        };
+        (signer, TestDevice(device))
+    }
+}
+
+/// The signer's one device.
+pub(crate) struct TestDevice(FrostSigner);
+
+impl TestDevice {
+    /// Sign the session `ssid` of `coordinator`, the user approving on the device, so the
+    /// session finishes.
+    pub(crate) fn sign(&mut self, coordinator: &Coordinator, ssid: SignSessionId) {
+        let ffi = &coordinator.0;
+        ffi.coordinator
+            .lock()
+            .unwrap()
+            .staged_mutate(&mut *ffi.db.lock().unwrap(), |coordinator| {
+                let device_id = self.0.device_id();
+                let request = coordinator.request_device_sign(ssid, device_id, ENCRYPTION_KEY);
+                deliver(coordinator, &mut self.0, request);
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
@@ -140,6 +168,9 @@ fn answer_coordinator(
 /// What the user, and the device's own background work, answer a device with.
 fn play_user(device: &mut FrostSigner, message: DeviceToUserMessage) -> Vec<DeviceSend> {
     match message {
+        DeviceToUserMessage::SignatureRequest { phase } => {
+            device.sign_ack(*phase, &mut TestPrf).unwrap()
+        }
         DeviceToUserMessage::CheckKeyGen { phase } => {
             let rng = &mut rand::thread_rng();
             let ack = device.keygen_ack(*phase, &mut TestPrf, rng).unwrap();

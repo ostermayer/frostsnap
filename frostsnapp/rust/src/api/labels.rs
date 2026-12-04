@@ -237,8 +237,9 @@ impl SuperWallet {
             .cancel_forget_wallet(master_appkey)
     }
 
-    /// Forget what only this app knew of the wallet, now its key is gone: its labels and frozen
-    /// coins, in one database transaction. Restoring the key later brings neither back. When the
+    /// Forget what only this app knew of the wallet, now its key is gone: its labels, its record
+    /// of signed sends and its frozen coins, in one database transaction. Restoring the key later
+    /// brings none of them back. When the
     /// database refuses, the note stays and the next launch finishes the deletion.
     #[frb(sync)]
     pub fn finish_forget_wallet(&self, master_appkey: MasterAppkey) -> Result<()> {

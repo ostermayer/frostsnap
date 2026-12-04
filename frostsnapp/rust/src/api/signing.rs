@@ -693,7 +693,30 @@ impl Coordinator {
         self.0.cancel_sign_session(ssid)
     }
 
-    pub fn forget_finished_sign_session(&self, ssid: SignSessionId) -> Result<()> {
+    /// Forget a finished session, once its send is broadcast or the user cancels the signed send.
+    /// The send keeps its labels, since its signed transaction can still go out from an exported
+    /// PSBT. So the wallet first records that the send was signed, and cancelling another session
+    /// of the same send later keeps the labels once this session is gone (see
+    /// [`Self::drop_send_labels`]). When the database refuses the record, the session stays.
+    ///
+    /// The coordinator stays held until the record is written. Deleting the wallet deletes its
+    /// key, which needs the coordinator, before forgetting the wallet's labels and records, so
+    /// a record can't land after the deletion forgot them. Takes `coordinator`, then the wallet.
+    pub fn forget_finished_sign_session(
+        &self,
+        ssid: SignSessionId,
+        super_wallet: &SuperWallet,
+        master_appkey: MasterAppkey,
+    ) -> Result<()> {
+        let coord = self.0.inner();
+        if let Some(template) = finished_send(&coord, ssid, master_appkey)? {
+            super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .note_send_signed(master_appkey, template.txid())?;
+        }
+        drop(coord);
         self.0.forget_finished_sign_session(ssid)
     }
 
@@ -717,7 +740,8 @@ impl Coordinator {
     /// Forget the labels a send's commit gave it, for an unsigned send that will never reach the
     /// network: cancelled, or failed to start. Labels belong to the transaction, so while
     /// another session of the coordinator signs the same transaction for the wallet, or holds
-    /// its signatures, the send can still go out and keeps them.
+    /// its signatures, the send can still go out and keeps them. A send the wallet recorded as
+    /// signed keeps them too (see [`Self::forget_finished_sign_session`]).
     ///
     /// The coordinator stays held until the labels are gone, so no session for the same send can
     /// start between the check and the write. Takes `coordinator`, then the wallet, as every
@@ -786,6 +810,26 @@ pub struct EffectOfTx {
     /// `Option`, so a script with no address form is a row the caller renders rather than a
     /// panic — and one entry per output means two payments to one address stay two rows.
     pub foreign_outputs: Vec<TxOutInfo>,
+}
+
+/// The transaction the finished session `ssid` of `coord` signed, if it signed one. A session
+/// that signed for another wallet than `master_appkey` is refused, since that wallet couldn't
+/// record the send it signed.
+fn finished_send(
+    coord: &FrostCoordinator,
+    ssid: SignSessionId,
+    master_appkey: MasterAppkey,
+) -> Result<Option<TransactionTemplate>> {
+    let Some(session) = coord.finished_signing_sessions().get(&ssid) else {
+        return Ok(None);
+    };
+    match &session.init.group_request.sign_task {
+        WireSignTask::BitcoinTransaction(_) if session.key_id != master_appkey.key_id() => Err(
+            anyhow!("This signed transaction belongs to another wallet."),
+        ),
+        WireSignTask::BitcoinTransaction(template) => Ok(Some(template.clone())),
+        _ => Ok(None),
+    }
 }
 
 /// Whether a session `coord` holds, being signed or signed and not yet broadcast, signs `txid`
