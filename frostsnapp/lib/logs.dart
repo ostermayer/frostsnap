@@ -25,14 +25,17 @@ class _LogPane extends State<LogPane> {
         _logs.add(log);
       });
       // scroll to the bottom of the scrollable view
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-      });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToEnd());
       // scroll to the bottom of the scrollable view
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-      });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToEnd());
     });
+  }
+
+  /// The pane can close between a log line and the frame after it, and then
+  /// there's nothing left to scroll.
+  void _scrollToEnd() {
+    if (!mounted || !_scrollController.hasClients) return;
+    _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
   }
 
   @override
