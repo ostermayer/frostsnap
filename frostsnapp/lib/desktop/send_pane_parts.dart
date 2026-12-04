@@ -1,16 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
-import 'package:frostsnap/desktop/send_recipient.dart';
 import 'package:frostsnap/device_selector.dart';
-import 'package:frostsnap/label_field.dart';
-import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_send.dart';
-import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_send_feerate_picker.dart';
 
 /// A titled card of the Send pane.
@@ -18,11 +14,20 @@ class SendSection extends StatelessWidget {
   final String title;
   final List<Widget> children;
 
-  const SendSection({super.key, required this.title, required this.children});
+  /// At the end of the title's line, such as a button that removes the card.
+  final Widget? trailing;
+
+  const SendSection({
+    super.key,
+    required this.title,
+    required this.children,
+    this.trailing,
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final trailing = this.trailing;
     return Card.outlined(
       margin: EdgeInsets.zero,
       child: Padding(
@@ -31,193 +36,20 @@ class SendSection extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 12,
           children: [
-            Semantics(
-              header: true,
-              child: Text(title, style: theme.textTheme.titleMedium),
+            Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    header: true,
+                    child: Text(title, style: theme.textTheme.titleMedium),
+                  ),
+                ),
+                ?trailing,
+              ],
             ),
             ...children,
           ],
         ),
-      ),
-    );
-  }
-}
-
-/// Who gets paid, what the payment is called, and how much it pays.
-class PaymentCard extends StatelessWidget {
-  final BuildTxState state;
-  final RecipientDraft draft;
-  final int maxInputs;
-  final bool coinsGone;
-  final String? ownedLabel;
-
-  const PaymentCard({
-    super.key,
-    required this.state,
-    required this.draft,
-    required this.maxInputs,
-    required this.coinsGone,
-    this.ownedLabel,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SendSection(
-      title: 'Payment',
-      children: [
-        RecipientAddressField(
-          draft: draft,
-          autofocus: true,
-          ownedLabel: ownedLabel,
-        ),
-        LabelField(controller: draft.label),
-        AmountRow(
-          state: state,
-          draft: draft,
-          maxInputs: maxInputs,
-          coinsGone: coinsGone,
-        ),
-      ],
-    );
-  }
-}
-
-/// The amount field, or the amount Send Max pays, beside the Send Max switch.
-/// Its errors are the phone's, word for word.
-class AmountRow extends StatelessWidget {
-  final BuildTxState state;
-  final RecipientDraft draft;
-  final int maxInputs;
-  final bool coinsGone;
-
-  const AmountRow({
-    super.key,
-    required this.state,
-    required this.draft,
-    required this.maxInputs,
-    required this.coinsGone,
-  });
-
-  Widget _display(int sats) => switch (draft.amount.unit) {
-    AmountUnit.satoshi => Text('$sats sat'),
-    AmountUnit.bitcoin => SatoshiText(value: sats, hideLeadingWhitespace: true),
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final isSendMax = state.isSendMax(recipient: 0);
-    final chosen = state.selectedCoins();
-    int? amount;
-    Widget? error;
-    try {
-      amount = state.amount(recipient: 0, maxInputs: maxInputs);
-    } on AmountError catch (e) {
-      error = amountErrorText(
-        e,
-        coinsChosen: chosen != null,
-        display: _display,
-      );
-    }
-    if (coinsGone) error = const Text(selectedCoinsGoneMessage);
-    final decoration = InputDecoration(
-      labelText: 'Amount',
-      error: error,
-      errorMaxLines: 2,
-      border: const OutlineInputBorder(),
-    );
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: 12,
-      children: [
-        Expanded(
-          child: isSendMax
-              ? InputDecorator(
-                  decoration: decoration,
-                  child: SatoshiText(
-                    value: amount,
-                    align: TextAlign.start,
-                    hideLeadingWhitespace: true,
-                  ),
-                )
-              : AmountInput(
-                  model: draft.amount,
-                  autofocus: false,
-                  decoration: decoration,
-                ),
-        ),
-        SendMaxButton(
-          state: state,
-          draft: draft,
-          maxInputs: maxInputs,
-          coinsGone: coinsGone,
-        ),
-      ],
-    );
-  }
-}
-
-/// Send Max with what it would pay, and the nonce limit's warning when the
-/// devices can sign less than the balance.
-class SendMaxButton extends StatelessWidget {
-  final BuildTxState state;
-  final RecipientDraft draft;
-  final int maxInputs;
-  final bool coinsGone;
-
-  const SendMaxButton({
-    super.key,
-    required this.state,
-    required this.draft,
-    required this.maxInputs,
-    required this.coinsGone,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final isSendMax = state.isSendMax(recipient: 0);
-    final available = state.availableAmount(recipient: 0, maxInputs: maxInputs);
-    final balance = state.availableAmountIgnoringNonces(recipient: 0) ?? 0;
-    final chosen = state.selectedCoins()?.length;
-    final showNonceLimit = !coinsGone && (available ?? 0) < balance;
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextButton.icon(
-            // Turning it off stays possible even when nothing is left to
-            // send, or the amount field would stay hidden behind it.
-            onPressed: (available ?? 0) == 0 && !isSendMax
-                ? null
-                : () => state.toggleSendMax(
-                    recipient: 0,
-                    fallbackAmount: draft.amount.amount,
-                  ),
-            icon: Icon(
-              isSendMax ? Icons.check_box : Icons.check_box_outline_blank,
-            ),
-            label: Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 4,
-              children: [
-                const Text('Send Max'),
-                SatoshiText(value: available),
-              ],
-            ),
-          ),
-          if (showNonceLimit)
-            NonceLimitWarning(
-              action: NonceLimitedAction.send,
-              maxInputs: maxInputs,
-              spendable: available ?? 0,
-              total: balance,
-              frozen: chosen == null
-                  ? (state.availableAmountIfUnfrozen(recipient: 0) ?? balance) -
-                        balance
-                  : null,
-              chosenCoins: chosen,
-            ),
-        ],
       ),
     );
   }
@@ -305,11 +137,21 @@ class SignersCard extends StatelessWidget {
   }
 }
 
-/// What the send pays and costs, as planned. Empty until the form plans.
+/// What the send pays and costs, as planned, and what the transaction will be
+/// called. Empty until the form plans.
 class SendSummary extends StatelessWidget {
   final SendPlan? plan;
+  final int payments;
 
-  const SendSummary({super.key, required this.plan});
+  /// The transaction's label, as the wallet will name it.
+  final String label;
+
+  const SendSummary({
+    super.key,
+    required this.plan,
+    required this.payments,
+    required this.label,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -319,7 +161,25 @@ class SendSummary extends StatelessWidget {
     return SendSection(
       title: 'Summary',
       children: [
-        _SummaryRow(label: 'Pays', value: pays),
+        if (payments > 1)
+          Row(
+            spacing: 16,
+            children: [
+              Text('Label', style: Theme.of(context).textTheme.bodyLarge),
+              Expanded(
+                child: Text(
+                  label,
+                  textAlign: TextAlign.end,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        _SummaryRow(
+          label: payments > 1 ? 'Pays $payments payments' : 'Pays',
+          value: pays,
+        ),
         _SummaryRow(label: 'Fee', value: plan.fee()),
         _SummaryRow(label: 'Total', value: pays + plan.fee(), strong: true),
       ],

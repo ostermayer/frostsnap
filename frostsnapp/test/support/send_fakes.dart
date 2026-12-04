@@ -59,12 +59,16 @@ class _FakeAccessStructure implements AccessStructure {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-/// A plan paying [pays] for a 200 sat fee, with change, from [inputs] coins.
+/// A plan paying what [pays] says, in the plan's order, for a 200 sat fee,
+/// with change, from [inputs] coins. As in the wallet, the plan pays send
+/// max last, and [places] finds each form recipient's place in [pays].
 class FakeSendPlan implements SendPlan {
-  final int pays;
+  final List<int> pays;
+  final List<int> places;
   final int inputs;
 
-  FakeSendPlan(this.pays, {this.inputs = 1});
+  FakeSendPlan(this.pays, {List<int>? places, this.inputs = 1})
+    : places = places ?? [for (var i = 0; i < pays.length; i++) i];
 
   @override
   int fee() => 200;
@@ -76,22 +80,28 @@ class FakeSendPlan implements SendPlan {
   int inputCount() => inputs;
 
   @override
-  int inputTotal() => pays + 200 + 5000;
+  int inputTotal() => pays.fold(0, (a, b) => a + b) + 200 + 5000;
 
   @override
-  int? recipientValue({required int index}) => index == 0 ? pays : null;
+  int? recipientValue({required int index}) =>
+      index < places.length ? pays[places[index]] : null;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-/// The Rust send form for one payment, with [available] sats to send and
-/// [fakeSendAddress] the one address it takes.
-class FakeSendForm implements BuildTxState {
-  final int available;
+/// One recipient of the fake form.
+class FakeRow {
   String? address;
   int? typed;
   bool sendMax = false;
+}
+
+/// The Rust send form, with [available] sats to send across its recipients
+/// and the fake addresses above the only ones it takes.
+class FakeSendForm implements BuildTxState {
+  final int available;
+  final rows = <FakeRow>[];
   List<OutPoint>? coins;
   var disposed = false;
 
@@ -105,6 +115,25 @@ class FakeSendForm implements BuildTxState {
   FakeSendForm({this.available = 20000});
 
   void _announce() => _changed.add(null);
+
+  FakeRow _row(int recipient) {
+    while (rows.length <= recipient) {
+      rows.add(FakeRow());
+    }
+    return rows[recipient];
+  }
+
+  /// Recipient `recipient` as the wallet reads it: there, or nothing. Only
+  /// writes make a recipient, as in the wallet.
+  FakeRow? _at(int recipient) =>
+      recipient < rows.length ? rows[recipient] : null;
+
+  // The first recipient, as tests of one payment read it.
+  String? get address => _at(0)?.address;
+  int? get typed => _at(0)?.typed;
+  set typed(int? typed) => _row(0).typed = typed;
+  bool get sendMax => _at(0)?.sendMax ?? false;
+  int get recipients => rows.length;
 
   @override
   List<AccessStructure> accessStructures() => [_FakeAccessStructure()];
@@ -128,36 +157,46 @@ class FakeSendForm implements BuildTxState {
   @override
   int? setAddressText({required int recipient, required String text}) {
     final parsed = _parse(text);
-    final address = parsed?.$1;
-    if (address != this.address) {
-      this.address = address;
+    final row = _row(recipient);
+    if (parsed?.$1 != row.address) {
+      row.address = parsed?.$1;
       _announce();
     }
     if (parsed == null) throw 'Invalid address';
     return parsed.$2;
   }
 
+  /// What the others' fixed amounts leave for `recipient`, as the wallet
+  /// works it out.
+  int _left(int recipient) {
+    var others = 0;
+    for (var i = 0; i < rows.length; i++) {
+      if (i != recipient && !rows[i].sendMax) others += rows[i].typed ?? 0;
+    }
+    return available - others < 0 ? 0 : available - others;
+  }
+
   @override
   int? availableAmount({required int recipient, required int maxInputs}) =>
-      available;
+      _left(recipient);
 
   @override
-  int? availableAmountIgnoringNonces({required int recipient}) => available;
+  int? availableAmountIgnoringNonces({required int recipient}) =>
+      _left(recipient);
 
   @override
-  int? availableAmountIfUnfrozen({required int recipient}) => available;
+  int? availableAmountIfUnfrozen({required int recipient}) => _left(recipient);
 
   @override
   int amount({required int recipient, required int maxInputs}) {
-    final amount = sendMax ? available : typed;
+    final row = _at(recipient) ?? FakeRow();
+    final left = _left(recipient);
+    final amount = row.sendMax ? left : row.typed;
     if (amount == null) throw const AmountError.unspecifiedAmount();
-    if (amount > available) {
-      throw AmountError.targetExceedsAvailable(
-        target: amount,
-        available: available,
-      );
+    if (amount > left) {
+      throw AmountError.targetExceedsAvailable(target: amount, available: left);
     }
-    if (address == null) throw const AmountError.unspecifiedAddress();
+    if (row.address == null) throw const AmountError.unspecifiedAddress();
     // As the wallet does for a P2WPKH address. Planning here doesn't check,
     // so a test can tell the form's own check apart.
     if (amount < 294) throw const AmountError.amountBelowDust(minNonDust: 294);
@@ -166,51 +205,84 @@ class FakeSendForm implements BuildTxState {
 
   @override
   void setAmount({required int recipient, required int amount}) {
-    typed = amount;
-    sendMax = false;
+    _row(recipient)
+      ..typed = amount
+      ..sendMax = false;
     _announce();
   }
 
   @override
   void clearAmount({required int recipient}) {
-    typed = null;
+    _row(recipient).typed = null;
     _announce();
   }
-
-  /// How many recipients the form holds. The fake pays the first alone.
-  var recipients = 0;
 
   @override
   int addRecipient() {
+    rows.add(FakeRow());
     _announce();
-    return recipients++;
+    return rows.length - 1;
   }
 
   @override
-  bool isSendMax({required int recipient}) => sendMax;
+  bool removeRecipient({required int recipient}) {
+    rows.removeAt(recipient);
+    _announce();
+    return true;
+  }
 
   @override
-  Recipient? recipient({required int recipient}) => Recipient.raw(
-    address: switch (address) {
-      final address? => Address.fromString(
-        s: address,
-        network: BitcoinNetwork.bitcoin,
-      ),
-      null => null,
-    },
-    amount: sendMax
-        ? const AmountType.sendMax()
-        : switch (typed) {
-            final typed? => AmountType.value(typed),
-            null => null,
-          },
-  );
+  int? addressPaidBefore({required int recipient}) {
+    final address = _at(recipient)?.address;
+    if (address == null) return null;
+    final first = rows.indexWhere((row) => row.address == address);
+    return first < recipient ? first : null;
+  }
 
+  @override
+  bool isSendMax({required int recipient}) => _at(recipient)?.sendMax ?? false;
+
+  @override
+  Recipient? recipient({required int recipient}) {
+    final row = _at(recipient);
+    if (row == null) return null;
+    return Recipient.raw(
+      address: switch (row.address) {
+        final address? => Address.fromString(
+          s: address,
+          network: BitcoinNetwork.bitcoin,
+        ),
+        null => null,
+      },
+      amount: row.sendMax
+          ? const AmountType.sendMax()
+          : switch (row.typed) {
+              final typed? => AmountType.value(typed),
+              null => null,
+            },
+    );
+  }
+
+  /// Send Max moves rather than spreads, as in the wallet, and the
+  /// recipient it leaves has no amount.
   @override
   bool toggleSendMax({required int recipient, int? fallbackAmount}) {
-    final was = sendMax;
-    sendMax = !sendMax;
-    if (was) typed = fallbackAmount;
+    final row = _row(recipient);
+    final was = row.sendMax;
+    if (was) {
+      row
+        ..sendMax = false
+        ..typed = fallbackAmount;
+    } else {
+      for (final other in rows) {
+        if (other.sendMax) {
+          other
+            ..sendMax = false
+            ..typed = null;
+        }
+      }
+      row.sendMax = true;
+    }
     _announce();
     return was;
   }
@@ -229,12 +301,34 @@ class FakeSendForm implements BuildTxState {
 
   @override
   SendPlan tryFinish({required int maxInputs}) {
-    final amount = sendMax ? available : typed;
-    if (address == null || amount == null) {
-      throw TryFinishTxError.incompleteRecipientValues;
+    final fixed = <int>[];
+    int? max;
+    final places = <int>[];
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      final amount = row.sendMax ? _left(i) : row.typed;
+      if (row.address == null || amount == null) {
+        throw TryFinishTxError.incompleteRecipientValues;
+      }
+      if (row.sendMax) {
+        max = amount;
+        places.add(-1);
+      } else {
+        places.add(fixed.length);
+        fixed.add(amount);
+      }
     }
-    if (amount > available) throw TryFinishTxError.insufficientBalance;
-    return FakeSendPlan(amount, inputs: inputs);
+    if (rows.isEmpty) throw TryFinishTxError.incompleteRecipientValues;
+    // Send max goes after the fixed amounts, as planning pays it.
+    final pays = [...fixed, ?max];
+    if (pays.fold(0, (a, b) => a + b) > available) {
+      throw TryFinishTxError.insufficientBalance;
+    }
+    return FakeSendPlan(
+      pays,
+      places: [for (final place in places) place < 0 ? fixed.length : place],
+      inputs: inputs,
+    );
   }
 
   @override

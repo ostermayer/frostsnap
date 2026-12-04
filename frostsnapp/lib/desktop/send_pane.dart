@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/desktop/send_checks.dart';
 import 'package:frostsnap/desktop/send_pane_parts.dart';
+import 'package:frostsnap/desktop/send_payment.dart';
 import 'package:frostsnap/desktop/send_recipient.dart';
 import 'package:frostsnap/desktop/task_pane.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
@@ -61,7 +63,12 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
 
   late final BuildTxState state;
   late final SignerSelection selection;
-  late final RecipientDraft recipient;
+  late final PaymentDrafts payments;
+  late final checks = SendChecks(
+    state: state,
+    selection: selection,
+    payments: payments,
+  );
   final _subscriptions = <StreamSubscription<Object?>>[];
 
   /// The form as the wallet would pay it now, or null while it can't be
@@ -88,10 +95,7 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     state.setAccessId(accessId: accessStructure.accessStructureId());
     selection = coord.signerSelection(accessStructure: accessStructure);
     if (state.confirmationEstimates() == null) _refreshEstimates();
-    // The form pays its one recipient from the start, so Send Max works
-    // before anything is typed.
-    state.addRecipient();
-    recipient = RecipientDraft(state)..addListener(_rebuild);
+    payments = PaymentDrafts(state)..addListener(_rebuild);
     _subscriptions.addAll([
       state.changes().watch().listen((_) => _changed()),
       // A sync can spend a chosen coin while the form is open.
@@ -146,16 +150,16 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     for (final subscription in _subscriptions) {
       subscription.cancel();
     }
-    recipient.dispose();
+    payments.dispose();
     state.dispose();
     super.dispose();
   }
 
-  /// What the wallet calls the address the payment pays, when it is one of
-  /// the wallet's own. Read from the address the form pays, so a `bitcoin:`
-  /// link to one of them says so too.
-  String? get _ownedLabel {
-    final paid = state.recipient(recipient: 0)?.address;
+  /// What the wallet calls the address `draft` pays, when it is one of the
+  /// wallet's own. Read from the address the form pays, so a `bitcoin:` link
+  /// to one of them says so too.
+  String? _ownedLabel(RecipientDraft draft) {
+    final paid = state.recipient(recipient: draft.index)?.address;
     if (paid == null) return null;
     return walletCtx.superWallet.ownedAddressLabel(
       masterAppkey: walletCtx.masterAppkey,
@@ -174,7 +178,11 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     final shown = this.plan;
     setState(_replan);
     final plan = this.plan;
-    if (plan == null || !_canSign || !_samePlan(shown, plan)) return;
+    if (plan == null ||
+        !checks.canSign(plan) ||
+        !checks.samePlan(shown, plan)) {
+      return;
+    }
     if (_unfinishedSend) {
       showErrorSnackbar(
         context,
@@ -184,10 +192,10 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     }
     final UnsignedTx unsignedTx;
     try {
-      unsignedTx = walletCtx.superWallet.commitSend(
+      unsignedTx = walletCtx.superWallet.commitSendLabelled(
         coord: coord,
         plan: plan,
-        label: recipient.label.text.trim(),
+        labels: payments.labels,
       );
     } catch (e) {
       // A planned coin was spent or frozen since the plan was made.
@@ -209,30 +217,6 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     );
   }
 
-  /// Whether the form is one to sign: planned, as every field shows it, with
-  /// a label, and with enough devices selected.
-  bool get _canSign {
-    if (plan == null || !recipient.amountShown || !recipient.hasLabel) {
-      return false;
-    }
-    try {
-      state.amount(recipient: 0, maxInputs: selection.maxSignableInputs());
-    } on AmountError {
-      return false;
-    }
-    return selection.remaining() == 0;
-  }
-
-  /// Whether two plans pay and cost the same, so committing one is committing
-  /// what the summary showed.
-  bool _samePlan(SendPlan? shown, SendPlan plan) =>
-      shown != null &&
-      shown.fee() == plan.fee() &&
-      shown.inputTotal() == plan.inputTotal() &&
-      shown.inputCount() == plan.inputCount() &&
-      shown.changeValue() == plan.changeValue() &&
-      shown.recipientValue(index: 0) == plan.recipientValue(index: 0);
-
   /// Whether a send of this wallet is still waiting to be signed or
   /// broadcast. A second one can't start over it, as on phones.
   bool get _unfinishedSend => coord
@@ -242,31 +226,10 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
       )
       .isNotEmpty;
 
-  /// Why Sign is off, when the fields don't already say so.
-  String? get _blocked {
-    if (plan == null) return _planProblem;
-    if (!recipient.hasLabel) return 'Add a label to sign.';
-    return null;
-  }
-
-  /// A refusal from planning that no field shows. An unfinished form is no
-  /// refusal: its fields show what is missing.
-  String? get _planProblem => switch (planError) {
-    null ||
-    TryFinishTxError.incompleteRecipientValues ||
-    TryFinishTxError.amountBelowDust ||
-    TryFinishTxError.missingFeerate => null,
-    final error => planErrorText(
-      error,
-      chosen: state.selectedCoins(),
-      maxInputs: selection.maxSignableInputs(),
-    ),
-  };
-
   @override
   Widget build(BuildContext context) {
     final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
-    final blocked = _blocked;
+    final blocked = checks.blocked(plan, planError);
     return TaskPane(
       title: 'Send',
       walletName: frostKey?.keyName() ?? '',
@@ -277,7 +240,7 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
           selection: selection,
           builder: (context) => SignButton(
             remaining: selection.remaining(),
-            onPressed: _canSign ? _sign : null,
+            onPressed: checks.canSign(plan) ? _sign : null,
           ),
         ),
       ],
@@ -285,12 +248,29 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 16,
         children: [
-          PaymentCard(
-            state: state,
-            draft: recipient,
-            maxInputs: selection.maxSignableInputs(),
-            coinsGone: _coinsGone,
-            ownedLabel: _ownedLabel,
+          for (final draft in payments.all)
+            PaymentCard(
+              key: ObjectKey(draft),
+              state: state,
+              draft: draft,
+              payments: payments.length,
+              maxInputs: selection.maxSignableInputs(),
+              coinsGone: _coinsGone,
+              ownedLabel: _ownedLabel(draft),
+              // The first payment's address has focus as the pane opens.
+              autofocus: draft.index == 0,
+              onToggleSendMax: () => payments.toggleSendMax(draft),
+              onRemove: payments.length == 1
+                  ? null
+                  : () => payments.remove(draft),
+            ),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              onPressed: _addPayment,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Add payment'),
+            ),
           ),
           SpendingCard(
             state: state,
@@ -299,10 +279,23 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
             onPickFee: _pickFee,
           ),
           SignersCard(selection: selection),
-          SendSummary(plan: plan),
+          SendSummary(
+            plan: plan,
+            payments: payments.length,
+            label: sendLabelOf(labels: payments.labels),
+          ),
         ],
       ),
     );
+  }
+
+  /// Add a payment, with focus in its address field once the field is
+  /// there.
+  void _addPayment() {
+    final draft = payments.add();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) draft.addressFocus.requestFocus();
+    });
   }
 
   Future<void> _pickCoins() async {

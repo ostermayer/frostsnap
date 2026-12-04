@@ -135,8 +135,13 @@ enum AmountUnit {
 class AmountInputController with ChangeNotifier {
   final BuildTxState state;
 
+  /// Which of the form's recipients this amount is for. A form of several recipients moves it
+  /// when an earlier one is removed.
+  int recipient;
+
   AmountInputController({
     required BuildTxState state,
+    this.recipient = 0,
     AmountUnit unit = AmountUnit.satoshi,
     int? amount,
     String? error,
@@ -229,7 +234,7 @@ class AmountInputController with ChangeNotifier {
       _amount = null;
       _textError = null;
       _customError = null;
-      state.clearAmount(recipient: 0);
+      state.clearAmount(recipient: recipient);
       notifyListeners();
       return;
     }
@@ -254,9 +259,9 @@ class AmountInputController with ChangeNotifier {
 
     _amount = newAmount;
     if (newAmount != null) {
-      state.setAmount(recipient: 0, amount: newAmount);
+      state.setAmount(recipient: recipient, amount: newAmount);
     } else {
-      state.clearAmount(recipient: 0);
+      state.clearAmount(recipient: recipient);
     }
 
     var isChanged = newError != _textError;

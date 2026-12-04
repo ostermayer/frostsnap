@@ -87,8 +87,11 @@ class FakeHomeWallet {
   /// Each send form the app opened, the latest last.
   final sendForms = <FakeSendForm>[];
 
-  /// The labels each send was committed with.
+  /// Every label sends were committed with, in order.
   final committedLabels = <String>[];
+
+  /// Each send's labels, one list per commit.
+  final commits = <List<String>>[];
 
   /// The devices a send of this wallet signs with.
   final signers = FakeSignerSelection();
@@ -353,15 +356,16 @@ class _FakeSuperWallet implements SuperWallet {
     required String addressStr,
   }) => addressStr == fakeOwnedAddress ? wallet.name : null;
 
-  /// Records the label, then refuses, which ends a send before signing the
+  /// Records the labels, then refuses, which ends a send before signing the
   /// way a coin spent mid-send ends one.
   @override
-  UnsignedTx commitSend({
+  UnsignedTx commitSendLabelled({
     required Coordinator coord,
     required SendPlan plan,
-    required String label,
+    required List<String> labels,
   }) {
-    wallet.committedLabels.add(label);
+    wallet.committedLabels.addAll(labels);
+    wallet.commits.add(labels);
     throw StateError('stop before signing');
   }
 
