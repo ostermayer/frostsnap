@@ -846,6 +846,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
   }
 
   showCancelBroadcastDialog(BuildContext context) async {
+    final walletCtx = WalletContext.of(context)!;
     final result = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -871,8 +872,20 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     if (result ?? false) {
       if (ssid == null) return;
       // The send's labels stay: it is signed, so it may go out from an exported PSBT and arrive
-      // labelled.
-      await coord.forgetFinishedSignSession(ssid: ssid!);
+      // labelled. The wallet records that it was signed, so cancelling another session of the
+      // same send keeps them too. A refused record keeps the session, and the page stays.
+      try {
+        await coord.forgetFinishedSignSession(
+          ssid: ssid!,
+          superWallet: walletCtx.superWallet,
+          masterAppkey: walletCtx.masterAppkey,
+        );
+      } catch (e) {
+        if (context.mounted) {
+          showErrorSnackbar(context, 'Cancelling the transaction failed. $e');
+        }
+        return;
+      }
       if (context.mounted) Navigator.pop(context);
     }
   }
@@ -971,8 +984,20 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         });
         // Remove signing session on successful broadcast.
         final finishedSsid = widget.finishedSigningSessionId;
-        if (finishedSsid != null)
-          await coord.forgetFinishedSignSession(ssid: finishedSsid);
+        // The transaction is on the network, so the wallet's graph keeps the send's labels. A
+        // session that can't be forgotten stays until its key is deleted, which only keeps its
+        // change reserved.
+        if (finishedSsid != null) {
+          try {
+            await coord.forgetFinishedSignSession(
+              ssid: finishedSsid,
+              superWallet: walletCtx.superWallet,
+              masterAppkey: walletCtx.masterAppkey,
+            );
+          } catch (e) {
+            debugPrint('Forgetting a broadcast signing session failed: $e');
+          }
+        }
         await Future.delayed(
           Durations.medium1,
           () => onTxStateData(

@@ -107,9 +107,19 @@ class _FakeOwnedOutput implements TxOutInfo {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FakeRTransaction implements RTransaction {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeUnsignedTx implements UnsignedTx {
   @override
   bool canBroadcast() => true;
+
+  @override
+  Future<RTransaction> withSignatures({
+    required List<EncodedSignature> signatures,
+  }) async => _FakeRTransaction();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -132,9 +142,19 @@ class _FakeCoordinator implements Coordinator {
   /// The signed sessions forgotten.
   final forgotten = <SignSessionId>[];
 
+  /// What forgetting a session throws, as when the wallet refuses the record that the send
+  /// was signed.
+  Object? forgetRefusal;
+
   @override
-  Future<void> forgetFinishedSignSession({required SignSessionId ssid}) async =>
-      forgotten.add(ssid);
+  Future<void> forgetFinishedSignSession({
+    required SignSessionId ssid,
+    required SuperWallet superWallet,
+    required MasterAppkey masterAppkey,
+  }) async {
+    if (forgetRefusal case final refusal?) throw refusal;
+    forgotten.add(ssid);
+  }
 
   @override
   FinishedSigning? finishedSigningForSession({
@@ -219,6 +239,21 @@ class _FakeAppCtx implements AppCtx {
 class _FakeSuperWallet implements SuperWallet {
   /// Every address looked up to hand out again.
   final handedOut = <String>[];
+
+  /// How many times the page read the wallet's transactions afresh.
+  var txStateReads = 0;
+
+  @override
+  Future<void> broadcastTx({
+    required MasterAppkey masterAppkey,
+    required RTransaction tx,
+  }) async {}
+
+  @override
+  TxState txState({required MasterAppkey masterAppkey}) {
+    txStateReads++;
+    return const TxState(txs: [], balance: 0, untrustedPendingBalance: 0);
+  }
 
   @override
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
@@ -383,44 +418,89 @@ void main() {
   testWidgets('cancelling a signed send only forgets the session', (
     tester,
   ) async {
-    final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SettingsContext(
-            settings: _FakeSettings(),
-            child: WalletContext(
-              wallet: Wallet(
-                superWallet: _FakeSuperWallet(),
+    await _cancelSignedSend(tester);
+    expect(coordinator.forgotten, [_session]);
+  });
+
+  /// Forgetting the session first records that the send was signed. A wallet that refuses the
+  /// record keeps the session, so the page stays and says the cancel failed.
+  testWidgets('a cancel the wallet refuses keeps the page and says so', (
+    tester,
+  ) async {
+    coordinator.forgetRefusal = Exception('database or disk is full');
+    await _cancelSignedSend(tester);
+    expect(coordinator.forgotten, isEmpty);
+    expect(find.byType(TxDetailsPage), findsOneWidget);
+    expect(
+      find.textContaining('Cancelling the transaction failed.'),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+  });
+
+  /// Once the transaction is on the network, a session the wallet can't forget yet only waits
+  /// for the next try. The page still reads the wallet's transactions afresh.
+  testWidgets('a broadcast whose session can\'t be forgotten still refreshes', (
+    tester,
+  ) async {
+    coordinator.forgetRefusal = Exception('database or disk is full');
+    final superWallet = _FakeSuperWallet();
+    await _openSignedSend(tester, superWallet);
+    await tester.tap(find.text('Broadcast').hitTestable());
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(coordinator.forgotten, isEmpty);
+    expect(superWallet.txStateReads, 1);
+  });
+}
+
+/// Open a signed send's details and confirm Cancel.
+Future<void> _cancelSignedSend(WidgetTester tester) async {
+  await _openSignedSend(tester, _FakeSuperWallet());
+  await tester.tap(find.text('Cancel').hitTestable());
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('I\'m Sure!'));
+  await tester.pumpAndSettle();
+}
+
+/// Open a signed send's details, ready to broadcast. An error snack draws on the root
+/// navigator's overlay, as in the app.
+Future<void> _openSignedSend(
+  WidgetTester tester,
+  _FakeSuperWallet superWallet,
+) async {
+  final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
+  await tester.pumpWidget(
+    MaterialApp(
+      navigatorKey: rootNavKey,
+      home: Scaffold(
+        body: SettingsContext(
+          settings: _FakeSettings(),
+          child: WalletContext(
+            wallet: Wallet(
+              superWallet: superWallet,
+              masterAppkey: masterAppkey,
+            ),
+            txStream: const Stream.empty(),
+            backupStream: const Stream.empty(),
+            signingSessionSignals: const Stream.empty(),
+            child: TxDetailsPage.needsBroadcast(
+              txStates: const Stream.empty(),
+              txDetails: TxDetailsModel(
+                tx: _FakeTx(confirmations: 0),
+                now: DateTime.now(),
+              ),
+              psbtMan: _FakePsbtManager(),
+              signingParams: SigningFinished.of(
+                sessionId: _session,
                 masterAppkey: masterAppkey,
-              ),
-              txStream: const Stream.empty(),
-              backupStream: const Stream.empty(),
-              signingSessionSignals: const Stream.empty(),
-              child: TxDetailsPage.needsBroadcast(
-                txStates: const Stream.empty(),
-                txDetails: TxDetailsModel(
-                  tx: _FakeTx(confirmations: 0),
-                  now: DateTime.now(),
-                ),
-                psbtMan: _FakePsbtManager(),
-                signingParams: SigningFinished.of(
-                  sessionId: _session,
-                  masterAppkey: masterAppkey,
-                )!,
-              ),
+              )!,
             ),
           ),
         ),
       ),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('Cancel').hitTestable());
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('I\'m Sure!'));
-    await tester.pumpAndSettle();
-
-    expect(coordinator.forgotten, [_session]);
-  });
+    ),
+  );
+  await tester.pumpAndSettle();
 }

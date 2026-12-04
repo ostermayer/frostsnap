@@ -424,6 +424,179 @@ mod test {
         );
     }
 
+    /// Two sessions sign one send. One finishes, so its signed PSBT can go out, and the user then
+    /// forgets that session, which keeps the labels. Cancelling the other session keeps them
+    /// too, though no session holds the signatures any more.
+    #[test]
+    fn cancelling_a_session_keeps_the_labels_of_a_send_another_session_signed() {
+        let (signer, mut device) = TestSigner::with_device(NETWORK, 2);
+        let TestSigner {
+            coordinator,
+            access_structure_ref,
+            master_appkey,
+            device_id,
+        } = signer;
+        let w = TestWallet::with_key(master_appkey);
+        w.fund(3, 100_000);
+        let coord = RustAutoOpaque::new(coordinator);
+        let unsigned = w
+            .super_wallet
+            .commit_send(coord.clone(), &plan(&w), "Rent".into())
+            .unwrap();
+        let tx = unsigned.details();
+        let start = || {
+            let mut handle = coord
+                .blocking_read()
+                .start_signing_tx(
+                    access_structure_ref,
+                    &unsigned,
+                    &w.super_wallet,
+                    vec![device_id],
+                )
+                .unwrap();
+            handle.cancel();
+            handle.session_id()
+        };
+        let cancelled = start();
+        let signed = start();
+        device.sign(&coord.blocking_read(), signed);
+        assert!(coord
+            .blocking_read()
+            .0
+            .inner()
+            .finished_signing_sessions()
+            .contains_key(&signed));
+
+        coord
+            .blocking_read()
+            .forget_finished_sign_session(signed, &w.super_wallet, master_appkey)
+            .unwrap();
+        assert!(!coord
+            .blocking_read()
+            .0
+            .inner()
+            .finished_signing_sessions()
+            .contains_key(&signed));
+        coord
+            .blocking_read()
+            .cancel_send(cancelled, &w.super_wallet, master_appkey)
+            .unwrap();
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(tx.txid.clone())).as_deref(),
+            Some("Rent")
+        );
+        let change = format!("{}:{}", tx.txid, change_vout(&tx));
+        assert_eq!(
+            label(&w, LabelRefFfi::Output(change)).as_deref(),
+            Some("Rent")
+        );
+    }
+
+    /// A finished session is forgotten only for the wallet it signed for, since another wallet
+    /// couldn't record the send. The session stays.
+    #[test]
+    fn a_signed_session_isnt_forgotten_for_another_wallet() {
+        let (signer, mut device) = TestSigner::with_device(NETWORK, 1);
+        let TestSigner {
+            coordinator,
+            access_structure_ref,
+            master_appkey,
+            device_id,
+        } = signer;
+        let w = TestWallet::with_key(master_appkey);
+        w.fund(3, 100_000);
+        let coord = RustAutoOpaque::new(coordinator);
+        let unsigned = w
+            .super_wallet
+            .commit_send(coord.clone(), &plan(&w), "Rent".into())
+            .unwrap();
+        let mut handle = coord
+            .blocking_read()
+            .start_signing_tx(
+                access_structure_ref,
+                &unsigned,
+                &w.super_wallet,
+                vec![device_id],
+            )
+            .unwrap();
+        handle.cancel();
+        let signed = handle.session_id();
+        device.sign(&coord.blocking_read(), signed);
+
+        let other = TestWallet::new();
+        assert!(coord
+            .blocking_read()
+            .forget_finished_sign_session(signed, &other.super_wallet, other.master_appkey)
+            .is_err());
+        assert!(coord
+            .blocking_read()
+            .0
+            .inner()
+            .finished_signing_sessions()
+            .contains_key(&signed));
+    }
+
+    /// Recording a signed send keeps the coordinator held from finding the send until the record
+    /// is written. Deleting a wallet deletes its key, which needs the coordinator, before it
+    /// forgets the wallet's records, so a deletion can't land in between and leave the record
+    /// behind.
+    #[test]
+    fn forgetting_a_signed_session_holds_the_coordinator_until_the_record_lands() {
+        use std::time::{Duration, Instant};
+        let (signer, mut device) = TestSigner::with_device(NETWORK, 1);
+        let TestSigner {
+            coordinator,
+            access_structure_ref,
+            master_appkey,
+            device_id,
+        } = signer;
+        let w = TestWallet::with_key(master_appkey);
+        w.fund(3, 100_000);
+        let coord = RustAutoOpaque::new(coordinator);
+        let unsigned = w
+            .super_wallet
+            .commit_send(coord.clone(), &plan(&w), "Rent".into())
+            .unwrap();
+        let mut handle = coord
+            .blocking_read()
+            .start_signing_tx(
+                access_structure_ref,
+                &unsigned,
+                &w.super_wallet,
+                vec![device_id],
+            )
+            .unwrap();
+        handle.cancel();
+        let signed = handle.session_id();
+        let guard = coord.blocking_read();
+        let coord: &Coordinator = &guard;
+        device.sign(coord, signed);
+
+        let wallet = w.super_wallet.inner.lock().unwrap();
+        let held_throughout = std::thread::scope(|s| {
+            let forget = s.spawn(|| {
+                coord.forget_finished_sign_session(signed, &w.super_wallet, master_appkey)
+            });
+            let held = || coord.0.coordinator.try_lock().is_err();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !held() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The forget now waits for the wallet this thread holds.
+            let held_throughout = (0..10).all(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                held()
+            });
+            drop(wallet);
+            forget.join().unwrap().unwrap();
+            held_throughout
+        });
+        assert!(
+            held_throughout,
+            "let go of the coordinator before recording the send"
+        );
+    }
+
     /// A start that fails beside a session already signing the same send leaves the send's labels
     /// alone: the live session can still sign the send and broadcast it.
     #[test]
