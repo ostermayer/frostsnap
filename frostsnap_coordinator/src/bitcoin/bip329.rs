@@ -19,7 +19,9 @@
 //! its addresses.
 //!
 //! A label equal to the one its record inherits once the file lands is not stored, so the record
-//! keeps inheriting, and an export imported again changes no label.
+//! keeps inheriting, and an export imported again changes no label. A coin is compared with its
+//! address's label alone. A send's change keeps its own copy of the send's label, so relabelling
+//! the send later leaves the change alone.
 
 use super::{
     coins::FrozenCoinsMutation,
@@ -491,6 +493,7 @@ pub fn import_labels(
     let targets = label_targets(
         wallet,
         key,
+        &unbroadcast,
         labels.into_iter().map(|(r, (label, _))| (r, label)),
     );
     let mut changes = vec![];
@@ -693,12 +696,64 @@ fn reveal_end(
     last.saturating_add(REVEAL_LOOKAHEADS * wallet.lookahead())
 }
 
-/// Whether `outpoint` is a coin the wallet received at a receive address, not change.
-fn received(wallet: &CoordSuperWallet, key: MasterAppkey, outpoint: OutPoint) -> bool {
-    wallet
+/// Whether `outpoint` may be the change of one of the wallet's sends: on a change address, and
+/// paid by a send being signed or by a transaction the wallet doesn't know to be paid from
+/// elsewhere. Signing gave the change a label of its own, which stays its own even when its
+/// address gets the same label later.
+fn sends_change(
+    wallet: &CoordSuperWallet,
+    key: MasterAppkey,
+    unbroadcast: &HashMap<Txid, &bitcoin::Transaction>,
+    outpoint: OutPoint,
+) -> bool {
+    let on_change = wallet
         .get_txout(outpoint)
         .and_then(|txout| wallet.spk_path(key, txout.script_pubkey))
-        .is_some_and(|path| path.account_keychain == BitcoinAccountKeychain::external())
+        .is_some_and(|path| path.account_keychain == BitcoinAccountKeychain::internal());
+    on_change && may_be_send(wallet, key, unbroadcast, outpoint.txid)
+}
+
+/// Whether `txid` may be a send of the wallet: one being signed, or one the wallet doesn't know
+/// to be paid from elsewhere, even one it knows only by an output a later spend brought along. A
+/// send never inherits a label, and an import never clears its label.
+fn may_be_send(
+    wallet: &CoordSuperWallet,
+    key: MasterAppkey,
+    unbroadcast: &HashMap<Txid, &bitcoin::Transaction>,
+    txid: Txid,
+) -> bool {
+    unbroadcast.contains_key(&txid) || !paid_from_elsewhere(wallet, key, txid)
+}
+
+/// Whether the wallet knows `txid` spends no coin of its own: it's a coinbase, or the wallet
+/// knows the output each input spends and none is the wallet's. A sync fetches the outputs a
+/// payment spends, so a payment from someone else shows as one. A send whose inputs the wallet
+/// hasn't synced yet doesn't.
+fn paid_from_elsewhere(wallet: &CoordSuperWallet, key: MasterAppkey, txid: Txid) -> bool {
+    wallet.get_tx(txid).is_some_and(|tx| {
+        tx.is_coinbase()
+            || tx.input.iter().all(|txin| {
+                wallet
+                    .get_txout(txin.previous_output)
+                    .is_some_and(|spent| wallet.spk_path(key, spent.script_pubkey).is_none())
+            })
+    })
+}
+
+/// The label of the wallet's address `outpoint` pays, read through `label_of`. A coin inherits
+/// its address's label before any other, so a file's label equal to the address's adds nothing.
+/// The label of the coin's transaction is left out. Read from the wallet's view alone, the way the coin inherits and exports its
+/// label, so a coin of a send no sync has seen keeps a copy.
+fn address_label(
+    wallet: &CoordSuperWallet,
+    key: MasterAppkey,
+    outpoint: OutPoint,
+    label_of: impl Fn(&LabelRef) -> Option<String>,
+) -> Option<String> {
+    let txout = wallet.get_txout(outpoint)?;
+    wallet.spk_path(key, txout.script_pubkey.clone())?;
+    let address = bitcoin::Address::from_script(&txout.script_pubkey, wallet.network).ok()?;
+    label_of(&LabelRef::Addr(address.to_string()))
 }
 
 /// `address` on `network`, if it is one.
@@ -829,25 +884,25 @@ fn clears_a_send(
         return false;
     };
     // A send being signed is a send of this wallet whatever the wallet's view holds, since a
-    // PSBT brings the prevouts of the coins it spends with it.
-    let send = unbroadcast.contains_key(txid)
-        || wallet
-            .get_tx(*txid)
-            .is_some_and(|tx| wallet.is_send(key, &tx));
+    // PSBT brings the prevouts of the coins it spends with it. A transaction in the wallet's view
+    // counts as a send unless the wallet knows it was paid from elsewhere, since a send whose
+    // inputs haven't synced yet looks like a payment to the wallet.
+    let send = may_be_send(wallet, key, unbroadcast, *txid);
     target.is_none() && send && wallet.label(key, r).is_some()
 }
 
 impl OurOrigins {}
 
-/// The label each of `file`'s records keeps once the file lands. A received payment's or
-/// received coin's label equal to the one it inherits from its address is not kept, so the record
-/// keeps inheriting, unless the record has that label of its own already. A send's change always
+/// The label each of `file`'s records keeps once the file lands. A received payment's or a
+/// coin's label equal to the one it inherits from its address is not kept, so the record keeps
+/// inheriting, unless the record has that label of its own already. A send's change always
 /// keeps a label of its own, so relabelling the send later still leaves the change alone. What a record
 /// inherits is read with the file's own labels in place, so addresses go first, then
 /// transactions, then coins, each inheriting from the ones before.
 fn label_targets(
     wallet: &CoordSuperWallet,
     key: MasterAppkey,
+    unbroadcast: &HashMap<Txid, &bitcoin::Transaction>,
     file: impl Iterator<Item = (LabelRef, Option<String>)>,
 ) -> BTreeMap<LabelRef, Option<String>> {
     let mut file = file.collect::<Vec<_>>();
@@ -863,9 +918,12 @@ fn label_targets(
             None => wallet.label(key, r).map(str::to_owned),
         };
         let inherited = match &r {
-            LabelRef::Tx(txid) => wallet.inherited_tx_label(key, *txid, label_of),
-            LabelRef::Output(outpoint) if received(wallet, key, *outpoint) => {
-                wallet.inherited_output_label(key, *outpoint, label_of)
+            LabelRef::Tx(txid) if !may_be_send(wallet, key, unbroadcast, *txid) => {
+                wallet.inherited_tx_label(key, *txid, label_of)
+            }
+            LabelRef::Tx(_) => None,
+            LabelRef::Output(outpoint) if !sends_change(wallet, key, unbroadcast, *outpoint) => {
+                address_label(wallet, key, *outpoint, label_of)
             }
             LabelRef::Output(_) | LabelRef::Addr(_) => None,
         };
@@ -1520,7 +1578,8 @@ mod test {
         );
     }
 
-    /// A label that is present but empty is a label of nothing: the stored one is cleared.
+    /// A label that is present but empty is a label of nothing: the stored one is cleared, here on
+    /// a coinbase, which spends no coin of the wallet.
     #[test]
     fn an_empty_label_clears_the_stored_label() {
         let mut w = wallet();
@@ -1532,6 +1591,26 @@ mod test {
         .unwrap();
         assert_eq!(summary.labels_set, 1);
         assert_eq!(label(&w.f, LabelRef::Tx(w.plain.txid)), None);
+    }
+
+    /// A transaction whose inputs the wallet hasn't synced may be a send, whose label signing
+    /// required, so an empty label in a file leaves the label alone.
+    #[test]
+    fn an_import_never_clears_the_label_of_a_send_with_unsynced_inputs() {
+        let mut w = wallet();
+        let send =
+            w.f.pay_from_unsynced_input(BitcoinAccountKeychain::internal(), 3, 40_000, 104);
+        set(&mut w.f, LabelRef::Tx(send.txid), "Rent");
+        let summary = import(
+            &mut w.f,
+            &lines(&[json!({"type": "tx", "ref": send.txid.to_string(), "label": ""})]),
+        )
+        .unwrap();
+        assert_eq!(summary.kept_send_labels, 1);
+        assert_eq!(
+            label(&w.f, LabelRef::Tx(send.txid)).as_deref(),
+            Some("Rent")
+        );
     }
 
     #[test]
@@ -2760,6 +2839,142 @@ mod test {
             f.wallet.output_label(f.master_appkey, change).as_deref(),
             Some("Rent")
         );
+    }
+
+    /// Someone else's payment to a change address the user handed out is a received coin, not a
+    /// send's change. Restoring its address's label from an export leaves the coin inheriting the
+    /// label, so relabelling the address later renames the coin with its payment.
+    #[test]
+    fn a_payment_to_a_handed_out_change_address_keeps_inheriting_its_label() {
+        type Pay = fn(&mut Fixture, BitcoinAccountKeychain, u32, u64, u32) -> OutPoint;
+        let payments: [Pay; 2] = [Fixture::pay_from_elsewhere, Fixture::fund_keychain];
+        for pay in payments {
+            let mut f = Fixture::new();
+            let key = f.master_appkey;
+            let coin = pay(&mut f, BitcoinAccountKeychain::internal(), 0, 50_000, 100);
+            let address = address_of(&f, coin);
+            set(&mut f, LabelRef::Addr(address.clone()), "Bob's refund");
+            let exported = export(&mut f);
+            f.wallet
+                .apply_label_mutations(vec![LabelsMutation::ForgetWallet { key }])
+                .unwrap();
+
+            import(&mut f, &exported).unwrap();
+            assert_eq!(label(&f, LabelRef::Output(coin)), None);
+            set(&mut f, LabelRef::Addr(address), "Bob's payments");
+            assert_eq!(
+                f.wallet.output_label(key, coin).as_deref(),
+                Some("Bob's payments")
+            );
+            assert_eq!(
+                f.wallet.tx_label(key, coin.txid).as_deref(),
+                Some("Bob's payments")
+            );
+        }
+    }
+
+    /// A coin at a change address without a label keeps its own copy of its transaction's
+    /// label, even when the wallet hasn't synced the coins the transaction spends, as for a send
+    /// broadcast before a sync saw its inputs. Relabelling the send later leaves the coin alone.
+    #[test]
+    fn change_keeps_its_label_whatever_the_wallet_knows_of_its_inputs() {
+        let mut f = Fixture::new();
+        let key = f.master_appkey;
+        let change = f.pay_from_unsynced_input(BitcoinAccountKeychain::internal(), 0, 50_000, 100);
+        set(&mut f, LabelRef::Tx(change.txid), "Rent");
+        set(&mut f, LabelRef::Output(change), "Rent");
+        let exported = export(&mut f);
+        f.wallet
+            .apply_label_mutations(vec![LabelsMutation::ForgetWallet { key }])
+            .unwrap();
+
+        import(&mut f, &exported).unwrap();
+        set(&mut f, LabelRef::Tx(change.txid), "Rent corrected");
+        assert_eq!(f.wallet.output_label(key, change).as_deref(), Some("Rent"));
+    }
+
+    /// A send whose inputs the wallet hasn't synced may be a send, so its change keeps the label
+    /// the file gives the change, even when the file labels the change's address the same.
+    /// Renaming the address later leaves the change alone.
+    #[test]
+    fn change_of_a_send_with_unsynced_inputs_keeps_the_files_label() {
+        let mut f = Fixture::new();
+        let key = f.master_appkey;
+        let change = f.pay_from_unsynced_input(BitcoinAccountKeychain::internal(), 0, 50_000, 100);
+        let address = address_of(&f, change);
+        set(&mut f, LabelRef::Output(change), "Other");
+        let text = lines(&[
+            json!({"type": "addr", "ref": address, "label": "Rent"}),
+            json!({"type": "output", "ref": change.to_string(), "label": "Rent"}),
+        ]);
+
+        import(&mut f, &text).unwrap();
+        assert_eq!(label(&f, LabelRef::Output(change)).as_deref(), Some("Rent"));
+        set(&mut f, LabelRef::Addr(address), "Bob's refund");
+        assert_eq!(f.wallet.output_label(key, change).as_deref(), Some("Rent"));
+    }
+
+    /// A sync can bring a change coin only as the output a later spend spends, before the send
+    /// that paid the coin. The coin may be a send's change, so it keeps the file's label even
+    /// when the file labels its address the same.
+    #[test]
+    fn change_known_only_by_its_spend_keeps_the_files_label() {
+        let mut f = Fixture::new();
+        let key = f.master_appkey;
+        let change = f.spend_change_from_an_unseen_send(0, 50_000, 100);
+        let address = address_of(&f, change);
+        let text = lines(&[
+            json!({"type": "addr", "ref": address, "label": "Rent"}),
+            json!({"type": "output", "ref": change.to_string(), "label": "Rent"}),
+        ]);
+
+        import(&mut f, &text).unwrap();
+        assert_eq!(label(&f, LabelRef::Output(change)).as_deref(), Some("Rent"));
+        set(&mut f, LabelRef::Addr(address), "Bob's refund");
+        assert_eq!(f.wallet.output_label(key, change).as_deref(), Some("Rent"));
+    }
+
+    /// A transaction whose inputs the wallet hasn't synced may be a send, which never inherits a
+    /// label, so a file's label for the transaction lands as its own even when the address it
+    /// pays has the same label.
+    #[test]
+    fn a_send_with_unsynced_inputs_takes_the_files_label_as_its_own() {
+        let mut f = Fixture::new();
+        let key = f.master_appkey;
+        let change = f.pay_from_unsynced_input(BitcoinAccountKeychain::internal(), 0, 50_000, 100);
+        let address = address_of(&f, change);
+        set(&mut f, LabelRef::Tx(change.txid), "Old");
+        let text = lines(&[
+            json!({"type": "addr", "ref": address, "label": "Rent"}),
+            json!({"type": "tx", "ref": change.txid.to_string(), "label": "Rent"}),
+        ]);
+
+        let summary = import(&mut f, &text).unwrap();
+        assert_eq!(summary.kept_send_labels, 0);
+        assert_eq!(
+            label(&f, LabelRef::Tx(change.txid)).as_deref(),
+            Some("Rent")
+        );
+        assert_eq!(f.wallet.tx_label(key, change.txid).as_deref(), Some("Rent"));
+    }
+
+    /// A send's change keeps its own label through a restore, even when its address got the same
+    /// label after the send. Relabelling the address later leaves the change alone.
+    #[test]
+    fn a_sends_change_keeps_its_label_when_its_address_has_the_same() {
+        let (mut f, [_, _, change]) = sparrow_wallet();
+        let key = f.master_appkey;
+        let address = address_of(&f, change);
+        set(&mut f, LabelRef::Output(change), "Rent");
+        set(&mut f, LabelRef::Addr(address.clone()), "Rent");
+        let exported = export(&mut f);
+        f.wallet
+            .apply_label_mutations(vec![LabelsMutation::ForgetWallet { key }])
+            .unwrap();
+
+        import(&mut f, &exported).unwrap();
+        set(&mut f, LabelRef::Addr(address), "Bob's refund");
+        assert_eq!(f.wallet.output_label(key, change).as_deref(), Some("Rent"));
     }
 
     /// A send being signed is a send whether or not the wallet's own view holds the coins it

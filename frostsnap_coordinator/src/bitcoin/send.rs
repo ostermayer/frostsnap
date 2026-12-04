@@ -1087,6 +1087,114 @@ pub(crate) mod test {
             height: u32,
             last_active_indices: Vec<((MasterAppkey, BitcoinAccountKeychain), u32)>,
         ) -> bitcoin::Txid {
+            self.deliver_spending(tx, vec![], height, last_active_indices)
+        }
+
+        /// Deliver a confirmed payment from someone else to `account_keychain`'s `index`, the way
+        /// a sync delivers one: with the output its input spends, which a sync fetches too, so
+        /// the wallet knows the payment spends none of its coins.
+        pub(crate) fn pay_from_elsewhere(
+            &mut self,
+            account_keychain: BitcoinAccountKeychain,
+            index: u32,
+            value: u64,
+            height: u32,
+        ) -> OutPoint {
+            self.pay_spending_unknown(account_keychain, index, value, height, true)
+        }
+
+        /// Deliver a confirmed transaction paying `account_keychain`'s `index` that spends an
+        /// output the wallet hasn't seen, such as a send broadcast before a sync fetched the
+        /// coins it spends.
+        pub(crate) fn pay_from_unsynced_input(
+            &mut self,
+            account_keychain: BitcoinAccountKeychain,
+            index: u32,
+            value: u64,
+            height: u32,
+        ) -> OutPoint {
+            self.pay_spending_unknown(account_keychain, index, value, height, false)
+        }
+
+        /// Deliver a spend of change coin `index` paid by a send the wallet hasn't seen, the way a
+        /// sync can deliver a later spend before the send that paid the coin: the coin arrives
+        /// only as the output the spend spends. Returns the coin.
+        pub(crate) fn spend_change_from_an_unseen_send(
+            &mut self,
+            index: u32,
+            value: u64,
+            height: u32,
+        ) -> OutPoint {
+            let path = BitcoinBip32Path {
+                account_keychain: BitcoinAccountKeychain::internal(),
+                index: NormalIndex::new(index).expect("fixture index is a literal below 2^31"),
+            };
+            let coin = OutPoint::new(bitcoin::Txid::from_byte_array([0xcc; 32]), 0);
+            let coin_txout = TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: crate::bitcoin::peek_spk(self.master_appkey, path),
+            };
+            let spend = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: coin,
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(value - 1_000),
+                    script_pubkey: self.recipient.script_pubkey(),
+                }],
+            };
+            let key = (self.master_appkey, BitcoinAccountKeychain::internal());
+            self.deliver_spending(spend, vec![(coin, coin_txout)], height, vec![(key, index)]);
+            coin
+        }
+
+        fn pay_spending_unknown(
+            &mut self,
+            account_keychain: BitcoinAccountKeychain,
+            index: u32,
+            value: u64,
+            height: u32,
+            deliver_spent: bool,
+        ) -> OutPoint {
+            let spent = OutPoint::new(bitcoin::Txid::from_byte_array([height as u8; 32]), index);
+            let spent_txout = TxOut {
+                value: Amount::from_sat(value + 1_000),
+                script_pubkey: self.recipient.script_pubkey(),
+            };
+            let path = BitcoinBip32Path {
+                account_keychain,
+                index: NormalIndex::new(index).expect("fixture index is a literal below 2^31"),
+            };
+            let tx = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: spent,
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey: crate::bitcoin::peek_spk(self.master_appkey, path),
+                }],
+            };
+            let key = (self.master_appkey, account_keychain);
+            let spent = deliver_spent.then_some((spent, spent_txout));
+            let txid =
+                self.deliver_spending(tx, spent.into_iter().collect(), height, vec![(key, index)]);
+            OutPoint { txid, vout: 0 }
+        }
+
+        /// [`Self::deliver`], with the outputs `tx` spends, as a sync fetches them.
+        fn deliver_spending(
+            &mut self,
+            tx: bitcoin::Transaction,
+            spent: Vec<(OutPoint, TxOut)>,
+            height: u32,
+            last_active_indices: Vec<((MasterAppkey, BitcoinAccountKeychain), u32)>,
+        ) -> bitcoin::Txid {
             let block = BlockId {
                 height,
                 hash: BlockHash::from_byte_array([height as u8; 32]),
@@ -1094,6 +1202,7 @@ pub(crate) mod test {
             self.add_block(block);
             let mut tx_update = TxUpdate::default();
             tx_update.txs = vec![Arc::new(tx.clone())];
+            tx_update.txouts = spent.into_iter().collect();
             tx_update.anchors = [(
                 ConfirmationBlockTime {
                     block_id: block,
