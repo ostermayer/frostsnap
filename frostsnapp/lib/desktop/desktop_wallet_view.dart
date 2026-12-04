@@ -295,7 +295,7 @@ class _WalletTxTable extends StatelessWidget {
           (tx, unbroadcast.activeSession?.state()),
       ],
       history: txState.txs,
-      balance: txState.balance,
+      total: txState.totalBelowZero ?? txState.balance,
     );
 
     void open(TxTableRow row) {

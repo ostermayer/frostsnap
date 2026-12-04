@@ -412,11 +412,15 @@ pub struct _ConfirmationTime {
 
 impl From<Vec<WalletTransaction>> for TxState {
     fn from(txs: Vec<WalletTransaction>) -> Self {
-        let txs = txs
-            .into_iter()
+        txs.into_iter()
             .map(From::from)
-            .collect::<Vec<Transaction>>();
+            .collect::<Vec<Transaction>>()
+            .into()
+    }
+}
 
+impl From<Vec<Transaction>> for TxState {
+    fn from(txs: Vec<Transaction>) -> Self {
         let mut balance = 0_i64;
         let mut untrusted_pending_balance = 0_i64;
 
@@ -440,6 +444,7 @@ impl From<Vec<WalletTransaction>> for TxState {
 
         // Workaround as we are too lazy to exclude spends from unconfirmed as
         // `untrusted_pending_balance`.
+        let total_below_zero = (balance < 0).then_some(balance);
         if balance < 0 {
             untrusted_pending_balance += balance;
             balance = 0;
@@ -448,6 +453,7 @@ impl From<Vec<WalletTransaction>> for TxState {
         Self {
             balance,
             untrusted_pending_balance,
+            total_below_zero,
             txs,
         }
     }
@@ -1211,5 +1217,26 @@ mod test {
         assert!(tx_spending(coin(&theirs), &ours, false).is_untrusted_pending());
         assert!(!tx_spending(coin(&ours), &ours, false).is_untrusted_pending());
         assert!(!tx_spending(coin(&theirs), &ours, true).is_untrusted_pending());
+    }
+
+    #[test]
+    fn a_total_below_zero_comes_with_the_zero_balance() {
+        let ours = ScriptBuf::from_bytes(vec![0x51]);
+        let theirs = ScriptBuf::from_bytes(vec![0x52]);
+        let coin = |spk: &ScriptBuf, sats| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: spk.clone(),
+        };
+        let deposit = || tx_spending(coin(&theirs, 2_000), &ours, true);
+        // Spends 5,000 of ours that no counted transaction brought in yet.
+        let send = tx_spending(coin(&ours, 5_000), &ours, false);
+
+        let state = TxState::from(vec![send, deposit()]);
+        assert_eq!(state.balance, 0);
+        assert_eq!(state.total_below_zero, Some(-3_000));
+
+        let state = TxState::from(vec![deposit()]);
+        assert_eq!(state.balance, 1_000);
+        assert_eq!(state.total_below_zero, None);
     }
 }

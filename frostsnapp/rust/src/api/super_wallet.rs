@@ -33,6 +33,10 @@ pub struct TxState {
     pub txs: Vec<Transaction>,
     pub balance: i64,
     pub untrusted_pending_balance: i64,
+    /// The total of the transactions in `balance` when that total is below zero and `balance`
+    /// shows zero. A send that spends incoming coins before they confirm takes it there, since
+    /// the send counts and those coins don't. `None` when the total is `balance`.
+    pub total_below_zero: Option<i64>,
 }
 
 #[frb(external)]

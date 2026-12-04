@@ -9,17 +9,16 @@ import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 
-/// The wallet balance after each transaction, newest first, so the newest
-/// counted row shows [currentBalance] — the balance in the header.
+/// The wallet balance after each transaction, newest first, counted down
+/// from [total]. That is the balance in the header, or
+/// TxState.totalBelowZero where the header shows a total below zero as zero.
 ///
 /// A transaction outside that balance (unconfirmed, spending none of our
 /// coins) has no balance of its own, nor does anything older than a
-/// transaction whose effect on the balance is unknown.
-List<int?> runningBalances(
-  List<Transaction> txsNewestFirst,
-  int currentBalance,
-) {
-  final balances = RunningBalances(txsNewestFirst, currentBalance);
+/// transaction whose effect on the balance is unknown. Where the running
+/// total is below zero, the row shows no balance.
+List<int?> runningBalances(List<Transaction> txsNewestFirst, int total) {
+  final balances = RunningBalances(txsNewestFirst, total);
   return [for (var i = 0; i < txsNewestFirst.length; i++) balances[i]];
 }
 
@@ -30,8 +29,7 @@ class RunningBalances {
   final _balances = <int?>[];
   int? _running;
 
-  RunningBalances(this._txs, int currentBalance)
-    : _running = currentBalance == 0 ? _countedTotal(_txs) : currentBalance;
+  RunningBalances(this._txs, int total) : _running = total;
 
   int? operator [](int index) {
     while (_balances.length <= index) {
@@ -60,11 +58,9 @@ class TxRows extends ListBase<TxTableRow> {
   final RunningBalances _balances;
   final _rows = <int, TxTableRow>{};
 
-  TxRows({
-    required this.unbroadcast,
-    required this.history,
-    required int balance,
-  }) : _balances = RunningBalances(history, balance);
+  /// [total] is what [runningBalances] starts from.
+  TxRows({required this.unbroadcast, required this.history, required int total})
+    : _balances = RunningBalances(history, total);
 
   @override
   int get length => unbroadcast.length + history.length;
@@ -85,23 +81,6 @@ class TxRows extends ListBase<TxTableRow> {
   @override
   void operator []=(int index, TxTableRow value) =>
       throw UnsupportedError('TxRows is read-only');
-}
-
-/// The sum of the transactions in the balance, or `null` if any effect is
-/// unknown.
-///
-/// [TxState] shows a total below zero as a zero balance. That happens when
-/// a send spends incoming coins before they confirm: the send counts and
-/// the coins don't. Rows older than that send need the real total.
-int? _countedTotal(List<Transaction> txs) {
-  var total = 0;
-  for (final tx in txs) {
-    if (tx.isUntrustedPending()) continue;
-    final delta = tx.balanceDelta();
-    if (delta == null) return null;
-    total += delta;
-  }
-  return total;
 }
 
 /// Relative for the last day, where "3 hours ago" reads faster than a time;

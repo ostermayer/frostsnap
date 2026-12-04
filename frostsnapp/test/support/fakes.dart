@@ -83,6 +83,43 @@ class FakeTx implements Transaction {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// Counts how often the table reads it, each read a call into Rust in the app.
+class CountingTx extends FakeTx {
+  var reads = 0;
+
+  CountingTx(super.txid, {required super.delta});
+
+  @override
+  int get confirmations {
+    reads++;
+    return super.confirmations;
+  }
+
+  @override
+  bool isUntrustedPending() {
+    reads++;
+    return super.isUntrustedPending();
+  }
+
+  @override
+  int? balanceDelta() {
+    reads++;
+    return super.balanceDelta();
+  }
+
+  @override
+  int? timestamp() {
+    reads++;
+    return super.timestamp();
+  }
+
+  @override
+  List<TxOutInfo> recipients() {
+    reads++;
+    return super.recipients();
+  }
+}
+
 class FakeKey implements FrostKey {
   final String name;
 

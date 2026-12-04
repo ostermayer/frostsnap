@@ -8,7 +8,6 @@ import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
-import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/lib.dart';
@@ -70,16 +69,23 @@ void main() {
   });
 
   test('a send of unconfirmed incoming coins keeps older balances right', () {
-    // TxState reports this wallet's balance as 0: the send counts, the
-    // incoming coins it spends don't, and the total below zero shows as 0.
+    // The send counts and the incoming coins it spends don't, so the total
+    // is -70000. TxState shows a balance of 0 and keeps the total beside it.
     final txs = [
       FakeTx('send', delta: -80000, confirmations: 0),
       FakeTx('incoming', delta: 100000, confirmations: 0, untrusted: true),
       FakeTx('deposit', delta: 10000),
     ];
-    expect(runningBalances(txs, 0), [null, null, 10000]);
-    // An unknown effect leaves nothing to count from.
-    expect(runningBalances([FakeTx('send', delta: null)], 0), [null]);
+    expect(runningBalances(txs, -70000), [null, null, 10000]);
+  });
+
+  test('a zero total stops only where a transaction has an unknown effect', () {
+    final txs = [
+      FakeTx('c', delta: -300),
+      FakeTx('b', delta: null),
+      FakeTx('a', delta: 500),
+    ];
+    expect(runningBalances(txs, 0), [0, 300, null]);
   });
 
   testWidgets('pending and unbroadcast rows', (tester) async {
@@ -628,27 +634,32 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('a long history builds only the rows on screen', (tester) async {
-    await setWindow(tester, const Size(1280, 800));
-    final history = [
-      for (var i = 0; i < 2000; i++)
-        _CountingTx('tx$i', delta: i.isEven ? 5 : -3),
-    ];
-    await tester.pumpWidget(
-      app(
-        TxTable(
-          rows: TxRows(unbroadcast: const [], history: history, balance: 1000),
-          onOpen: (_) {},
-          onCopyTxid: (_) {},
-          onExplore: (_) {},
+  // A drained wallet's total is 0, and a send of unconfirmed incoming coins
+  // takes the total below zero.
+  for (final total in [1000, 0, -70000]) {
+    testWidgets('a long history at a total of $total reads only the rows on '
+        'screen', (tester) async {
+      await setWindow(tester, const Size(1280, 800));
+      final history = [
+        for (var i = 0; i < 2000; i++)
+          CountingTx('tx$i', delta: i.isEven ? 5 : -3),
+      ];
+      await tester.pumpWidget(
+        app(
+          TxTable(
+            rows: TxRows(unbroadcast: const [], history: history, total: total),
+            onOpen: (_) {},
+            onCopyTxid: (_) {},
+            onExplore: (_) {},
+          ),
         ),
-      ),
-    );
+      );
 
-    // Each read is a call into Rust in the app. 800 px shows about 18 rows.
-    final read = history.where((tx) => tx.reads > 0).length;
-    expect(read, lessThan(60));
-  });
+      // Each read is a call into Rust in the app. 800 px shows about 18 rows.
+      final read = history.where((tx) => tx.reads > 0).length;
+      expect(read, lessThan(60));
+    });
+  }
 
   testWidgets('amounts keep every digit at large text in a narrow window', (
     tester,
@@ -788,29 +799,4 @@ void main() {
     // Back on the table, the menu is gone rather than left behind.
     expect(find.text('Copy transaction ID'), findsNothing);
   });
-}
-
-/// Counts how often the table reads it, each read a call into Rust in the app.
-class _CountingTx extends FakeTx {
-  var reads = 0;
-
-  _CountingTx(super.txid, {required super.delta});
-
-  @override
-  int? balanceDelta() {
-    reads++;
-    return super.balanceDelta();
-  }
-
-  @override
-  int? timestamp() {
-    reads++;
-    return super.timestamp();
-  }
-
-  @override
-  List<TxOutInfo> recipients() {
-    reads++;
-    return super.recipients();
-  }
 }
