@@ -10,6 +10,7 @@ mod handler_state;
 pub mod labels;
 pub mod outgoing;
 pub mod psbt;
+pub mod public_servers;
 pub mod send;
 pub mod status_tracker;
 pub mod tofu;

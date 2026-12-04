@@ -412,6 +412,24 @@ impl ElectrumSettings {
     }
 }
 
+pub struct PublicElectrumServer {
+    /// Who runs the server, as the user would know them.
+    pub name: String,
+    pub url: String,
+}
+
+/// The public Electrum servers the app offers for `network`, from a list fixed in the app.
+#[frb(sync)]
+pub fn public_electrum_servers(network: BitcoinNetwork) -> Vec<PublicElectrumServer> {
+    frostsnap_coordinator::bitcoin::public_servers::public_electrum_servers(network)
+        .iter()
+        .map(|server| PublicElectrumServer {
+            name: server.operator.to_string(),
+            url: server.url.to_string(),
+        })
+        .collect()
+}
+
 #[frb(mirror(ChainStatus))]
 pub struct _ChainStatus {
     pub primary_url: String,
