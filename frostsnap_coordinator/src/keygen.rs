@@ -15,6 +15,7 @@ pub struct KeyGen {
     state: KeyGenState,
     keygen_messages: Vec<CoordinatorSendMessage>,
     send_cancel_to_all: bool,
+    abandoned: bool,
 }
 
 impl KeyGen {
@@ -35,6 +36,7 @@ impl KeyGen {
             },
             keygen_messages: vec![],
             send_cancel_to_all: false,
+            abandoned: false,
         };
 
         if !currently_connected.is_superset(&begin_keygen.devices()) {
@@ -72,6 +74,13 @@ impl KeyGen {
         self.emit_state()
     }
 
+    /// Ends a keygen that won't be finalized. The caller cancels it on its own devices, so it
+    /// ends without a Cancel to every device.
+    pub fn abandon(&mut self) {
+        self.abandoned = true;
+        self.keygen_messages.clear();
+    }
+
     pub fn keygen_id(&self) -> KeygenId {
         self.state.keygen_id
     }
@@ -89,6 +98,10 @@ impl UiProtocol for KeyGen {
     fn is_complete(&self) -> Option<Completion> {
         if self.state.finished.is_some() {
             Some(Completion::Success)
+        } else if self.abandoned {
+            Some(Completion::Abort {
+                send_cancel_to_all_devices: false,
+            })
         } else if self.state.aborted.is_some() {
             Some(Completion::Abort {
                 send_cancel_to_all_devices: true,

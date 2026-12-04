@@ -333,6 +333,28 @@ class WalletCreateController extends ChangeNotifier {
     );
   }
 
+  /// Keygen ended without a wallet: the user said the devices showed another
+  /// code, or finalizing failed. The devices still hold the keygen, and so does
+  /// the coordinator, where a later unplug would abort it and cancel every
+  /// device. So cancel it on its own devices, and show them their names again
+  /// for another try, since the Cancel drops the name each one was previewing.
+  /// Other devices hear nothing. A keygen that did finalize, where only the
+  /// bookkeeping after it failed, has nothing to cancel, and its devices keep
+  /// the names they saved.
+  Future<void> abandonKeygen(KeyGenState keygen) async {
+    final cancelled = await coord.cancelKeygen(keygenId: keygen.keygenId);
+    await _keygenController?.clearAllActionsNeeded();
+    _keygenState = null;
+    if (cancelled) {
+      for (final id in keygen.devices) {
+        if (_deviceSetup.names[id] case final name?) {
+          await coord.updateNamePreview(id: id, name: name);
+        }
+      }
+    }
+    notifyListeners();
+  }
+
   Future<void> resetKeygenState() async {
     await _keygenController?.clearAllActionsNeeded();
     _keygenState = null;
@@ -574,7 +596,10 @@ Future<void> showUnplugDevicesDialog(BuildContext context) async {
 }
 
 class WalletCreatePage extends StatefulWidget {
-  const WalletCreatePage({super.key});
+  const WalletCreatePage({super.key, this.controller});
+
+  /// Drives the page, which then owns it and disposes it. Tests pass one in.
+  final WalletCreateController? controller;
 
   @override
   State<WalletCreatePage> createState() => _WalletCreatePageState();
@@ -587,7 +612,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
   @override
   void initState() {
     super.initState();
-    _controller = WalletCreateController();
+    _controller = widget.controller ?? WalletCreateController();
     _controller.addListener(() => mounted ? setState(() {}) : null);
   }
 
@@ -899,8 +924,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
           );
 
           if (asRef == null) {
-            _controller._keygenState = null;
-            _controller.notifyListeners();
+            await _controller.abandonKeygen(state);
             return;
           }
           _controller._asRef = asRef;
