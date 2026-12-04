@@ -18,6 +18,9 @@ import 'package:frostsnap/src/rust/api/firmware.dart';
 import 'package:frostsnap/src/rust/api/init.dart';
 import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
+import 'package:frostsnap/src/rust/api/send.dart';
+import 'package:frostsnap/src/rust/api/signer_selection.dart';
+import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -26,6 +29,7 @@ import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
 
 import 'fakes.dart';
+import 'send_fakes.dart';
 
 /// One wallet as the home screen sees it, for pumping the real [WalletHome]
 /// without a coordinator. Needs the Rust library for ids and network names.
@@ -79,6 +83,15 @@ class FakeHomeWallet {
 
   /// Receive indices the app asked a device to show.
   final verified = <int>[];
+
+  /// Each send form the app opened, the latest last.
+  final sendForms = <FakeSendForm>[];
+
+  /// The labels each send was committed with.
+  final committedLabels = <String>[];
+
+  /// The devices a send of this wallet signs with.
+  final signers = FakeSignerSelection();
   final List<AddressRow> receiveRows;
   final List<AddressRow> changeRows;
 
@@ -323,6 +336,35 @@ class _FakeSuperWallet implements SuperWallet {
   @override
   int addressScanAhead() => 50;
 
+  @override
+  BuildTxState? buildTx({
+    required Coordinator coord,
+    required MasterAppkey masterAppkey,
+  }) {
+    final form = FakeSendForm();
+    wallet.sendForms.add(form);
+    return form;
+  }
+
+  /// The fake wallet owns [fakeOwnedAddress], and calls it by its name.
+  @override
+  String? ownedAddressLabel({
+    required MasterAppkey masterAppkey,
+    required String addressStr,
+  }) => addressStr == fakeOwnedAddress ? wallet.name : null;
+
+  /// Records the label, then refuses, which ends a send before signing the
+  /// way a coin spent mid-send ends one.
+  @override
+  UnsignedTx commitSend({
+    required Coordinator coord,
+    required SendPlan plan,
+    required String label,
+  }) {
+    wallet.committedLabels.add(label);
+    throw StateError('stop before signing');
+  }
+
   /// Always the bridge's test address, #24: Dart cannot make another.
   @override
   AddressInfo? getAddressInfo({
@@ -404,6 +446,10 @@ class _FakeCoordinator implements Coordinator {
 
   @override
   Future<void> cancelProtocol() async {}
+
+  @override
+  SignerSelection signerSelection({required AccessStructure accessStructure}) =>
+      wallets.first.signers;
 
   @override
   List<UnbroadcastedTx> unbroadcastedTxs({

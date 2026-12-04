@@ -919,17 +919,24 @@ Future<void> showUnbroadcastedTxDetails(
 /// Opens Send, or the outgoing transaction(s) still waiting to be signed or
 /// broadcast, so a second send cannot start over an unfinished one.
 ///
-/// [coins], when given, are the coins the new send spends.
+/// [coins], when given, are the coins the new send spends. [startNewSend],
+/// when given, starts the new send in place of the Send sheet, as the desktop
+/// layout does with its Send pane.
 Future<void> showPickOutgoingTxDialog(
   BuildContext context,
   WalletContext walletCtx, {
   List<OutPoint>? coins,
+  VoidCallback? startNewSend,
 }) async {
   final unbroadcastedTxs = coord.unbroadcastedTxs(
     sWallet: walletCtx.wallet.superWallet,
     masterAppkey: walletCtx.masterAppkey,
   );
 
+  if (unbroadcastedTxs.length == 0 && startNewSend != null) {
+    startNewSend();
+    return;
+  }
   if (unbroadcastedTxs.length == 0) {
     await showBottomSheetOrDialog(
       context,

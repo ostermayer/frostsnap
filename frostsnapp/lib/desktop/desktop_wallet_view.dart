@@ -6,6 +6,7 @@ import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/owned_address.dart';
+import 'package:frostsnap/desktop/send_pane.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -32,8 +33,24 @@ class DesktopWalletView extends StatelessWidget {
     // Absent for a frame or two while a deleted wallet leaves the list.
     final walletCtx = WalletContext.of(context);
     if (walletCtx == null) return const SizedBox();
-    final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
+    final views = HomeContext.of(context)!.walletViews;
+    return ListenableBuilder(
+      listenable: views,
+      builder: (context, _) => switch (views.taskOf(walletCtx.keyId)) {
+        // Keyed by the task, so opening Send again starts a fresh form.
+        final SendTask task => DesktopSendPane(
+          key: ObjectKey(task),
+          walletCtx: walletCtx,
+          task: task,
+          views: views,
+        ),
+        null => _view(context, walletCtx),
+      },
+    );
+  }
 
+  Widget _view(BuildContext context, WalletContext walletCtx) {
+    final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
     return ScrollsWhenShort(
       top: [
         StreamBuilder<int>(
@@ -138,7 +155,7 @@ class _WalletCoinsTable extends StatelessWidget {
           masterAppkey: walletCtx.masterAppkey,
         ),
         tipHeight: walletCtx.superWallet.height(),
-        onSpend: (coins) => showPickOutgoingTxDialog(
+        onSpend: (coins) => openSendPane(
           context,
           walletCtx,
           coins: [for (final coin in coins) coin.outpoint],
