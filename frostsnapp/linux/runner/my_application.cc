@@ -14,6 +14,121 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+// Hands Flutter the files dropped on the window, holding them until Flutter
+// says it's ready. See lib/desktop/desktop_files.dart. A file or link opened
+// with the app arrives as a command-line argument instead.
+typedef struct {
+  FlMethodChannel* channel;
+  gboolean ready;
+  gboolean dragging;
+  GPtrArray* pending;
+} DesktopFiles;
+
+static DesktopFiles desktop_files = {};
+
+static void desktop_files_flush() {
+  if (!desktop_files.ready || desktop_files.pending->len == 0) {
+    return;
+  }
+  g_autoptr(FlValue) items = fl_value_new_list();
+  for (guint i = 0; i < desktop_files.pending->len; i++) {
+    fl_value_append_take(
+        items, fl_value_new_string(static_cast<const gchar*>(
+                   g_ptr_array_index(desktop_files.pending, i))));
+  }
+  g_ptr_array_set_size(desktop_files.pending, 0);
+  fl_method_channel_invoke_method(desktop_files.channel, "open", items,
+                                  nullptr, nullptr, nullptr);
+}
+
+static void desktop_files_say(const gchar* method) {
+  if (desktop_files.ready) {
+    fl_method_channel_invoke_method(desktop_files.channel, method, nullptr,
+                                    nullptr, nullptr, nullptr);
+  }
+}
+
+static void desktop_files_method_call(FlMethodChannel* channel,
+                                      FlMethodCall* call, gpointer user_data) {
+  if (g_strcmp0(fl_method_call_get_name(call), "ready") != 0) {
+    fl_method_call_respond_not_implemented(call, nullptr);
+    return;
+  }
+  desktop_files.ready = TRUE;
+  desktop_files_flush();
+  fl_method_call_respond_success(call, nullptr, nullptr);
+}
+
+static gboolean desktop_files_drag_motion(GtkWidget* widget,
+                                          GdkDragContext* context, gint x,
+                                          gint y, guint time,
+                                          gpointer user_data) {
+  // Only a drag of files gets the hint, not one of text.
+  const gboolean files =
+      gtk_drag_dest_find_target(widget, context, nullptr) != GDK_NONE;
+  if (files && !desktop_files.dragging) {
+    desktop_files.dragging = TRUE;
+    desktop_files_say("dragEntered");
+  }
+  return FALSE;
+}
+
+static void desktop_files_drag_leave(GtkWidget* widget,
+                                     GdkDragContext* context, guint time,
+                                     gpointer user_data) {
+  if (desktop_files.dragging) {
+    desktop_files.dragging = FALSE;
+    desktop_files_say("dragExited");
+  }
+}
+
+static void desktop_files_drag_data_received(GtkWidget* widget,
+                                             GdkDragContext* context, gint x,
+                                             gint y, GtkSelectionData* data,
+                                             guint info, guint time,
+                                             gpointer user_data) {
+  // The drop ends the drag, so the hint goes.
+  desktop_files_drag_leave(widget, context, time, user_data);
+  g_auto(GStrv) uris = gtk_selection_data_get_uris(data);
+  for (gchar** uri = uris; uri != nullptr && *uri != nullptr; uri++) {
+    g_autofree gchar* host = nullptr;
+    gchar* path = g_filename_from_uri(*uri, &host, nullptr);
+    // A file on another host has a path here that names a different file.
+    if (path != nullptr && host != nullptr && g_strcmp0(host, "localhost") != 0) {
+      g_clear_pointer(&path, g_free);
+    }
+    if (path != nullptr) {
+      g_ptr_array_add(desktop_files.pending, path);
+    }
+  }
+  desktop_files_flush();
+}
+
+// The Flutter view takes no drags, so a file dropped anywhere on it comes to
+// the window.
+static void desktop_files_attach(GtkWindow* window, FlView* view) {
+  desktop_files.pending = g_ptr_array_new_with_free_func(g_free);
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  desktop_files.channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "frostsnap/desktop_files", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      desktop_files.channel, desktop_files_method_call, nullptr, nullptr);
+
+  // GTK_DEST_DEFAULT_ALL answers the drag and finishes the drop. These only
+  // tell Flutter.
+  g_signal_connect(window, "drag-motion",
+                   G_CALLBACK(desktop_files_drag_motion), nullptr);
+  g_signal_connect(window, "drag-leave", G_CALLBACK(desktop_files_drag_leave),
+                   nullptr);
+  g_signal_connect(window, "drag-data-received",
+                   G_CALLBACK(desktop_files_drag_data_received), nullptr);
+  static const GtkTargetEntry uri_list = {const_cast<gchar*>("text/uri-list"),
+                                          0, 0};
+  gtk_drag_dest_set(GTK_WIDGET(window), GTK_DEST_DEFAULT_ALL, &uri_list, 1,
+                    GDK_ACTION_COPY);
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -64,6 +179,7 @@ static void my_application_activate(GApplication* application) {
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  desktop_files_attach(window, view);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

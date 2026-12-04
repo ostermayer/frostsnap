@@ -1,6 +1,7 @@
 [Desktop Entry]
 Name=Frostsnap
-Exec=Frostsnap
+Exec=Frostsnap -- %U
 Icon=Frostsnap
 Type=Application
 Categories=Utility;
+MimeType=application/x-psbt;x-scheme-handler/bitcoin;

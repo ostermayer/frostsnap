@@ -13,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/desktop_files.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
@@ -38,6 +39,9 @@ Future<void> main(List<String> args) async {
   // dunno what this is but for some reason it's needed 🤦
   // https://stackoverflow.com/questions/57689492/flutter-unhandled-exception-servicesbinding-defaultbinarymessenger-was-accesse
   WidgetsFlutterBinding.ensureInitialized();
+  // Windows and Linux pass a file or link opened with the app as an argument. macOS hands
+  // those to the app delegate instead, so its arguments are only options.
+  if (Platform.isWindows || Platform.isLinux) launchArguments = args;
 
   // 💡 re-enable if you want to mess around with different fonts
   GoogleFonts.config.allowRuntimeFetching = false;
@@ -64,7 +68,10 @@ Future<void> main(List<String> args) async {
 
   try {
     // Lets `just run-dual` start two instances with separate wallets on one host.
+    // Only before a `--`: what follows is a file or link to open, which may come from a web
+    // page and must never pick the data folder.
     final dataDirArg = args
+        .takeWhile((arg) => arg != '--')
         .where((arg) => arg.startsWith('--data-dir='))
         .firstOrNull;
     final String appDirPath;

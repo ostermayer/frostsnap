@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/address.dart';
 import 'package:frostsnap/backup_workflow.dart';
@@ -361,12 +362,18 @@ Future<void> showWalletMore(BuildContext context, WalletContext walletCtx) {
   );
 }
 
-/// Opens PSBT signing for the wallet.
-Future<void> showLoadPsbt(BuildContext context, WalletContext walletCtx) =>
-    MaybeFullscreenDialog.show(
-      context: context,
-      child: walletCtx.wrap(LoadPsbtPage(wallet: walletCtx.wallet)),
-    );
+/// Opens PSBT signing for the wallet, with [psbtBytes] when the user already gave a PSBT, as a
+/// dropped or opened file.
+Future<void> showLoadPsbt(
+  BuildContext context,
+  WalletContext walletCtx, {
+  Uint8List? psbtBytes,
+}) => MaybeFullscreenDialog.show(
+  context: context,
+  child: walletCtx.wrap(
+    LoadPsbtPage(wallet: walletCtx.wallet, psbtBytes: psbtBytes),
+  ),
+);
 
 void showExportWalletDialog(BuildContext context, String descriptor) async {
   // Light in either appearance: QR codes scan most reliably dark-on-light.

@@ -27,9 +27,14 @@ class _FakePsbt implements Psbt {
 }
 
 class _FakeApi implements RustLibApi {
+  /// The bytes of each PSBT handed to Rust, in order.
+  final parsed = <List<int>>[];
+
   @override
-  Psbt crateApiBitcoinParseImportedPsbt({required List<int> bytes}) =>
-      _FakePsbt();
+  Psbt crateApiBitcoinParseImportedPsbt({required List<int> bytes}) {
+    parsed.add(bytes);
+    return _FakePsbt();
+  }
 
   @override
   KeyId crateApiMasterAppkeyKeyId({required MasterAppkey that}) => _keyId;
@@ -133,9 +138,11 @@ class _FakeSuperWallet implements SuperWallet {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+final _api = _FakeApi();
+
 void main() {
   setUpAll(() {
-    RustLib.initMock(api: _FakeApi());
+    RustLib.initMock(api: _api);
     coord = _FakeCoordinator();
     caseAccentSource = (devices: const Stream.empty(), recorded: (_) => null);
   });
@@ -227,6 +234,37 @@ void main() {
     await tester.pump();
     expect(enabled(tester, 'Scan'), isTrue);
     expect(enabled(tester, 'Open file'), isTrue);
+  });
+
+  /// A dropped or opened PSBT skips Scan and Open file. Continue waits for a label like they
+  /// do, then hands Rust the file's bytes as they came.
+  testWidgets('a PSBT given up front loads with Continue', (tester) async {
+    final superWallet = _FakeSuperWallet();
+    final wallet = Wallet(
+      superWallet: superWallet,
+      masterAppkey: MasterAppkey(field0: U8Array65(Uint8List(65))),
+    );
+    final given = Uint8List.fromList([0x70, 0x73, 0x62, 0x74, 0xff, 1, 2]);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LoadPsbtPage(wallet: wallet, psbtBytes: given),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Scan'), findsNothing);
+    expect(find.text('Open file'), findsNothing);
+    expect(enabled(tester, 'Continue'), isFalse);
+
+    await tester.enterText(find.widgetWithText(TextField, 'Label'), 'Rent');
+    await tester.pump();
+    _api.parsed.clear();
+    await tester.tap(find.text('Continue'));
+    superWallet.validation.complete(_FakeUnsignedTx());
+    await tester.pumpAndSettle();
+    expect(_api.parsed, [given]);
+    expect(superWallet.labelled, ['Rent']);
   });
 
   /// The label is saved on the transaction before signing starts, and a label the wallet

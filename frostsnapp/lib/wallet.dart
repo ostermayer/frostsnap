@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/desktop_files.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/home_commands.dart';
@@ -249,7 +250,10 @@ class WalletHome extends StatelessWidget {
                       display.data?.hideBalance ??
                       settingsCtx.settings.hideBalance(),
                 ),
-                child: frame!,
+                child: DesktopOpenTarget(
+                  wallets: walletListController,
+                  child: frame!,
+                ),
               ),
             ),
       child: DesktopFrame(
@@ -919,11 +923,13 @@ Future<void> showUnbroadcastedTxDetails(
 /// Opens Send, or the outgoing transaction(s) still waiting to be signed or
 /// broadcast, so a second send cannot start over an unfinished one.
 ///
-/// [coins], when given, are the coins the new send spends.
+/// [coins], when given, are the coins the new send spends, and [link] a `bitcoin:` link it
+/// pays.
 Future<void> showPickOutgoingTxDialog(
   BuildContext context,
   WalletContext walletCtx, {
   List<OutPoint>? coins,
+  String? link,
 }) async {
   final unbroadcastedTxs = coord.unbroadcastedTxs(
     sWallet: walletCtx.wallet.superWallet,
@@ -941,6 +947,7 @@ Future<void> showPickOutgoingTxDialog(
           masterAppkey: walletCtx.masterAppkey,
           txStream: walletCtx.txStream,
           initialCoins: coins,
+          initialLink: link,
         ),
       ),
     );
@@ -948,9 +955,17 @@ Future<void> showPickOutgoingTxDialog(
   }
 
   // A send started earlier has to be finished or cancelled before another
-  // starts, so chosen coins can't go anywhere yet. Say so rather than drop
-  // them unseen.
-  if (coins != null && !await _confirmUnfinishedSend(context)) return;
+  // starts, so chosen coins or a link can't go anywhere yet. Say so rather
+  // than drop them unseen.
+  if ((coins != null || link != null) &&
+      !await _confirmUnfinishedSend(
+        context,
+        then: link != null
+            ? 'open the payment link again'
+            : 'spend these coins',
+      )) {
+    return;
+  }
   if (!context.mounted) return;
 
   if (unbroadcastedTxs.length == 1) {
@@ -1003,14 +1018,18 @@ Future<void> showPickOutgoingTxDialog(
 }
 
 /// Whether to show the unfinished send in place of spending chosen coins.
-Future<bool> _confirmUnfinishedSend(BuildContext context) async {
+/// [then] says what to do once it's done.
+Future<bool> _confirmUnfinishedSend(
+  BuildContext context, {
+  required String then,
+}) async {
   final show = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
       title: const Text('Finish the send you started'),
-      content: const Text(
+      content: Text(
         'A transaction you started is still waiting to be signed or '
-        'broadcast. Finish or cancel it, and then spend these coins.',
+        'broadcast. Finish or cancel it, and then $then.',
       ),
       actions: [
         TextButton(

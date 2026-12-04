@@ -19,8 +19,10 @@ import 'package:frostsnap/src/rust/api/init.dart';
 import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
+import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
+import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
@@ -152,6 +154,9 @@ class _FakeSuperWallet implements SuperWallet {
 
   @override
   int height() => 285123;
+
+  @override
+  TxState txState({required MasterAppkey masterAppkey}) => wallet.txState;
 
   /// Each coin with the label the wallet shows for it: its own, else its
   /// address's, else the one it was made with.
@@ -413,6 +418,11 @@ class _FakeCoordinator implements Coordinator {
     for (final tx in wallets.first.unbroadcasted) _FakeUnbroadcastedTx(tx),
   ];
 
+  /// For Sign PSBT, which picks its signers before a PSBT loads.
+  @override
+  SignerSelection signerSelection({required AccessStructure accessStructure}) =>
+      _FakeSelection();
+
   @override
   DeviceListState deviceListState() =>
       DeviceListState(devices: [plugged], unlisted: const [], stateId: 0);
@@ -442,6 +452,32 @@ class _FakeAddressInfo implements AddressInfo {
 
   @override
   bool get revealed => true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// A choice of signers that never changes, with one more to pick.
+class _FakeSelection implements SignerSelection {
+  @override
+  UnitBcast changes() => _NoChanges();
+
+  @override
+  int threshold() => 1;
+
+  @override
+  int remaining() => 1;
+
+  @override
+  List<SignerRow> rows() => const [];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _NoChanges implements UnitBcast {
+  @override
+  Stream<void> watch() => const Stream.empty();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

@@ -113,11 +113,22 @@ class _FakeBuildTxState extends _Stub implements BuildTxState {
   @override
   double? feerate() => 3.0;
 
-  @override
-  void setRecipientWithUri({required int recipient, required String uri}) {}
+  /// Each recipient text handed to Rust, as typed, pasted or opened.
+  final uris = <String>[];
 
   @override
-  Recipient? recipient({required int recipient}) => null;
+  void setRecipientWithUri({required int recipient, required String uri}) {
+    uris.add(uri);
+    if (uri.contains('amount=')) {
+      linked = const Recipient.raw(amount: AmountType.value(10000));
+    }
+  }
+
+  /// What the recipient text asked for, as Rust reads a link's amount.
+  Recipient? linked;
+
+  @override
+  Recipient? recipient({required int recipient}) => linked;
 
   @override
   int? availableAmount({required int recipient, required int maxInputs}) =>
@@ -201,12 +212,18 @@ class _FakeSuperWallet extends _Stub implements SuperWallet {
   }
 }
 
+/// What the recipient and amount fields showed for a payment link, before the user went on.
+String? _recipientShown;
+String? _amountShown;
+
 /// Opens the send page, enters a recipient and confirms the amount, which reaches the signers
-/// step.
+/// step. With [link], Send opens for that payment link instead of a typed address, and the
+/// amount it asks for is confirmed as shown.
 Future<_FakeSuperWallet> _openSignersStep(
   WidgetTester tester, {
   Size? window,
   double? textScale,
+  String? link,
 }) async {
   if (window != null) {
     tester.view.physicalSize = window;
@@ -234,6 +251,7 @@ Future<_FakeSuperWallet> _openSignersStep(
                   superWallet: wallet,
                   masterAppkey: MasterAppkey(field0: U8Array65(Uint8List(65))),
                   txStream: const Stream.empty(),
+                  initialLink: link,
                 ),
               ),
               child: const Text('open'),
@@ -245,19 +263,33 @@ Future<_FakeSuperWallet> _openSignersStep(
   );
   await tester.tap(find.text('open'));
   await tester.pumpAndSettle();
-  await tester.enterText(
-    find.byType(AddressInput),
-    'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
-  );
+  if (link == null) {
+    await tester.enterText(
+      find.byType(AddressInput),
+      'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+    );
+  } else {
+    _recipientShown = tester
+        .widget<TextField>(
+          find.descendant(
+            of: find.byType(AddressInput),
+            matching: find.byType(TextField),
+          ),
+        )
+        .controller!
+        .text;
+  }
   await tester.tap(find.byIcon(Icons.done));
   await tester.pumpAndSettle();
-  await tester.enterText(
-    find.descendant(
-      of: find.byType(AmountInput),
-      matching: find.byType(TextField),
-    ),
-    '10000',
+  final amount = find.descendant(
+    of: find.byType(AmountInput),
+    matching: find.byType(TextField),
   );
+  if (link == null) {
+    await tester.enterText(amount, '10000');
+  } else {
+    _amountShown = tester.widget<TextField>(amount).controller!.text;
+  }
   await tester.pumpAndSettle();
   await tester.tap(find.byIcon(Icons.done));
   await tester.pumpAndSettle();
@@ -289,6 +321,23 @@ void main() {
   setUpAll(() async {
     // Typing an amount parses it in Rust.
     await initRustLibForTests();
+  });
+
+  testWidgets('a payment link goes in as a paste would, and fills the label', (
+    tester,
+  ) async {
+    const link =
+        'bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'
+        '?amount=0.0001&label=Rent%20for%20May';
+    final wallet = await _openSignersStep(tester, link: link);
+    // The link waits in the recipient field for the user to confirm it. Rust then reads it, as
+    // it reads one typed there, and the amount it asks for shows in the amount field.
+    expect(_recipientShown, link);
+    expect(wallet.state.uris, [link]);
+    expect(_amountShown, '10000');
+    final field = tester.widget<TextField>(_field);
+    expect(field.controller!.text, 'Rent for May');
+    await _close(tester);
   });
 
   testWidgets('the signers step asks for a label', (tester) async {

@@ -13,6 +13,7 @@ import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart' show OutPoint;
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
+import 'package:frostsnap/src/rust/api/open_request.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -145,6 +146,10 @@ class WalletSendPage extends StatefulWidget {
   /// The coins to spend, chosen before Send opened; the wallet chooses when null.
   final List<OutPoint>? initialCoins;
 
+  /// A `bitcoin:` link Send opened for. It fills the recipient field for the user to check and
+  /// confirm, as a typed one would, and its label, if it has one, fills the label.
+  final String? initialLink;
+
   const WalletSendPage({
     super.key,
     required this.superWallet,
@@ -153,6 +158,7 @@ class WalletSendPage extends StatefulWidget {
     this.initialFeerate = 3.0,
     this.scrollController,
     this.initialCoins,
+    this.initialLink,
   });
 
   BuildTxState buildTx() {
@@ -225,6 +231,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
     amountController = AmountInputController(state: state);
+
+    if (widget.initialLink case final link?) {
+      labelController.text = paymentLinkLabel(link: link) ?? '';
+      addrController.controller.text = link;
+    }
   }
 
   // The page doesn't otherwise rebuild while typing — the TextField repaints
@@ -971,6 +982,13 @@ class _WalletSendPageState extends State<WalletSendPage> {
       // So that we see the address input error.
       setState(() {});
       return;
+    }
+    // A payment link can ask for an amount, which Rust read from it. The field shows that
+    // amount, so the one the user confirms is the one on screen.
+    if (state.recipient(recipient: 0)?.amount case AmountType_Value(
+      :final field0,
+    )) {
+      amountController.amount = field0;
     }
     if (state.feerate() == null) {
       final feerate = await showFeeRateDialog(context);

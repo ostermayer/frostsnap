@@ -26,7 +26,11 @@ import 'package:pretty_qr_code/pretty_qr_code.dart';
 class LoadPsbtPage extends StatefulWidget {
   final Wallet wallet;
 
-  const LoadPsbtPage({super.key, required this.wallet});
+  /// A PSBT the user already gave, as a dropped or opened file. The page asks for signers and a
+  /// label, then Continue loads these bytes in place of Scan and Open file.
+  final Uint8List? psbtBytes;
+
+  const LoadPsbtPage({super.key, required this.wallet, this.psbtBytes});
 
   @override
   LoadPsbtPageState createState() => LoadPsbtPageState();
@@ -273,10 +277,20 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
               builder: (context) {
                 final enoughSelected =
                     !_loading && selection.remaining() == 0 && hasLabel;
+                final given = widget.psbtBytes;
                 return Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   spacing: 8,
-                  children: awaitingSigners == null
+                  children: awaitingSigners == null && given != null
+                      ? [
+                          FilledButton(
+                            onPressed: !enoughSelected
+                                ? null
+                                : () => _load(context, () async => given),
+                            child: Text('Continue'),
+                          ),
+                        ]
+                      : awaitingSigners == null
                       ? [
                           scanPsbtButton(enoughSelected),
                           loadPsbtFileButton(enoughSelected),
