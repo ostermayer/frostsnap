@@ -123,8 +123,9 @@ impl SignerSelection {
 
     /// The most inputs a remote proposal can have. This app holds nonces only for its own
     /// devices, so it can't count what the other members' devices hold. A device signs a session
-    /// from one nonce stream, and a stream never holds more than one batch, so a bigger proposal
-    /// is one no device could sign.
+    /// from one nonce stream, and it tops a stream up one batch at a time from where it stands, so
+    /// no stream has more than a batch of nonces the device can still use. A bigger proposal is
+    /// one that no device built on frostsnap_core could sign.
     #[frb(sync)]
     pub fn max_remote_signable_inputs(&self) -> u32 {
         NONCE_BATCH_SIZE
