@@ -236,9 +236,13 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
               selection: selection,
               builder: (context) {
                 final enoughSelected = !_loading && selection.remaining() == 0;
-                return Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                // Stacks the buttons, still at the end, when they don't
+                // fit side by side, as at large text sizes on a phone.
+                return OverflowBar(
+                  alignment: MainAxisAlignment.end,
                   spacing: 8,
+                  overflowSpacing: 8,
+                  overflowAlignment: OverflowBarAlignment.end,
                   children: awaitingSigners == null
                       ? [
                           scanPsbtButton(enoughSelected),
