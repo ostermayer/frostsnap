@@ -1229,6 +1229,7 @@ impl FfiCoordinator {
             false
         });
         if success {
+            self.end_backup_entry(&phase);
             self.device_list.lock().unwrap().set_recovery_mode(
                 phase.from,
                 api::device_list::RecoveryMode::On { pending: vec![] },
@@ -1284,10 +1285,23 @@ impl FfiCoordinator {
         });
 
         if success {
+            self.end_backup_entry(&phase);
             self.emit_key_state();
         }
 
         Ok(())
+    }
+
+    /// The device saved or consolidated the backup it entered, so the entry is done. Left on the
+    /// stack, it would abort when the device is unplugged.
+    fn end_backup_entry(&self, phase: &PhysicalBackupPhase) {
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        let entry = ui_stack.find_mut(|entry: &EnterPhysicalBackup| {
+            entry.enter_physical_id() == phase.backup.enter_physical_id
+        });
+        if let Some(entry) = entry {
+            entry.finish();
+        }
     }
 
     fn block_for_to_user_message(
@@ -1556,6 +1570,76 @@ mod test {
         let states = states.0.lock().unwrap();
         assert_eq!(states.len(), 2);
         assert_eq!(states[1].restoring.len(), 1);
+    }
+
+    /// Whether `done` turns true within a couple of seconds.
+    fn wait_for(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !done() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// The device's confirmation of a save goes to the save's own waiter, so the backup entry
+    /// never sees it. Left on the stack, the entry would abort when the device is unplugged.
+    #[test]
+    fn a_confirmed_save_ends_the_backup_entry() {
+        use frostsnap_core::schnorr_fun::{
+            frost::ShareImage,
+            fun::{marker::*, Point, Scalar},
+        };
+
+        let ffi = ffi_coordinator();
+        let device_id = DeviceId([2; 33]);
+        let restoration_id = ffi
+            .start_restoring_wallet("w".into(), Some(2), KeyPurpose::Test)
+            .unwrap();
+        ffi.tell_device_to_enter_physical_backup(device_id, ())
+            .unwrap();
+        let enter_physical_id = ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .unwrap()
+            .enter_physical_id();
+        let phase = PhysicalBackupPhase {
+            backup: message::EnteredPhysicalBackup {
+                enter_physical_id,
+                share_image: ShareImage {
+                    index: Scalar::<Secret, NonZero>::one().public(),
+                    image: Point::random(&mut rand::thread_rng()).mark_zero(),
+                },
+            },
+            from: device_id,
+        };
+
+        let save = std::thread::spawn({
+            let ffi = ffi.clone();
+            move || ffi.tell_device_to_save_physical_backup(phase, restoration_id, "frosty".into())
+        });
+        assert!(wait_for(
+            || format!("{:?}", *ffi.ui_stack.lock().unwrap()).contains("WaitForToUserMessage")
+        ));
+        // As the worker does with the device's confirmation, and at the end of its poll.
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        ui_stack.process_to_user_message(CoordinatorToUserMessage::Restoration(
+            ToUserRestoration::PhysicalBackupSaved {
+                device_id,
+                restoration_id,
+                share_index: phase.backup.share_image.index,
+            },
+        ));
+        drop(ui_stack);
+        save.join().unwrap();
+
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        assert!(!ui_stack.clean_finished());
+        assert!(ui_stack.get_mut::<EnterPhysicalBackup>().is_none());
     }
 
     #[test]
