@@ -8,6 +8,7 @@ import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/lib.dart';
@@ -336,6 +337,103 @@ void main() {
     },
   );
 
+  testWidgets('a row menu follows its transaction as rows move', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    // A minute apart, so each row's date names its transaction.
+    final history = [
+      for (var i = 0; i < 2000; i++)
+        CountingTx('tx$i', delta: 5, seconds: 1700000000 - 60 * i),
+    ];
+    final opened = <String>[];
+    Widget table(List<Transaction> txs) => app(
+      TxTable(
+        rows: TxRows(unbroadcast: const [], history: txs, total: 10000),
+        onOpen: (row) => opened.add(row.txid),
+        onCopyTxid: (_) {},
+        onExplore: (_) {},
+      ),
+    );
+
+    await tester.pumpWidget(table(history));
+    final list = find.descendant(
+      of: find.byType(ListView),
+      matching: find.byType(Scrollable),
+    );
+    tester.state<ScrollableState>(list).position.jumpTo(1500 * 40);
+    await tester.pump();
+    final target = history[1500];
+    final date = txTimeLabel(
+      DateTime.fromMillisecondsSinceEpoch(target.seconds! * 1000),
+      DateTime.now(),
+    );
+    await tester.tap(find.text(date), buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+
+    for (final tx in history) {
+      tx.txidReads = 0;
+    }
+    // A new transaction lands on top, so the menu's row moves down one.
+    await tester.pumpWidget(table([FakeTx('new', delta: 5), ...history]));
+    await tester.tap(find.text('Show details'));
+    await tester.pumpAndSettle();
+    expect(opened, [target.txid]);
+    // The rows on screen read their own IDs. 800 px shows about 18 rows.
+    final read = history.where((tx) => tx.txidReads > 0).length;
+    expect(read, lessThan(60));
+  });
+
+  testWidgets('a row menu closes when its transaction leaves a long table', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    final history = [
+      for (var i = 0; i < 2000; i++)
+        CountingTx('tx$i', delta: i.isEven ? 5 : -3),
+    ];
+    final opened = <String>[];
+    Widget table(List<(Transaction, SigningState?)> unbroadcast) => app(
+      TxTable(
+        rows: TxRows(unbroadcast: unbroadcast, history: history, total: 1000),
+        onOpen: (row) => opened.add(row.txid),
+        onCopyTxid: (_) {},
+        onExplore: (_) {},
+      ),
+    );
+
+    await tester.pumpWidget(
+      table([
+        (
+          FakeTx('cancelled', delta: -50, seconds: null),
+          signing(got: 1, needed: 2),
+        ),
+      ]),
+    );
+    // Opened from the keyboard, so the menu holds the focus.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f10);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('Show details'), findsOneWidget);
+
+    // The send's signing was cancelled elsewhere.
+    for (final tx in history) {
+      tx.reads = 0;
+    }
+    await tester.pumpWidget(table(const []));
+    await tester.pumpAndSettle();
+    final read = history.where((tx) => tx.reads > 0).length;
+    expect(read, lessThan(60));
+    expect(find.text('Show details'), findsNothing);
+
+    // The focus stays in the row's place, so the keyboard still works.
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(opened, ['tx0']);
+  });
+
   testWidgets('rows grow to fit large text', (tester) async {
     await loadAppFonts(tester);
     // Windows offers up to 225% and GNOME up to 300%.
@@ -656,7 +754,7 @@ void main() {
       );
 
       // Each read is a call into Rust in the app. 800 px shows about 18 rows.
-      final read = history.where((tx) => tx.reads > 0).length;
+      final read = history.where((tx) => tx.reads + tx.txidReads > 0).length;
       expect(read, lessThan(60));
     });
   }

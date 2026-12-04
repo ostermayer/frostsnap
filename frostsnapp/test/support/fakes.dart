@@ -87,7 +87,17 @@ class FakeTx implements Transaction {
 class CountingTx extends FakeTx {
   var reads = 0;
 
-  CountingTx(super.txid, {required super.delta});
+  /// Counted apart from [reads]: a row's ID is one read, where building the
+  /// row is several.
+  var txidReads = 0;
+
+  CountingTx(super.txid, {required super.delta, super.seconds});
+
+  @override
+  String get txid {
+    txidReads++;
+    return super.txid;
+  }
 
   @override
   int get confirmations {

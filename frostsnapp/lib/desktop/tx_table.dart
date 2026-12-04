@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -81,6 +82,14 @@ class TxRows extends ListBase<TxTableRow> {
   @override
   void operator []=(int index, TxTableRow value) =>
       throw UnsupportedError('TxRows is read-only');
+
+  /// The transaction ID of the row at [index], read without building the
+  /// row.
+  String txidAt(int index) =>
+      _rows[index]?.txid ??
+      (index < unbroadcast.length
+          ? unbroadcast[index].$1.txid
+          : history[index - unbroadcast.length].txid);
 }
 
 /// Relative for the last day, where "3 hours ago" reads faster than a time;
@@ -235,13 +244,31 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
   }
 
   TxTableRow? _currentMenuRow() {
-    final (index, txid) = _menuTarget ?? (-1, '');
+    final target = _menuTarget;
+    if (target == null) return null;
+    final (index, txid) = target;
+    final at = _indexOf(txid, near: index);
+    return at == null ? null : widget.rows[at];
+  }
+
+  /// Where [txid]'s row is now, searching outward from [near], where it
+  /// was. A refresh usually moves a row a little, if at all. The search
+  /// reads transaction IDs alone, so it builds no row it passes.
+  int? _indexOf(String txid, {required int near}) {
     final rows = widget.rows;
-    if (index >= 0 && index < rows.length && rows[index].txid == txid) {
-      return rows[index];
+    if (rows.isEmpty) return null;
+    String txidAt(int index) =>
+        rows is TxRows ? rows.txidAt(index) : rows[index].txid;
+    final start = near.clamp(0, rows.length - 1);
+    final reach = max(start, rows.length - 1 - start);
+    for (var distance = 0; distance <= reach; distance++) {
+      for (final index in {start - distance, start + distance}) {
+        if (index >= 0 && index < rows.length && txidAt(index) == txid) {
+          return index;
+        }
+      }
     }
-    // The transaction moved or left the table while the menu was open.
-    return rows.where((row) => row.txid == txid).firstOrNull;
+    return null;
   }
 
   @override
@@ -249,6 +276,13 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
     final now = DateTime.now();
     final rows = widget.rows;
     final menuRow = _menu.isOpen ? _currentMenuRow() : null;
+    if (_menu.isOpen && menuRow == null) {
+      // Its transaction left the table, so the menu has nothing to act on.
+      // It closes after the frame, since closing it rebuilds the overlay.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _menu.isOpen) _menu.close();
+      });
+    }
     return MenuAnchor(
       controller: _menu,
       menuChildren: [

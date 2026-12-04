@@ -172,7 +172,7 @@ void main() {
 
       // Each read is a call into Rust in the app. 800 px shows about 15 rows.
       expect(find.byType(TxTable), findsOneWidget);
-      final read = history.where((tx) => tx.reads > 0).length;
+      final read = history.where((tx) => tx.reads + tx.txidReads > 0).length;
       expect(read, inExclusiveRange(0, 60));
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
