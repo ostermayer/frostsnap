@@ -15,6 +15,7 @@ frostsnap_core = { path = "../frostsnap_core", features = ["coordinator", "test-
 frostsnap_coordinator = { path = "../frostsnap_coordinator" }
 frostsnap_nostr = { path = "../frostsnap_nostr" }
 signer-core = { path = "../../openfrost/crates/signer-core" }
+bitcoin = "0.32"
 nostr-sdk = "0.44"
 nostr-relay-builder = "0.44"
 tokio = { version = "1", features = ["full"] }

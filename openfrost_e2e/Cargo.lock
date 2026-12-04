@@ -1400,6 +1400,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 name = "openfrost_e2e"
 version = "0.1.0"
 dependencies = [
+ "bitcoin",
  "frostsnap_coordinator",
  "frostsnap_core",
  "frostsnap_nostr",

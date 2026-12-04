@@ -1,7 +1,8 @@
 //! Frostsnap devices and an OpenFROST signer hold one 2-of-3 wallet. A Frostsnap device and an
 //! OpenFROST signer sit at home, plugged into one computer. A second Frostsnap device sits away,
-//! at another computer. A coordinator at each place makes the wallet and signs with it over
-//! Nostr.
+//! at another computer. A coordinator at each place makes a signet wallet over Nostr, and the
+//! signers sign two spends from it, one with signers at both places and one with both signers at
+//! home.
 //!
 //! The OpenFROST signer runs OpenFROST's own `signer-core`, the code a Raspberry Pi signer runs. It
 //! reaches the coordinator through the app's USB manager, as Signer Protocol v1 (#696) sets out.
@@ -16,11 +17,15 @@
 
 mod support;
 
+use bitcoin::hashes::Hash;
+use bitcoin::{Address, Amount, Network, ScriptBuf, TxOut, WPubkeyHash};
 use frostsnap_coordinator::signer_identity::SignerIdentity;
 use frostsnap_coordinator::DeviceChange;
+use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::{Schnorr, Signature};
-use frostsnap_core::{AccessStructureRef, DeviceId, WireSignTask};
+use frostsnap_core::tweak::{BitcoinBip32Path, NormalIndex};
+use frostsnap_core::{AccessStructureRef, DeviceId, MasterAppkey, WireSignTask};
 use nostr_relay_builder::MockRelay;
 use signer_core::ui::SignSummary;
 use std::collections::BTreeSet;
@@ -29,6 +34,8 @@ use support::signing::WalletChannel;
 use support::site::Site;
 
 const THRESHOLD: u16 = 2;
+const NETWORK: Network = Network::Signet;
+const PURPOSE: KeyPurpose = KeyPurpose::Bitcoin(NETWORK);
 const HOME: usize = 0;
 const AWAY: usize = 1;
 
@@ -65,9 +72,9 @@ async fn frostsnap_devices_and_an_openfrost_signer_share_a_wallet_over_nostr() {
     for site in &mut sites {
         site.replenish_nonces();
     }
-    keygen(&mut sites, &relay_url, "Home and away", THRESHOLD).await;
+    keygen(&mut sites, &relay_url, "Home and away", PURPOSE, THRESHOLD).await;
     let access = the_one_wallet(&sites);
-    // Each app records the shares of its own devices only. Together they hold all three.
+    // Each coordinator records the shares of its own devices only. Together they hold all three.
     let mut shares = Vec::new();
     for site in &sites {
         let structure = site.coordinator.get_access_structure(access).unwrap();
@@ -99,42 +106,109 @@ async fn frostsnap_devices_and_an_openfrost_signer_share_a_wallet_over_nostr() {
     assert!(registered, "the app registered the signer");
 
     let mut channel = WalletChannel::open(&sites, &relay_url, access).await;
+    let master_appkey = sites[HOME]
+        .coordinator
+        .get_frost_key(access.key_id)
+        .unwrap()
+        .complete_key
+        .master_appkey;
 
-    let apart = test_task("the Pi at home and the Frostsnap away");
+    // The Pi at home and the Frostsnap device away sign a spend with change.
+    let apart = Spend {
+        inputs: &[100_000, 50_000],
+        pay: 120_000,
+        change: Some(29_000),
+    };
     let signers = [(HOME, pi), (AWAY, frostsnap_away)];
-    let signatures = channel.sign(&mut sites, &signers, apart.clone()).await;
-    assert_valid(&sites, access, apart, &signatures);
+    let task = apart.task(master_appkey);
+    let signatures = channel.sign(&mut sites, &signers, task.clone()).await;
+    assert_valid(master_appkey, task, &signatures);
 
-    let together = test_task("the Pi and the Frostsnap, both at home");
+    // The Pi and the Frostsnap device, both at home, sign a spend without change.
+    let together = Spend {
+        inputs: &[80_000],
+        pay: 79_000,
+        change: None,
+    };
     let signers = [(HOME, frostsnap_at_home), (HOME, pi)];
-    let signatures = channel.sign(&mut sites, &signers, together.clone()).await;
-    assert_valid(&sites, access, together, &signatures);
+    let task = together.task(master_appkey);
+    let signatures = channel.sign(&mut sites, &signers, task.clone()).await;
+    assert_valid(master_appkey, task, &signatures);
 
-    let shown: Vec<_> = pi_user.signed();
-    let expected = [
-        "the Pi at home and the Frostsnap away",
-        "the Pi and the Frostsnap, both at home",
-    ];
-    let expected: Vec<_> = expected
-        .iter()
-        .map(|message| SignSummary::Test {
-            message: message.to_string(),
-        })
-        .collect();
-    assert_eq!(shown, expected, "the signer showed what it signed");
+    let shown = pi_user.signed();
+    assert_eq!(shown.len(), 2, "the signer asked about each spend");
+    for (summary, spend) in shown.iter().zip([apart, together]) {
+        spend.assert_shown(summary);
+    }
+}
+
+/// A spend from the wallet's first receive address, paying `pay` to an address outside the
+/// wallet and `change` back to it. Whatever the inputs leave over is the fee.
+struct Spend {
+    inputs: &'static [u64],
+    pay: u64,
+    change: Option<u64>,
+}
+
+impl Spend {
+    fn task(&self, master_appkey: MasterAppkey) -> WireSignTask {
+        let owned = |bip32_path| LocalSpk {
+            master_appkey,
+            bip32_path,
+        };
+        let receive = BitcoinBip32Path::external(NormalIndex::new(0).unwrap());
+        let mut template = TransactionTemplate::new();
+        for value in self.inputs {
+            template.push_imaginary_owned_input(owned(receive), Amount::from_sat(*value));
+        }
+        template.push_foreign_output(TxOut {
+            value: Amount::from_sat(self.pay),
+            script_pubkey: outside_script(),
+        });
+        if let Some(change) = self.change {
+            let path = BitcoinBip32Path::internal(NormalIndex::new(0).unwrap());
+            template.push_owned_output(Amount::from_sat(change), owned(path));
+        }
+        WireSignTask::BitcoinTransaction(template)
+    }
+
+    fn fee(&self) -> Amount {
+        let spent: u64 = self.inputs.iter().sum();
+        Amount::from_sat(spent - self.pay - self.change.unwrap_or(0))
+    }
+
+    /// Checks that the signer showed this spend: the network, the payment and the fee.
+    fn assert_shown(&self, summary: &SignSummary) {
+        let SignSummary::Bitcoin {
+            network,
+            outputs,
+            fee,
+            ..
+        } = summary
+        else {
+            panic!("the signer showed something other than a transaction: {summary:?}");
+        };
+        assert_eq!(network, &NETWORK.to_string());
+        assert_eq!(*fee, self.fee());
+        let outside = Address::from_script(&outside_script(), NETWORK).unwrap();
+        assert_eq!(outputs[0].destination, outside.to_string());
+        assert_eq!(outputs[0].amount, Amount::from_sat(self.pay));
+        assert_eq!(outputs[0].ours, None);
+        // The signer pays change back to the wallet without asking, so only the payment shows.
+        assert_eq!(outputs.len(), 1);
+    }
+}
+
+/// An address outside the wallet.
+fn outside_script() -> ScriptBuf {
+    ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([7; 20]))
 }
 
 fn changes(site: &Site, wanted: impl Fn(&DeviceChange) -> bool) -> bool {
     site.usb_changes.iter().any(wanted)
 }
 
-fn test_task(message: &str) -> WireSignTask {
-    WireSignTask::Test {
-        message: message.into(),
-    }
-}
-
-/// The wallet the keygen made. Both apps must hold the same one.
+/// The wallet the keygen made. Both coordinators must hold the same wallet.
 fn the_one_wallet(sites: &[Site]) -> AccessStructureRef {
     let wallets: BTreeSet<AccessStructureRef> = sites
         .iter()
@@ -146,17 +220,8 @@ fn the_one_wallet(sites: &[Site]) -> AccessStructureRef {
     wallets.into_iter().next().unwrap()
 }
 
-fn assert_valid(
-    sites: &[Site],
-    access: AccessStructureRef,
-    task: WireSignTask,
-    sigs: &[Signature],
-) {
-    let key = sites[HOME]
-        .coordinator
-        .get_frost_key(access.key_id)
-        .unwrap();
-    let checked = task.check(key.complete_key.master_appkey, KeyPurpose::Test);
+fn assert_valid(master_appkey: MasterAppkey, task: WireSignTask, signatures: &[Signature]) {
+    let checked = task.check(master_appkey, PURPOSE).unwrap();
     let schnorr = Schnorr::<sha2::Sha256>::verify_only();
-    assert!(checked.unwrap().verify_final_signatures(&schnorr, sigs));
+    assert!(checked.verify_final_signatures(&schnorr, signatures));
 }

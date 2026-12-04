@@ -25,7 +25,9 @@ use tokio::sync::mpsc;
 /// The app's settling window, shortened so a round confirms quickly.
 const SETTLING_WINDOW: Duration = Duration::from_millis(400);
 const SUBSCRIPTION_SETTLES: Duration = Duration::from_millis(500);
-const EVENT_LIMIT: Duration = Duration::from_secs(30);
+/// How long a round may go without the event the test waits for. Keygen and signing are CPU work,
+/// and a busy machine stretches them.
+const EVENT_LIMIT: Duration = Duration::from_secs(60);
 
 impl Sink<ChannelEvent> for Tagged<ChannelEvent> {
     fn send(&self, event: ChannelEvent) {

@@ -21,7 +21,7 @@ const SUBSCRIPTION_SETTLES: Duration = Duration::from_secs(1);
 /// The site that hosts the lobby.
 const HOST: usize = 0;
 /// How long the keygen may go without any event before the test gives up.
-const QUIET_LIMIT: Duration = Duration::from_secs(30);
+const QUIET_LIMIT: Duration = Duration::from_secs(60);
 
 enum Event {
     Lobby(LobbyEvent),
@@ -48,11 +48,13 @@ struct Member {
     protocol: Option<ProtocolHandle>,
 }
 
-/// Runs a keygen over every device at every site, with `threshold` of them needed to sign.
+/// Runs a keygen for a `purpose` key over every device at every site, with `threshold` of them
+/// needed to sign.
 pub async fn keygen(
     sites: &mut [Site],
     relay_url: &str,
     key_name: &str,
+    purpose: KeyPurpose,
     threshold: u16,
 ) -> KeygenId {
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -63,7 +65,8 @@ pub async fn keygen(
     };
     let mut members = Vec::new();
     for (i, site) in sites.iter().enumerate() {
-        members.push(join_lobby(site, i, relay_url, &invite, key_name, &tx).await);
+        let lobby = join_lobby(site, i, relay_url, &invite, key_name, purpose, &tx);
+        members.push(lobby.await);
     }
     tokio::time::sleep(SUBSCRIPTION_SETTLES).await;
 
@@ -154,6 +157,7 @@ async fn join_lobby(
     relay_url: &str,
     invite: &LobbyInvite,
     key_name: &str,
+    purpose: KeyPurpose,
     tx: &mpsc::UnboundedSender<(usize, Event)>,
 ) -> Member {
     let client = Client::builder().build();
@@ -164,7 +168,7 @@ async fn join_lobby(
         HOST => {
             let metadata = LobbyChannelMetadata {
                 key_name: key_name.into(),
-                purpose: KeyPurpose::Test,
+                purpose,
             };
             let event = lobby_client.build_creation_event(&site.nostr_keys, &metadata);
             Some(event.await.unwrap())
