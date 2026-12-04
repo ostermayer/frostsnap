@@ -112,6 +112,9 @@ impl From<ImportSummary> for ImportSummaryFfi {
 pub enum ImportLabelsError {
     /// The file belongs to another wallet.
     OtherWallet,
+    /// An earlier deletion of this wallet couldn't finish forgetting its labels and frozen
+    /// coins, so nothing was imported.
+    EarlierDeletion,
     /// The database refused the file's labels.
     LabelsNotSaved,
     /// The database refused the file's freezes or unfreezes.
@@ -242,6 +245,7 @@ impl SuperWallet {
             .map_err(|err| {
                 let reason = match err {
                     ImportError::OtherWallet => ImportLabelsError::OtherWallet,
+                    ImportError::Deletion(_) => ImportLabelsError::EarlierDeletion,
                     ImportError::Labels(_) => ImportLabelsError::LabelsNotSaved,
                     ImportError::Freezes(_) => ImportLabelsError::FreezesNotSaved,
                     ImportError::Commit(_) => ImportLabelsError::NotCommitted,

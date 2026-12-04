@@ -213,12 +213,19 @@ impl CoordSuperWallet {
     /// coin list, and one stored against a coin the list never shows would protect nothing while
     /// looking like it does. Lifting a freeze restricts nothing, so it is allowed for any outpoint
     /// and does nothing when there is no freeze to lift.
+    ///
+    /// A freeze waits for a deletion of the wallet that saw its key go, or the deletion's late
+    /// finish would unfreeze a coin the restored wallet froze again. An unfreeze never waits,
+    /// since the finish only unfreezes.
     pub fn set_coin_frozen(
         &mut self,
         master_appkey: MasterAppkey,
         outpoint: OutPoint,
         frozen: bool,
     ) -> Result<()> {
+        if frozen {
+            self.finish_gone_deletion(master_appkey)?;
+        }
         if frozen
             && !self
                 .unspent(master_appkey)

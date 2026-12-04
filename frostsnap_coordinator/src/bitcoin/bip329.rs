@@ -123,6 +123,9 @@ pub enum ImportError {
     /// The file names other wallets and never this one. It carries no origin from the file, so
     /// no log of the error can hold another wallet's key origin.
     OtherWallet,
+    /// An earlier deletion of this wallet couldn't finish forgetting the deleted wallet's labels
+    /// and frozen coins. Its late finish would undo the import, so nothing was written.
+    Deletion(anyhow::Error),
     /// The database refused the file's labels.
     Labels(anyhow::Error),
     /// The database refused the file's freezes or unfreezes.
@@ -138,6 +141,13 @@ impl fmt::Display for ImportError {
                 return write!(
                     f,
                     "This file belongs to another wallet, so nothing was imported."
+                )
+            }
+            ImportError::Deletion(_) => {
+                return write!(
+                    f,
+                    "Forgetting the labels and frozen coins from before this wallet was deleted \
+                     failed, so nothing was imported."
                 )
             }
             ImportError::Labels(_) => "the labels",
@@ -417,6 +427,11 @@ pub fn import_labels(
     if !origins.is_our_file(wallet, &unbroadcast, records.iter().flatten(), &addresses) {
         return Err(ImportError::OtherWallet);
     }
+    // A deletion of the wallet that saw its key go finishes before anything is written, or its
+    // late finish would take the file's labels, freezes and change marks.
+    wallet
+        .finish_gone_deletion(key)
+        .map_err(ImportError::Deletion)?;
     let names_another = |record: &Record| {
         record
             .origin

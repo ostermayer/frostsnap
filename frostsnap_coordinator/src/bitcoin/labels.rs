@@ -20,7 +20,10 @@ use bdk_chain::{
 };
 use frostsnap_core::{tweak::Keychain, MasterAppkey};
 use rusqlite::params;
-use std::{collections::BTreeMap, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+};
 use tracing::{event, Level};
 
 /// The longest label kept, in characters: BIP-329's suggested limit, so a label written here fits
@@ -170,6 +173,17 @@ pub enum LabelsMutation {
     },
 }
 
+impl LabelsMutation {
+    /// The wallet the mutation changes.
+    fn key(&self) -> MasterAppkey {
+        match self {
+            LabelsMutation::ForgetWallet { key }
+            | LabelsMutation::Set { key, .. }
+            | LabelsMutation::Clear { key, .. } => *key,
+        }
+    }
+}
+
 impl Labels {
     pub fn get(&self, key: MasterAppkey, r: &LabelRef) -> Option<&str> {
         self.labels.get(&key)?.get(r).map(String::as_str)
@@ -305,7 +319,17 @@ impl CoordSuperWallet {
 
     /// Written before the labels in memory change, so a write the database refuses changes
     /// nothing the user can see, and a label on screen is always one the next launch has.
+    ///
+    /// A deletion of the wallet that saw its key go finishes first, or its late finish would
+    /// take these labels with the deleted wallet's. While it can't finish, nothing is written.
     pub(super) fn apply_label_mutations(&mut self, mutations: Vec<LabelsMutation>) -> Result<()> {
+        let keys = mutations
+            .iter()
+            .map(LabelsMutation::key)
+            .collect::<BTreeSet<_>>();
+        for key in keys {
+            self.finish_gone_deletion(key)?;
+        }
         let mut db = self.db.lock().unwrap();
         self.labels.persist_update(&mut db, mutations.clone())?;
         let labels = self.labels.MUTATE_NO_PERSIST();

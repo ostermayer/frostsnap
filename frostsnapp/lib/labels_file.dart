@@ -114,19 +114,20 @@ String importSummaryText(ImportSummaryFfi summary) {
 
 /// Why an import changed nothing. An import lands whole or not at all, so every refusal leaves
 /// the wallet as it was.
-String importErrorText(ImportLabelsError error) {
-  final failed = switch (error) {
-    ImportLabelsError.otherWallet => null,
-    ImportLabelsError.labelsNotSaved => 'the labels',
-    ImportLabelsError.freezesNotSaved => 'the frozen coins',
-    ImportLabelsError.notCommitted => 'the import',
-  };
-  if (failed == null) {
-    return 'This file belongs to another wallet, so nothing was imported.';
-  }
-  return 'Saving $failed failed, so no label or frozen coin changed. '
-      'Try the import again.';
-}
+String importErrorText(ImportLabelsError error) => switch (error) {
+  ImportLabelsError.otherWallet =>
+    'This file belongs to another wallet, so nothing was imported.',
+  ImportLabelsError.earlierDeletion =>
+    'Forgetting the labels and frozen coins from before this wallet was '
+        'deleted failed, so nothing was imported. Try the import again.',
+  ImportLabelsError.labelsNotSaved => _notSaved('the labels'),
+  ImportLabelsError.freezesNotSaved => _notSaved('the frozen coins'),
+  ImportLabelsError.notCommitted => _notSaved('the import'),
+};
+
+String _notSaved(String what) =>
+    'Saving $what failed, so no label or frozen coin changed. '
+    'Try the import again.';
 
 /// Whether the page that started a file flow still shows the wallet the flow started from. A
 /// desktop picker leaves the app usable, so the user can switch wallets while it's open.

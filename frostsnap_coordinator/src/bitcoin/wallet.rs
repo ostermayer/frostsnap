@@ -404,14 +404,22 @@ impl CoordSuperWallet {
     /// Reveal the address at `path`, which the user is handing out, a receive address or a
     /// change address. A change address is also marked used, so no send pays its change there.
     /// Returns whether the address was revealed already.
+    ///
+    /// For a change address, a deletion of the wallet that saw its key go finishes first, or its
+    /// late finish would lift the mark and let a send pay its change to the address. A deletion
+    /// leaves reveals alone, so a receive address never waits for one.
     pub fn hand_out_address(
         &mut self,
         master_appkey: MasterAppkey,
         path: BitcoinBip32Path,
     ) -> Result<bool> {
+        let change = path.account_keychain.keychain == Keychain::Internal;
+        if change {
+            self.finish_gone_deletion(master_appkey)?;
+        }
         let index = path.index.to_u32();
         let revealed = self.reveal_to(master_appkey, path.account_keychain, index)?;
-        if path.account_keychain.keychain == Keychain::Internal {
+        if change {
             self.mark_change_used(master_appkey, index)?;
         }
         Ok(!revealed)

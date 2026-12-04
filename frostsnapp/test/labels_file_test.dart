@@ -140,6 +140,14 @@ void main() {
       );
     });
 
+    test('says an earlier deletion has to finish first', () {
+      expect(
+        importErrorText(ImportLabelsError.earlierDeletion),
+        'Forgetting the labels and frozen coins from before this wallet was '
+        'deleted failed, so nothing was imported. Try the import again.',
+      );
+    });
+
     test('names what the database refused, and that no label changed', () {
       expect(
         importErrorText(ImportLabelsError.labelsNotSaved),

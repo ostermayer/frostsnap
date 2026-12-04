@@ -8,7 +8,10 @@
 //! When that transaction fails, the note records that the key is gone, in memory first and then
 //! on disk. Anything that touches the wallet again finishes the deletion first, so a wallet the
 //! user restores never shows the deleted wallet's labels, and a late finish never takes the
-//! labels the restored wallet gained. A new deletion of the wallet waits for the old one. A
+//! labels the restored wallet gained. A label, a freeze, an import or a handed-out change
+//! address is refused while the deletion can't finish, since the finish would undo the write
+//! later. An unfreeze and a receive address still go through, since the finish only unfreezes
+//! and leaves reveals alone. A new deletion of the wallet waits for the old one. A
 //! launch finishes a deletion when the key is gone or the note says it went, and drops the note
 //! when the key was never deleted. So a wallet that remains never loses its labels or freezes,
 //! and a deleted one never keeps them.
@@ -499,6 +502,73 @@ mod test {
         f.restart();
         f.wallet.finish_pending_deletions(|_| true).unwrap();
         assert_eq!(tx_label(&f, key, coin).as_deref(), Some("Rent"));
+    }
+
+    /// A label set on a restored wallet before anything reads the wallet is kept. Setting it
+    /// finishes the old deletion first, so the old deletion never takes the new label.
+    #[test]
+    fn a_label_set_before_any_read_outlives_the_old_deletion() {
+        let (mut f, key, coin) = failed_deletion(&[REFUSE_FORGET]);
+        sql(&f, "DROP TRIGGER refuse_forget");
+
+        f.wallet
+            .set_label(key, LabelRef::Tx(coin.txid), "Rent")
+            .unwrap();
+        f.wallet.list_transactions(key);
+        assert_eq!(tx_label(&f, key, coin).as_deref(), Some("Rent"));
+        f.restart();
+        f.wallet.finish_pending_deletions(|_| true).unwrap();
+        assert_eq!(tx_label(&f, key, coin).as_deref(), Some("Rent"));
+    }
+
+    /// While the old deletion can't finish, a label, a freeze, an import and a handed-out change
+    /// address are each refused. The finish would undo each of them later.
+    #[test]
+    fn nothing_the_old_deletion_would_undo_is_written_before_it_finishes() {
+        use super::super::bip329::{import_labels, ImportError};
+        use frostsnap_core::tweak::{BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex};
+        let (mut f, key, coin) = failed_deletion(&[REFUSE_FORGET]);
+        let other = f.fund(1, 50_000, 101);
+        assert!(f
+            .wallet
+            .set_label(key, LabelRef::Tx(coin.txid), "Rent")
+            .is_err());
+        assert!(f.wallet.set_coin_frozen(key, other, true).is_err());
+        let file = format!(
+            r#"{{"type": "tx", "ref": "{}", "label": "Rent"}}"#,
+            coin.txid
+        );
+        assert!(matches!(
+            import_labels(&mut f.wallet, key, &file, &[]),
+            Err(ImportError::Deletion(_))
+        ));
+        let change = BitcoinBip32Path::internal(NormalIndex::new(0).unwrap());
+        assert!(f.wallet.hand_out_address(key, change).is_err());
+        assert_eq!(tx_label(&f, key, coin).as_deref(), Some("KYC"));
+        assert!(!f.wallet.is_frozen(&other));
+        assert!(!f
+            .wallet
+            .tx_graph
+            .index
+            .is_used((key, BitcoinAccountKeychain::internal()), 0));
+        assert_eq!(f.wallet.handed_out_change.of_wallet(key).count(), 0);
+
+        assert!(
+            f.wallet.set_coin_frozen(key, coin, false).is_ok(),
+            "an unfreeze needs nothing the finish would undo"
+        );
+        assert!(
+            f.wallet.mark_address_shared(key, 4).is_ok(),
+            "a receive address needs no mark the finish would lift"
+        );
+        sql(&f, "DROP TRIGGER refuse_forget");
+
+        f.wallet.list_transactions(key);
+        assert_eq!(
+            f.wallet.next_address(key).index,
+            5,
+            "the finish leaves the receive address revealed"
+        );
     }
 
     /// Deleting a restored wallet again finishes its earlier deletion first, and refuses while
