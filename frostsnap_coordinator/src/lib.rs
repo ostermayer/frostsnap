@@ -10,6 +10,7 @@ pub mod keygen;
 pub mod nonce_replenish;
 pub mod remote_keygen;
 mod serial_port;
+pub mod signer_identity;
 pub mod signing;
 mod ui_protocol;
 mod usb_serial_manager;
