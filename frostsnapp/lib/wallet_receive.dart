@@ -910,27 +910,32 @@ class _ReceiverPageState extends State<ReceivePage> {
     );
   }
 
-  Widget _dialogBodyBuilder(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 8,
-      children: [
-        const Text(
-          "Check the address you have copied to give to the sender against the address shown on your device.\n\nFor full verification, check directly with the sender.",
-          softWrap: true,
+  Widget _dialogBodyBuilder(BuildContext context) =>
+      verifyAddressPromptBody(context, _address);
+}
+
+/// What the device prompt of Verify Address says about `address`, the same
+/// wherever the check starts.
+Widget verifyAddressPromptBody(BuildContext context, AddressInfo? address) {
+  return Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: 8,
+    children: [
+      const Text(
+        "Check the address you have copied to give to the sender against the address shown on your device.\n\nFor full verification, check directly with the sender.",
+        softWrap: true,
+      ),
+      if (address != null) ...[
+        SizedBox(height: 8),
+        Text(
+          'Receive Address #${address.index}',
+          style: Theme.of(context).textTheme.titleSmall,
         ),
-        if (_address != null) ...[
-          SizedBox(height: 8),
-          Text(
-            'Receive Address #${_address!.index}',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-          _BlurredAddress(address: spacedHex(_address!.address.toString())),
-        ],
+        _BlurredAddress(address: spacedHex(address.address.toString())),
       ],
-    );
-  }
+    ],
+  );
 }
 
 class _BlurredAddress extends StatefulWidget {
