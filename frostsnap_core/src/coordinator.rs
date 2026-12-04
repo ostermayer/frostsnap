@@ -1934,7 +1934,7 @@ impl fmt::Display for DeleteShareError {
             DeleteShareError::DeviceInActiveSignSession => {
                 write!(
                     f,
-                    "Cannot delete device while it is involved in an active signing session"
+                    "This device is part of a signing request that isn't finished. Finish signing or cancel the request, then remove the device."
                 )
             }
         }
