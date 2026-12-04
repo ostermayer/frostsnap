@@ -1,13 +1,18 @@
 //! Frostsnap devices and an OpenFROST signer hold one 2-of-3 wallet. A Frostsnap device and an
 //! OpenFROST signer sit at home, plugged into one computer. A second Frostsnap device sits away,
-//! at another computer. The two apps make the wallet and sign with it over Nostr.
+//! at another computer. A coordinator at each place makes the wallet and signs with it over
+//! Nostr.
 //!
 //! The OpenFROST signer runs OpenFROST's own `signer-core`, the code a Raspberry Pi signer runs. It
-//! reaches the app through the app's USB manager, as Signer Protocol v1 (#696) sets out. The
-//! Frostsnap devices are `FrostSigner`s that the app reaches in memory, as the core and Nostr tests
-//! reach theirs, so only the signer's messages cross the USB manager. The app's side of USB is this
-//! test's own loop, modelled on the app's coordinator loop. The keygen lobby, the keygen messages
-//! and the signing rounds travel over a Nostr relay, as in #509's remote wallets.
+//! reaches the coordinator through the app's USB manager, as Signer Protocol v1 (#696) sets out.
+//! The Frostsnap devices are `FrostSigner`s that the coordinator reaches in memory, as the core and
+//! Nostr tests reach their devices, so only the signer's messages cross the USB manager. The
+//! keygen lobby, the keygen messages and the signing rounds travel over a Nostr relay, as in #509's
+//! remote wallets.
+//!
+//! Each coordinator is `frostsnap_core`'s `FrostCoordinator`, driven by this test the way the app
+//! drives it, with the app's lobby, keygen and signing clients from `frostsnap_nostr`. The test
+//! doesn't run the app's `FfiCoordinator`, its Nostr session handles or its screens.
 
 mod support;
 
@@ -55,7 +60,11 @@ async fn frostsnap_devices_and_an_openfrost_signer_share_a_wallet_over_nostr() {
         Some(SignerIdentity::ThirdParty(reference_signer))
     );
 
+    // The app tops up every device's nonces before it registers the devices in the lobby.
     let mut sites = [home, away];
+    for site in &mut sites {
+        site.replenish_nonces();
+    }
     keygen(&mut sites, &relay_url, "Home and away", THRESHOLD).await;
     let access = the_one_wallet(&sites);
     // Each app records the shares of its own devices only. Together they hold all three.
@@ -89,9 +98,6 @@ async fn frostsnap_devices_and_an_openfrost_signer_share_a_wallet_over_nostr() {
     );
     assert!(registered, "the app registered the signer");
 
-    for site in &mut sites {
-        site.replenish_nonces();
-    }
     let mut channel = WalletChannel::open(&sites, &relay_url, access).await;
 
     let apart = test_task("the Pi at home and the Frostsnap away");

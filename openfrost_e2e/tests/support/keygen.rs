@@ -30,13 +30,13 @@ enum Event {
 
 impl Sink<LobbyEvent> for Tagged<Event> {
     fn send(&self, event: LobbyEvent) {
-        let _ = self.tx.try_send((self.site, Event::Lobby(event)));
+        let _ = self.tx.send((self.site, Event::Lobby(event)));
     }
 }
 
 impl Sink<RemoteKeygenMessage> for Tagged<Event> {
     fn send(&self, message: RemoteKeygenMessage) {
-        let _ = self.tx.try_send((self.site, Event::Keygen(message)));
+        let _ = self.tx.send((self.site, Event::Keygen(message)));
     }
 }
 
@@ -55,7 +55,7 @@ pub async fn keygen(
     key_name: &str,
     threshold: u16,
 ) -> KeygenId {
-    let (tx, mut rx) = mpsc::channel(1024);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let secret = ChannelSecret::random(sites[HOST].rng());
     let invite = LobbyInvite {
         secret,
@@ -154,7 +154,7 @@ async fn join_lobby(
     relay_url: &str,
     invite: &LobbyInvite,
     key_name: &str,
-    tx: &mpsc::Sender<(usize, Event)>,
+    tx: &mpsc::UnboundedSender<(usize, Event)>,
 ) -> Member {
     let client = Client::builder().build();
     client.add_relay(relay_url).await.unwrap();

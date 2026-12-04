@@ -29,7 +29,7 @@ const EVENT_LIMIT: Duration = Duration::from_secs(30);
 
 impl Sink<ChannelEvent> for Tagged<ChannelEvent> {
     fn send(&self, event: ChannelEvent) {
-        let _ = self.tx.try_send((self.site, event));
+        let _ = self.tx.send((self.site, event));
     }
 }
 
@@ -47,20 +47,21 @@ pub struct WalletChannel {
     access: AccessStructureRef,
     key_context: KeyContext,
     handles: Vec<ChannelHandle>,
-    events: mpsc::Receiver<(usize, ChannelEvent)>,
+    events: mpsc::UnboundedReceiver<(usize, ChannelEvent)>,
     rounds: u8,
 }
 
 impl WalletChannel {
     /// The first site creates the channel and the others join the channel.
     pub async fn open(sites: &[Site], relay_url: &str, access: AccessStructureRef) -> Self {
-        let init = channel_init(sites, access);
-        let key_context = init.key_context();
-        let (tx, events) = mpsc::channel(1024);
+        let init_data = channel_init(sites, access);
+        let key_context = init_data.key_context();
+        let (tx, events) = mpsc::unbounded_channel();
         let mut handles = Vec::new();
         for (i, site) in sites.iter().enumerate() {
-            let init = (i == 0).then(|| init.clone());
-            handles.push(join(site, i, relay_url, &key_context, init, &tx).await);
+            let init = (i == 0).then(|| init_data.clone());
+            let owners = init_data.participants.clone();
+            handles.push(join(site, i, relay_url, &key_context, init, owners, &tx).await);
         }
         tokio::time::sleep(SUBSCRIPTION_SETTLES).await;
         WalletChannel {
@@ -278,13 +279,16 @@ async fn join(
     relay_url: &str,
     key_context: &KeyContext,
     init: Option<ChannelInitData>,
-    tx: &mpsc::Sender<(usize, ChannelEvent)>,
+    owners: Vec<ParticipantShares>,
+    tx: &mpsc::UnboundedSender<(usize, ChannelEvent)>,
 ) -> ChannelHandle {
     let client = Client::builder().build();
     client.add_relay(relay_url).await.unwrap();
     client.connect().await;
-    let channel =
-        ChannelClient::new(key_context.clone(), init).with_settling_window(SETTLING_WINDOW);
+    // Every member knows who owns which share from the keygen, as in the app.
+    let channel = ChannelClient::new(key_context.clone(), init)
+        .with_share_owners(owners)
+        .with_settling_window(SETTLING_WINDOW);
     let me = identity(&site.nostr_keys, &format!("site {i}"));
     channel.run(client, Tagged::new(i, tx), me).await.unwrap()
 }

@@ -14,11 +14,11 @@ use tokio::sync::mpsc;
 /// A sink that tags each event with the site that saw the event.
 pub struct Tagged<E> {
     site: usize,
-    tx: mpsc::Sender<(usize, E)>,
+    tx: mpsc::UnboundedSender<(usize, E)>,
 }
 
 impl<E> Tagged<E> {
-    pub fn new(site: usize, tx: &mpsc::Sender<(usize, E)>) -> Self {
+    pub fn new(site: usize, tx: &mpsc::UnboundedSender<(usize, E)>) -> Self {
         Tagged {
             site,
             tx: tx.clone(),
