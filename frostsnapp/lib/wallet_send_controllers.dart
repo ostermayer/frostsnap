@@ -271,11 +271,16 @@ class AmountInput extends StatelessWidget {
   final void Function(String)? onSubmitted;
   final InputDecoration? decoration;
 
+  /// On the phone's amount step the field is the step, so it takes focus. A form with other
+  /// fields leaves focus where the user puts it.
+  final bool autofocus;
+
   const AmountInput({
     super.key,
     required this.model,
     this.decoration,
     this.onSubmitted,
+    this.autofocus = true,
   });
 
   onUnitButtonPressed() => model.nextUnit();
@@ -303,14 +308,15 @@ class AmountInput extends StatelessWidget {
               ),
             ),
           ),
-          border: defaultTextInputBorder,
+          // A form of outlined fields outlines this one too.
+          border: decoration?.border ?? defaultTextInputBorder,
         ),
         keyboardType: TextInputType.numberWithOptions(
           signed: false,
           decimal: model.unit.hasDecimal,
         ),
         inputFormatters: [model.unit.formatter],
-        autofocus: true,
+        autofocus: autofocus,
         onSubmitted: onSubmitted,
       ),
     );

@@ -27,7 +27,8 @@ import 'package:frostsnap/wallet_tx_details.dart';
 
 enum SendPageIndex { recipient, amount, signers }
 
-const _selectedCoinsGone =
+/// What every Send form says when a coin the user chose was spent or frozen since.
+const selectedCoinsGoneMessage =
     'A selected coin was spent or frozen. Choose coins again.';
 
 /// The line under the Coins row. Send max hides the amount field, and with it the error the
@@ -43,6 +44,139 @@ Widget? sendMaxErrorLine(
   return DefaultTextStyle.merge(
     style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
     child: amountErr,
+  );
+}
+
+/// What an amount field says about `error`, the same in every Send form. Under a manual choice,
+/// `coinsChosen`, the ceiling is the chosen coins rather than the wallet, and the wording says so.
+/// `display` writes an amount in the unit the field uses. Null while there is nothing to say.
+Widget? amountErrorText(
+  AmountError error, {
+  required bool coinsChosen,
+  required Widget Function(int sats) display,
+}) => switch (error) {
+  AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
+  AmountError_UnspecifiedAmount() => null,
+  AmountError_NoAmountAvailable() => Text(
+    coinsChosen
+        ? 'The selected coins can\'t cover the fee.'
+        : 'No balance available.',
+  ),
+  // Wraps, because on a narrow phone the selected-coins wording and a shortfall in bitcoin are
+  // wider than the field.
+  AmountError_TargetExceedsAvailable(:final target, :final available) => Wrap(
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      Text(coinsChosen ? 'Exceeds the selected coins by ' : 'Exceeds max by '),
+      // In bitcoin at a large text size the shortfall is wider than the field, and it shrinks
+      // rather than fade its last digits.
+      FittedBox(fit: BoxFit.scaleDown, child: display(target - available)),
+    ],
+  ),
+  AmountError_TooManyCoinsChosen(:final chosen, :final maxInputs) => Text(
+    tooManyCoinsChosen(chosen: chosen, maxInputs: maxInputs),
+  ),
+  AmountError_OnlyFrozenCoins() => Text(
+    'Your spendable coins are all frozen. Unfreeze one on the Coins page '
+    'to send.',
+  ),
+  AmountError_NeedsFrozenCoins() => Text(
+    'This amount needs your frozen coins. To send it, unfreeze them on '
+    'the Coins page.',
+  ),
+  AmountError_UnspecifiedAddress() => Text('No recipient address.'),
+  AmountError_AmountBelowDust(:final minNonDust) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [Text('Minimum amount is '), display(minNonDust.toInt())],
+  ),
+};
+
+/// Why planning refused the form, for the user. `chosen` is the coins the user picked, or null
+/// while the wallet chooses.
+String planErrorText(
+  TryFinishTxError error, {
+  required List<OutPoint>? chosen,
+  required int maxInputs,
+}) => switch (error) {
+  TryFinishTxError.missingFeerate => 'No feerate',
+  TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
+  TryFinishTxError.insufficientBalance => 'Insufficient Balance',
+  TryFinishTxError.nonceLimitExceeded => switch (chosen) {
+    final chosen? => tooManyCoinsChosen(
+      chosen: chosen.length,
+      maxInputs: maxInputs,
+    ),
+    null =>
+      'This amount needs more coins than your devices can sign at once. '
+          'Lower it, or consolidate your coins from the More menu',
+  },
+  TryFinishTxError.selectedCoinsUnavailable => selectedCoinsGoneMessage,
+};
+
+/// Opens the coin picker on the send's current choice and applies what comes back: the chosen
+/// coins, or the wallet's own choice when none are. Returns whether the user chose, so a form can
+/// drop a plan priced on the old coins.
+Future<bool> pickSendCoins(
+  BuildContext context, {
+  required BuildTxState state,
+  required SuperWallet superWallet,
+  required MasterAppkey masterAppkey,
+}) async {
+  final current = state.selectedCoins()?.map((op) => op.toString()).toSet();
+  final chosen = await showBottomSheetOrDialog<List<Coin>>(
+    context,
+    title: Text('Choose coins'),
+    builder: (context, scrollController) => CoinPicker(
+      coins: superWallet.listCoins(masterAppkey: masterAppkey),
+      initiallySelected: current ?? {},
+      tipHeight: superWallet.height(),
+      scrollController: scrollController,
+    ),
+  );
+  if (chosen == null || !context.mounted) return false;
+  if (chosen.isEmpty) {
+    state.useAutomaticCoins();
+  } else {
+    state.setSelectedCoins(
+      outpoints: chosen.map((coin) => coin.outpoint).toList(),
+    );
+  }
+  return true;
+}
+
+/// Hands a committed send to the devices: its details, where signing starts with the devices the
+/// user selected. Every Send form ends here, so signing is the same wherever the send was built.
+/// `close` takes the form away first.
+Future<void> signCommittedSend(
+  BuildContext context, {
+  required SuperWallet superWallet,
+  required UnsignedTx unsignedTx,
+  required SignerSelection selection,
+  required VoidCallback close,
+}) async {
+  final fsCtx = FrostsnapContext.of(context)!;
+  final walletCtx = WalletContext.of(context)!;
+  final access = walletCtx.wallet.frostKey()!.accessStructures()[0];
+  final now = DateTime.now();
+
+  final txDetails = TxDetailsModel(tx: unsignedTx.details(), now: now);
+  close();
+  await showBottomSheetOrDialog(
+    context,
+    title: Text('Transaction Details'),
+    builder: (context, scrollController) => walletCtx.wrap(
+      TxDetailsPage(
+        txStates: walletCtx.txStream,
+        txDetails: txDetails,
+        psbtMan: fsCtx.psbtManager,
+        signingParams: StartSigning(
+          accessStructureRef: access.accessStructureRef(),
+          unsignedTx: unsignedTx,
+          devices: selection.selected(),
+          superWallet: superWallet,
+        ),
+      ),
+    ),
   );
 }
 
@@ -606,55 +740,13 @@ class _WalletSendPageState extends State<WalletSendPage> {
     try {
       amount = state.amount(recipient: 0, maxInputs: maxInputs);
     } on AmountError catch (e) {
-      amountErr = switch (e) {
-        AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
-        AmountError_UnspecifiedAmount() => null,
-        AmountError_NoAmountAvailable() => Text(
-          selectedCoins == null
-              ? 'No balance available.'
-              : 'The selected coins can\'t cover the fee.',
-        ),
-        // Wraps, because on a narrow phone the selected-coins wording and a shortfall in
-        // bitcoin are wider than the field.
-        AmountError_TargetExceedsAvailable(:final target, :final available) =>
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                selectedCoins == null
-                    ? 'Exceeds max by '
-                    : 'Exceeds the selected coins by ',
-              ),
-              // In bitcoin at a large text size the shortfall is wider than the field, and it
-              // shrinks rather than fade its last digits.
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                child: amountDisplay(target - available),
-              ),
-            ],
-          ),
-        AmountError_TooManyCoinsChosen(:final chosen, :final maxInputs) => Text(
-          tooManyCoinsChosen(chosen: chosen, maxInputs: maxInputs),
-        ),
-        AmountError_OnlyFrozenCoins() => Text(
-          'Your spendable coins are all frozen. Unfreeze one on the Coins page '
-          'to send.',
-        ),
-        AmountError_NeedsFrozenCoins() => Text(
-          'This amount needs your frozen coins. To send it, unfreeze them on '
-          'the Coins page.',
-        ),
-        AmountError_UnspecifiedAddress() => Text('No recipient address.'),
-        AmountError_AmountBelowDust(:final minNonDust) => Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('Minimum amount is '),
-            amountDisplay(minNonDust.toInt()),
-          ],
-        ),
-      };
+      amountErr = amountErrorText(
+        e,
+        coinsChosen: selectedCoins != null,
+        display: amountDisplay,
+      );
     }
-    if (selectedCoinsGone) amountErr = Text(_selectedCoinsGone);
+    if (selectedCoinsGone) amountErr = Text(selectedCoinsGoneMessage);
     // Enter and the done button advance on the same terms.
     final canFinishAmount = amount != null && !selectedCoinsGone;
     final sendMaxError = sendMaxErrorLine(
@@ -879,62 +971,32 @@ class _WalletSendPageState extends State<WalletSendPage> {
       showErrorSnackbar(
         context,
         selectedCoinsGone
-            ? _selectedCoinsGone
+            ? selectedCoinsGoneMessage
             : 'Wallet changed while building: $e',
       );
       setState(() => pageIndex = SendPageIndex.amount);
       return;
     }
 
-    final fsCtx = FrostsnapContext.of(context)!;
-    final walletCtx = WalletContext.of(context)!;
-    final access = walletCtx.wallet.frostKey()!.accessStructures()[0];
-    final now = DateTime.now();
-
-    final txDetails = TxDetailsModel(tx: unsignedTx.details(), now: now);
-    nextPageOrPop(null);
-    await showBottomSheetOrDialog(
+    await signCommittedSend(
       context,
-      title: Text('Transaction Details'),
-      builder: (context, scrollController) => walletCtx.wrap(
-        TxDetailsPage(
-          txStates: walletCtx.txStream,
-          txDetails: txDetails,
-          psbtMan: fsCtx.psbtManager,
-          signingParams: StartSigning(
-            accessStructureRef: access.accessStructureRef(),
-            unsignedTx: unsignedTx,
-            devices: selection.selected(),
-            superWallet: widget.superWallet,
-          ),
-        ),
-      ),
+      superWallet: widget.superWallet,
+      unsignedTx: unsignedTx,
+      selection: selection,
+      close: () => nextPageOrPop(null),
     );
   }
 
   /// Opens the coin picker on the current choice and applies what comes back. The held plan
   /// priced the old coins, so any change drops it.
   Future<void> pickCoins(BuildContext context) async {
-    final current = state.selectedCoins()?.map((op) => op.toString()).toSet();
-    final chosen = await showBottomSheetOrDialog<List<Coin>>(
+    final picked = await pickSendCoins(
       context,
-      title: Text('Choose coins'),
-      builder: (context, scrollController) => CoinPicker(
-        coins: widget.superWallet.listCoins(masterAppkey: widget.masterAppkey),
-        initiallySelected: current ?? {},
-        tipHeight: widget.superWallet.height(),
-        scrollController: scrollController,
-      ),
+      state: state,
+      superWallet: widget.superWallet,
+      masterAppkey: widget.masterAppkey,
     );
-    if (chosen == null || !mounted) return;
-    setState(() => plan = null);
-    if (chosen.isEmpty) {
-      state.useAutomaticCoins();
-    } else {
-      state.setSelectedCoins(
-        outpoints: chosen.map((coin) => coin.outpoint).toList(),
-      );
-    }
+    if (picked && mounted) setState(() => plan = null);
   }
 
   void amountDone(BuildContext context) {
@@ -943,21 +1005,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
       selection.requireNonces(nonces: plan.inputCount());
       this.plan = plan;
     } on TryFinishTxError catch (e) {
-      final why = switch (e) {
-        TryFinishTxError.missingFeerate => 'No feerate',
-        TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
-        TryFinishTxError.insufficientBalance => 'Insufficient Balance',
-        TryFinishTxError.nonceLimitExceeded => switch (state.selectedCoins()) {
-          final chosen? => tooManyCoinsChosen(
-            chosen: chosen.length,
-            maxInputs: selection.maxSignableInputs(),
-          ),
-          null =>
-            'This amount needs more coins than your devices can sign at once. '
-                'Lower it, or consolidate your coins from the More menu',
-        },
-        TryFinishTxError.selectedCoinsUnavailable => _selectedCoinsGone,
-      };
+      final why = planErrorText(
+        e,
+        chosen: state.selectedCoins(),
+        maxInputs: selection.maxSignableInputs(),
+      );
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;
     }
