@@ -16,6 +16,7 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/logs.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -526,7 +527,11 @@ class SettingsCategory extends StatelessWidget {
 
 class AppearancePicker extends StatefulWidget {
   final Appearance value;
-  final ValueChanged<Appearance> onChanged;
+
+  /// Stores a pick, after every earlier pick, as
+  /// [SettingsContext.setAppearance] stores them. When the latest pick
+  /// fails, the picker goes back to [value] and says so.
+  final Future<void> Function(Appearance) onChanged;
 
   const AppearancePicker({
     super.key,
@@ -551,20 +556,34 @@ class AppearancePicker extends StatefulWidget {
 }
 
 class _AppearancePickerState extends State<AppearancePicker> {
-  /// The latest pick, shown until [AppearancePicker.value] catches up. The
-  /// stored value lags while it is written, and a segment that still looks
-  /// selected would ignore a second quick pick.
+  /// The latest pick, shown until its write finishes. The stored value lags
+  /// while it is written, and a segment that still looks selected would
+  /// ignore a second quick pick. The write sends the stored value before it
+  /// finishes, so [AppearancePicker.value] holds the pick by then.
   Appearance? _picked;
 
-  @override
-  void didUpdateWidget(AppearancePicker oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.value == _picked) _picked = null;
-  }
+  /// Counts picks, so only the latest pick decides what shows.
+  var _picks = 0;
 
-  void _pick(Appearance appearance) {
+  Future<void> _pick(Appearance appearance) async {
+    final pick = ++_picks;
     setState(() => _picked = appearance);
-    widget.onChanged(appearance);
+    Object? failure;
+    try {
+      await widget.onChanged(appearance);
+    } catch (error) {
+      failure = error;
+    }
+    // A newer pick is stored after this one, so it decides what shows.
+    if (!mounted || pick != _picks) return;
+    setState(() => _picked = null);
+    if (failure != null) {
+      showErrorSnackbar(
+        context,
+        "The app couldn't save the appearance. "
+        '${displayExceptionMessage(failure)}',
+      );
+    }
   }
 
   @override

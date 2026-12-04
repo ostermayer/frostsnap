@@ -195,10 +195,7 @@ impl Settings {
 
     pub fn set_appearance(&mut self, value: Appearance) -> Result<()> {
         let mut db = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *db, |settings, update| {
-            settings.set_appearance(value, update);
-            Ok(())
-        })?;
+        self.settings.store_appearance(&mut db, value)?;
 
         self.emit_display_settings();
 

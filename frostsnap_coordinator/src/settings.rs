@@ -1,6 +1,6 @@
 use crate::{
     bitcoin::chain_sync::{default_backup_electrum_server, default_electrum_server},
-    persist::Persist,
+    persist::{Persist, Persisted},
 };
 use bdk_chain::{bitcoin, rusqlite_impl::migrate_schema};
 use core::str::FromStr;
@@ -172,6 +172,22 @@ impl Settings {
                 self.appearance = Some(value);
             }
         }
+    }
+}
+
+impl Persisted<Settings> {
+    /// Writes `value` first and changes the appearance in memory only once the write is done.
+    /// Through `mutate2` a refused write would leave the new appearance in memory, and the next
+    /// display settings sent would show an appearance that no launch brings back.
+    pub fn store_appearance(
+        &mut self,
+        db: &mut rusqlite::Connection,
+        value: Appearance,
+    ) -> anyhow::Result<()> {
+        let mutation = Mutation::SetAppearance { value };
+        self.persist_update(db, vec![mutation.clone()])?;
+        self.MUTATE_NO_PERSIST().apply_mutation(mutation);
+        Ok(())
     }
 }
 
@@ -403,7 +419,6 @@ impl Persist<rusqlite::Connection> for Settings {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::persist::Persisted;
 
     #[test]
     fn appearance_round_trips_and_defaults_to_none() {
@@ -434,5 +449,26 @@ mod test {
         .unwrap();
         let settings = Settings::load(&mut conn, ()).unwrap();
         assert_eq!(settings.appearance, None);
+    }
+
+    #[test]
+    fn a_refused_appearance_write_leaves_the_appearance_alone() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .store_appearance(&mut conn, Appearance::Dark)
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON fs_app_global_settings
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+
+        assert!(settings
+            .store_appearance(&mut conn, Appearance::Light)
+            .is_err());
+        assert_eq!(settings.appearance, Some(Appearance::Dark));
+        let reloaded = Settings::load(&mut conn, ()).unwrap();
+        assert_eq!(reloaded.appearance, Some(Appearance::Dark));
     }
 }

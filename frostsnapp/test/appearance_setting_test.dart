@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/theme.dart';
@@ -64,7 +65,7 @@ void main() {
         home: Scaffold(
           body: AppearancePicker(
             value: Appearance.system,
-            onChanged: picked.add,
+            onChanged: (appearance) async => picked.add(appearance),
           ),
         ),
       ),
@@ -82,28 +83,164 @@ void main() {
   testWidgets('a second pick counts before the first one is stored', (
     tester,
   ) async {
-    final picked = <Appearance>[];
     // The stored value lags, as it does while a write is in flight.
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: AppearancePicker(value: Appearance.dark, onChanged: picked.add),
-        ),
-      ),
+    final writes = await _pumpSlowPicker(
+      tester,
+      ValueNotifier(Appearance.dark),
     );
-    Set<Appearance> shown() => tester
-        .widget<SegmentedButton<Appearance>>(
-          find.byType(SegmentedButton<Appearance>),
-        )
-        .selected;
 
     await tester.tap(find.text('Light'));
     await tester.pump();
-    expect(shown(), {Appearance.light});
+    expect(_shown(tester), {Appearance.light});
     await tester.tap(find.text('Dark'));
     await tester.pump();
-    expect(picked, [Appearance.light, Appearance.dark]);
-    expect(shown(), {Appearance.dark});
+    expect(writes, hasLength(2));
+    expect(_shown(tester), {Appearance.dark});
+  });
+
+  testWidgets('a pick that fails goes back to the stored one and says so', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: rootNavKey,
+        home: Scaffold(
+          body: AppearancePicker(
+            value: Appearance.dark,
+            onChanged: (_) async => throw Exception('disk full'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    expect(_shown(tester), {Appearance.dark});
+    expect(find.textContaining("couldn't save the appearance"), findsOneWidget);
+    // The failed segment can be picked again.
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    expect(
+      find.textContaining("couldn't save the appearance"),
+      findsNWidgets(2),
+    );
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+  });
+
+  testWidgets('a failed pick leaves a newer pick showing', (tester) async {
+    final writes = <Completer<void>>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: rootNavKey,
+        home: Scaffold(
+          body: AppearancePicker(
+            value: Appearance.dark,
+            onChanged: (_) {
+              final write = Completer<void>();
+              writes.add(write);
+              return write.future;
+            },
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    await tester.tap(find.text('System'));
+    await tester.pump();
+    writes.first.completeError(Exception('disk full'));
+    await tester.pump();
+    expect(_shown(tester), {Appearance.system});
+    expect(find.textContaining("couldn't save the appearance"), findsNothing);
+
+    writes.last.completeError(Exception('disk full'));
+    await tester.pump();
+    expect(_shown(tester), {Appearance.dark});
+    expect(find.textContaining("couldn't save the appearance"), findsOneWidget);
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+  });
+
+  testWidgets('the latest pick shows until it is stored', (tester) async {
+    final stored = ValueNotifier(Appearance.dark);
+    final writes = await _pumpSlowPicker(tester, stored);
+
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    await tester.tap(find.text('Dark'));
+    await tester.pump();
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    // Each write lands in turn, and the stored value follows.
+    for (final (i, value) in [
+      Appearance.light,
+      Appearance.dark,
+      Appearance.light,
+    ].indexed) {
+      writes[i].complete();
+      stored.value = value;
+      await tester.pump();
+      expect(_shown(tester), {Appearance.light});
+    }
+
+    // Stored from elsewhere.
+    stored.value = Appearance.system;
+    await tester.pump();
+    expect(_shown(tester), {Appearance.system});
+  });
+
+  testWidgets('a pick the stored value already holds stops showing', (
+    tester,
+  ) async {
+    final stored = ValueNotifier(Appearance.dark);
+    final writes = await _pumpSlowPicker(tester, stored);
+
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    await tester.tap(find.text('Dark'));
+    await tester.pump();
+    writes.first.completeError(Exception('disk full'));
+    await tester.pump();
+    // Dark was stored all along, so no new value comes.
+    writes.last.complete();
+    await tester.pump();
+    expect(_shown(tester), {Appearance.dark});
+
+    // Stored from elsewhere.
+    stored.value = Appearance.system;
+    await tester.pump();
+    expect(_shown(tester), {Appearance.system});
+  });
+
+  testWidgets('a written pick gives way to what another writer stored', (
+    tester,
+  ) async {
+    final stored = ValueNotifier(Appearance.dark);
+    final writes = await _pumpSlowPicker(tester, stored);
+
+    await tester.tap(find.text('Light'));
+    await tester.pump();
+    // Another picker stores System after the Light write.
+    stored.value = Appearance.light;
+    stored.value = Appearance.system;
+    writes.single.complete();
+    await tester.pump();
+    expect(_shown(tester), {Appearance.system});
+  });
+
+  test('a write after a failed write still runs', () async {
+    final settings = _SlowSettings();
+    final ctx = SettingsContext(settings: settings, child: const SizedBox());
+    final light = ctx.setAppearance(Appearance.light);
+    final dark = ctx.setAppearance(Appearance.dark);
+    await pumpEventQueue();
+
+    settings.writes.single.$2.completeError(Exception('disk full'));
+    await expectLater(light, throwsException);
+    await pumpEventQueue();
+    settings.writes.last.$2.complete();
+    await dark;
+    expect(settings.stored, Appearance.dark);
   });
 
   test('quick picks are stored in the order they were made', () async {
@@ -153,7 +290,7 @@ void main() {
                   width: width,
                   child: AppearancePicker(
                     value: Appearance.system,
-                    onChanged: (_) {},
+                    onChanged: (_) async {},
                   ),
                 ),
               ),
@@ -197,7 +334,7 @@ void main() {
                 width: width,
                 child: AppearancePicker(
                   value: Appearance.system,
-                  onChanged: (_) {},
+                  onChanged: (_) async {},
                 ),
               ),
             ),
@@ -218,4 +355,38 @@ void main() {
       }
     });
   }
+}
+
+Set<Appearance> _shown(WidgetTester tester) => tester
+    .widget<SegmentedButton<Appearance>>(
+      find.byType(SegmentedButton<Appearance>),
+    )
+    .selected;
+
+/// Pumps a picker over [stored] whose writes finish when the test completes
+/// them, and returns the writes in the order they were made.
+Future<List<Completer<void>>> _pumpSlowPicker(
+  WidgetTester tester,
+  ValueNotifier<Appearance> stored,
+) async {
+  final writes = <Completer<void>>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      navigatorKey: rootNavKey,
+      home: Scaffold(
+        body: ValueListenableBuilder(
+          valueListenable: stored,
+          builder: (context, value, _) => AppearancePicker(
+            value: value,
+            onChanged: (_) {
+              final write = Completer<void>();
+              writes.add(write);
+              return write.future;
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+  return writes;
 }
