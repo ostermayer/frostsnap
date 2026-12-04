@@ -31,7 +31,7 @@ frost_backup = { path = "../frost_backup" }
 frostsnap_coordinator = { path = "../frostsnap_coordinator" }
 
 [profile.dev]
-# The same as the main workspace. Keygen and the signer's Argon2id crawl without it.
+# The same as the main workspace. Keygen and the signer's Argon2id crawl without the optimisation.
 opt-level = "s"
 
 [workspace]

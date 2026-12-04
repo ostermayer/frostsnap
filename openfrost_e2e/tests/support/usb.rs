@@ -50,6 +50,17 @@ impl PipePorts {
     }
 }
 
+impl PipePorts {
+    /// Whether any bytes are still on their way, in either direction.
+    pub fn in_flight(&self) -> bool {
+        let ports = self.ports.lock().unwrap();
+        ports.values().any(|(_, pipe)| {
+            let pipe = pipe.lock().unwrap();
+            !pipe.to_app.is_empty() || !pipe.to_signer.is_empty()
+        })
+    }
+}
+
 impl Serial for PipePorts {
     fn available_ports(&self) -> Vec<PortDesc> {
         let ports = self.ports.lock().unwrap();

@@ -3,9 +3,11 @@
 //! at another computer. The two apps make the wallet and sign with it over Nostr.
 //!
 //! The OpenFROST signer runs OpenFROST's own `signer-core`, the code a Raspberry Pi signer runs. It
-//! reaches the app through the app's USB manager, as Signer Protocol v1 (#696) sets out. The keygen
-//! lobby, the keygen messages and the signing rounds travel over a Nostr relay, as in #509's
-//! remote wallets.
+//! reaches the app through the app's USB manager, as Signer Protocol v1 (#696) sets out. The
+//! Frostsnap devices are `FrostSigner`s that the app reaches in memory, as the core and Nostr tests
+//! reach theirs, so only the signer's messages cross the USB manager. The app's side of USB is this
+//! test's own loop, modelled on the app's coordinator loop. The keygen lobby, the keygen messages
+//! and the signing rounds travel over a Nostr relay, as in #509's remote wallets.
 
 mod support;
 

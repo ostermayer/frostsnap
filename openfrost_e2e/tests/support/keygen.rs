@@ -7,10 +7,10 @@ use frostsnap_coordinator::Sink;
 use frostsnap_core::coordinator::remote_keygen::RemoteKeygenMessage;
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::KeygenId;
-use frostsnap_nostr::channel::{ChannelSecret, LobbyInvite};
+use frostsnap_nostr::channel::{ChannelKeys, ChannelSecret, LobbyInvite};
 use frostsnap_nostr::keygen::{
     DeviceKind, DeviceRegistration, LobbyChannelMetadata, LobbyClient, LobbyEvent, LobbyHandle,
-    ProtocolClient, ProtocolHandle, SelectedCoordinator,
+    ProtocolClient, ProtocolHandle, ResolvedKeygen, SelectedCoordinator,
 };
 use nostr_sdk::Client;
 use std::time::Duration;
@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 
 /// How long the relay takes to hand a new subscription what it already holds.
 const SUBSCRIPTION_SETTLES: Duration = Duration::from_secs(1);
+/// The site that hosts the lobby.
+const HOST: usize = 0;
 /// How long the keygen may go without any event before the test gives up.
 const QUIET_LIMIT: Duration = Duration::from_secs(30);
 
@@ -41,6 +43,8 @@ impl Sink<RemoteKeygenMessage> for Tagged<Event> {
 struct Member {
     client: Client,
     lobby: LobbyHandle,
+    resolved: Option<(ResolvedKeygen, ChannelKeys)>,
+    all_acked: bool,
     protocol: Option<ProtocolHandle>,
 }
 
@@ -52,10 +56,10 @@ pub async fn keygen(
     threshold: u16,
 ) -> KeygenId {
     let (tx, mut rx) = mpsc::channel(1024);
-    let secret = ChannelSecret::random(sites[0].rng());
+    let secret = ChannelSecret::random(sites[HOST].rng());
     let invite = LobbyInvite {
         secret,
-        host: sites[0].nostr_keys.public_key().into(),
+        host: sites[HOST].nostr_keys.public_key().into(),
     };
     let mut members = Vec::new();
     for (i, site) in sites.iter().enumerate() {
@@ -72,7 +76,8 @@ pub async fn keygen(
             .map(|(j, device_id)| DeviceRegistration {
                 device_id,
                 name: format!("device {j}"),
-                // The app registers every device it can reach as a Frostsnap device.
+                // The app registers every device it can reach as a Frostsnap device, third-party
+                // signers too, because the lobby has no kind for them yet.
                 kind: DeviceKind::Frostsnap,
             })
             .collect();
@@ -85,8 +90,8 @@ pub async fn keygen(
         });
     }
     tokio::time::sleep(SUBSCRIPTION_SETTLES).await;
-    let host = &sites[0].nostr_keys;
-    let start = members[0].lobby.start_keygen(host, &selected, threshold);
+    let host = &sites[HOST].nostr_keys;
+    let start = members[HOST].lobby.start_keygen(host, &selected, threshold);
     start.await.unwrap();
 
     let mut keygen_id = None;
@@ -96,23 +101,24 @@ pub async fn keygen(
             .expect("the keygen stalled")
             .unwrap();
         let site = &mut sites[i];
+        let member = &mut members[i];
         match event {
             Event::Lobby(LobbyEvent::KeygenResolved {
                 resolved,
                 channel_keys,
-            }) if members[i].protocol.is_none() => {
+            }) if member.resolved.is_none() => {
                 keygen_id = Some(resolved.keygen_event_id.into());
-                let sink = Tagged::new(i, &tx);
-                let protocol = ProtocolClient::run(
-                    members[i].client.clone(),
-                    channel_keys,
-                    resolved.keygen_event_id,
-                    resolved.allowed_senders(),
-                    sink,
-                );
-                members[i].protocol = Some(protocol.await.unwrap());
-                site.begin_remote_keygen(resolved.to_begin_keygen(), &resolved.coordinator_ids());
+                // The host acks by starting the keygen. Everyone else acks the start, as the app
+                // does, and no one begins until all have acked.
+                if i != HOST {
+                    let ack = member
+                        .lobby
+                        .ack_keygen(&site.nostr_keys, resolved.keygen_event_id);
+                    ack.await.unwrap();
+                }
+                member.resolved = Some((resolved, channel_keys));
             }
+            Event::Lobby(LobbyEvent::AllAcked) => member.all_acked = true,
             Event::Keygen(message) => {
                 let id = keygen_id.expect("keygen messages come after the keygen starts");
                 let sends = site.coordinator.apply_keygen_message(id, message);
@@ -120,8 +126,21 @@ pub async fn keygen(
             }
             Event::Lobby(_) => continue,
         }
+        if member.all_acked && member.protocol.is_none() {
+            if let Some((resolved, channel_keys)) = member.resolved.clone() {
+                let protocol = ProtocolClient::run(
+                    member.client.clone(),
+                    channel_keys,
+                    resolved.keygen_event_id,
+                    resolved.allowed_senders(),
+                    Tagged::new(i, &tx),
+                );
+                member.protocol = Some(protocol.await.unwrap());
+                site.begin_remote_keygen(resolved.to_begin_keygen(), &resolved.coordinator_ids());
+            }
+        }
         site.settle();
-        publish(site, members[i].protocol.as_ref()).await;
+        publish(site, member.protocol.as_ref()).await;
     }
     for site in sites.iter_mut() {
         site.settle();
@@ -142,7 +161,7 @@ async fn join_lobby(
     client.connect().await;
     let lobby_client = LobbyClient::new(invite.clone());
     let creation = match i {
-        0 => {
+        HOST => {
             let metadata = LobbyChannelMetadata {
                 key_name: key_name.into(),
                 purpose: KeyPurpose::Test,
@@ -157,6 +176,8 @@ async fn join_lobby(
     Member {
         client,
         lobby: lobby.await.unwrap(),
+        resolved: None,
+        all_acked: false,
         protocol: None,
     }
 }

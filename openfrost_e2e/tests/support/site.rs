@@ -1,6 +1,6 @@
 //! One place with a computer running the app and the signers plugged into it. The app is
 //! `frostsnap_core`'s coordinator. Its Frostsnap devices are reached in memory, as the core tests
-//! reach theirs. An OpenFROST signer is `signer_core`'s `Session`, reached over USB through the
+//! reach their devices. An OpenFROST signer is `signer_core`'s `Session`, reached over USB through the
 //! app's own `UsbSerialManager`.
 
 use super::frostsnap::FrostsnapDevices;
@@ -189,7 +189,7 @@ impl Site {
     }
 
     /// One round: the work queue to the end, then one poll of USB and one step of each signer.
-    /// It says whether anything happened.
+    /// It says whether anything happened or is still on the wire.
     fn round(&mut self) -> bool {
         let mut busy = !self.work.is_empty();
         while let Some(work) = self.work.pop_front() {
@@ -203,7 +203,7 @@ impl Site {
         for session in &mut self.signers {
             session.step().expect("the signer's session keeps running");
         }
-        busy
+        busy || self.ports.in_flight()
     }
 
     fn do_work(&mut self, work: Work) {
@@ -269,7 +269,8 @@ impl Site {
         self.usb_changes.push(change);
     }
 
-    /// Asks every local device for nonces and waits until each has `NONCE_STREAMS` streams of them.
+    /// Asks every local device for nonces and waits until each has `NONCE_STREAMS` nonce streams
+    /// ready.
     pub fn replenish_nonces(&mut self) {
         let devices = self.local_devices();
         let request = self.coordinator.maybe_request_nonce_replenishment(

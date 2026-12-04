@@ -7,10 +7,12 @@ use super::{identity, Tagged};
 use frostsnap_coordinator::Sink;
 use frostsnap_core::coordinator::remote_signing::combine_signatures;
 use frostsnap_core::coordinator::signing::RemoteSignSessionId;
-use frostsnap_core::coordinator::{KeyContext, ParticipantSignatureShares};
+use frostsnap_core::coordinator::{
+    KeyContext, ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness,
+};
 use frostsnap_core::schnorr_fun::Signature;
 use frostsnap_core::test::TEST_ENCRYPTION_KEY;
-use frostsnap_core::{AccessStructureRef, DeviceId, WireSignTask};
+use frostsnap_core::{AccessStructureRef, DeviceId, SignSessionId, WireSignTask};
 use frostsnap_nostr::{
     ChannelClient, ChannelEvent, ChannelHandle, ChannelInitData, EventId, ParticipantShares,
     SigningEvent,
@@ -31,6 +33,15 @@ impl Sink<ChannelEvent> for Tagged<ChannelEvent> {
     }
 }
 
+/// A signing round as one site confirmed the round.
+#[derive(Clone)]
+struct Round {
+    session_id: SignSessionId,
+    binonces: Vec<ParticipantBinonces>,
+    randomness: RemoteSignRandomness,
+    offer_ids: Vec<EventId>,
+}
+
 /// The wallet's channel, joined by every site.
 pub struct WalletChannel {
     access: AccessStructureRef,
@@ -41,7 +52,7 @@ pub struct WalletChannel {
 }
 
 impl WalletChannel {
-    /// The first site creates the channel and the others join it.
+    /// The first site creates the channel and the others join the channel.
     pub async fn open(sites: &[Site], relay_url: &str, access: AccessStructureRef) -> Self {
         let init = channel_init(sites, access);
         let key_context = init.key_context();
@@ -97,9 +108,78 @@ impl WalletChannel {
             sent.await.unwrap();
         }
 
-        let (session_id, offer_ids, binonces, randomness) = loop {
+        // Every site settles the round on its own, and all must settle it the same way.
+        let rounds = self.confirmations(request_id, sites.len()).await;
+        let round = rounds[0].clone();
+        for other in &rounds[1..] {
+            assert_eq!(
+                other.session_id, round.session_id,
+                "the sites agree on the round"
+            );
+            assert_eq!(
+                other.offer_ids, round.offer_ids,
+                "the sites agree on the offers"
+            );
+        }
+        assert_eq!(
+            round.binonces.len(),
+            signers.len(),
+            "every chosen device made the round"
+        );
+
+        for (&i, devices) in &by_site {
+            let site = &mut sites[i];
+            let Round {
+                session_id,
+                binonces,
+                randomness,
+                offer_ids,
+            } = &rounds[i];
+            for &device in devices {
+                let request = site.coordinator.sign_with_nonce_reservation(
+                    reservation,
+                    device,
+                    binonces,
+                    randomness,
+                    TEST_ENCRYPTION_KEY,
+                );
+                site.route(request.expect("the confirmed round can be signed"));
+            }
+            site.run_until("its devices sign", |site| {
+                let signed = site.shares.iter().filter(|(id, _)| id == session_id);
+                signed.count() == devices.len()
+            });
+            let shares = site.shares.iter().filter(|(id, _)| id == session_id);
+            for (_, shares) in shares.cloned().collect::<Vec<_>>() {
+                let keys = &site.nostr_keys;
+                let sent =
+                    self.handles[i].send_sign_partial(keys, request_id, offer_ids.clone(), shares);
+                sent.await.unwrap();
+            }
+        }
+
+        let partials = self.partials(request_id, sites.len(), signers.len()).await;
+        let received: Vec<_> = partials[0].iter().collect();
+        let combined = combine_signatures(
+            task,
+            &self.key_context,
+            &round.binonces,
+            &round.randomness,
+            &received,
+        );
+        combined
+            .expect("the shares combine")
+            .into_iter()
+            .map(|signature| signature.into_decoded().unwrap())
+            .collect()
+    }
+
+    /// Each site's confirmation of the round for `request_id`, in site order.
+    async fn confirmations(&mut self, request_id: EventId, sites: usize) -> Vec<Round> {
+        let mut rounds = BTreeMap::new();
+        while rounds.len() < sites {
             if let (
-                _,
+                i,
                 SigningEvent::RoundConfirmed {
                     request_id: id,
                     session_id,
@@ -110,66 +190,32 @@ impl WalletChannel {
             ) = self.next().await
             {
                 if id == request_id {
-                    let offers = subset
-                        .iter()
-                        .map(|entry| entry.event_id)
-                        .collect::<Vec<_>>();
+                    let offer_ids = subset.iter().map(|entry| entry.event_id).collect();
                     let binonces = subset.into_iter().flat_map(|entry| entry.binonces);
-                    break (session_id, offers, binonces.collect::<Vec<_>>(), randomness);
+                    rounds.entry(i).or_insert(Round {
+                        session_id,
+                        binonces: binonces.collect(),
+                        randomness,
+                        offer_ids,
+                    });
                 }
             }
-        };
-        assert_eq!(
-            binonces.len(),
-            signers.len(),
-            "every chosen device made the round"
-        );
-
-        for (&i, devices) in &by_site {
-            let site = &mut sites[i];
-            for &device in devices {
-                let request = site.coordinator.sign_with_nonce_reservation(
-                    reservation,
-                    device,
-                    &binonces,
-                    &randomness,
-                    TEST_ENCRYPTION_KEY,
-                );
-                site.route(request.expect("the confirmed round can be signed"));
-            }
-            site.run_until("its devices sign", |site| {
-                let signed = site.shares.iter().filter(|(id, _)| *id == session_id);
-                signed.count() == devices.len()
-            });
-            let shares = site.shares.iter().filter(|(id, _)| *id == session_id);
-            for (_, shares) in shares.cloned().collect::<Vec<_>>() {
-                let keys = &site.nostr_keys;
-                let sent =
-                    self.handles[i].send_sign_partial(keys, request_id, offer_ids.clone(), shares);
-                sent.await.unwrap();
-            }
         }
-
-        let received = self.partials_at_first_site(request_id, signers.len()).await;
-        let received: Vec<_> = received.iter().collect();
-        let combined =
-            combine_signatures(task, &self.key_context, &binonces, &randomness, &received);
-        combined
-            .expect("the shares combine")
-            .into_iter()
-            .map(|signature| signature.into_decoded().unwrap())
-            .collect()
+        rounds.into_values().collect()
     }
 
-    async fn partials_at_first_site(
+    /// The signature shares for `request_id` that each site received, once every site has all
+    /// `count` shares.
+    async fn partials(
         &mut self,
         request_id: EventId,
+        sites: usize,
         count: usize,
-    ) -> Vec<ParticipantSignatureShares> {
-        let mut received = Vec::new();
-        while received.len() < count {
+    ) -> Vec<Vec<ParticipantSignatureShares>> {
+        let mut received = vec![Vec::new(); sites];
+        while received.iter().any(|shares| shares.len() < count) {
             if let (
-                0,
+                i,
                 SigningEvent::Partial {
                     request_id: id,
                     signature_shares,
@@ -178,7 +224,7 @@ impl WalletChannel {
             ) = self.next().await
             {
                 if id == request_id {
-                    received.push(signature_shares);
+                    received[i].push(signature_shares);
                 }
             }
         }

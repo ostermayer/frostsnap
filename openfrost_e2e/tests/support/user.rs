@@ -1,5 +1,5 @@
-//! The person at an OpenFROST signer. They confirm every prompt and remember what the signer
-//! showed them.
+//! The person at an OpenFROST signer. They confirm every prompt and remember each screen the
+//! signer showed.
 
 use signer_core::ui::{
     AddressSummary, Answer, BackupWords, KeygenSummary, RestoredSummary, SignSummary, SignerUi,
@@ -20,7 +20,7 @@ struct Seen {
 pub struct ConfirmingUser(Arc<Mutex<Seen>>);
 
 impl ConfirmingUser {
-    /// The names the app showed on the signer while the user named it.
+    /// The names the app showed on the signer while the user named the signer.
     pub fn names(&self) -> Vec<String> {
         self.0.lock().unwrap().names.clone()
     }

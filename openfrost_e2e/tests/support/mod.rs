@@ -11,7 +11,7 @@ pub mod user;
 use frostsnap_nostr::{NostrIdentity, Nsec, ToBech32};
 use tokio::sync::mpsc;
 
-/// A sink that tags each event with the site that saw it.
+/// A sink that tags each event with the site that saw the event.
 pub struct Tagged<E> {
     site: usize,
     tx: mpsc::Sender<(usize, E)>,
