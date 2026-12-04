@@ -5,6 +5,7 @@ import 'package:frostsnap/desktop/row_menu.dart';
 import 'package:frostsnap/desktop/table_columns.dart';
 import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -65,6 +66,16 @@ class TxRows extends ListBase<TxTableRow> {
   final RunningBalances _balances;
   final _rows = <int, TxTableRow>{};
 
+  /// What a search reads of each transaction, read once per wallet update rather than on
+  /// every keystroke: reading a label goes through Rust.
+  final _searchTexts = <int, List<String?>>{};
+
+  /// Each transaction's label, shared by its row and the search.
+  final _labels = <int, String?>{};
+
+  String? _labelAt(int index) =>
+      _labels.putIfAbsent(index, () => labelOf(_txAt(index)));
+
   TxRows({
     required this.unbroadcast,
     required this.history,
@@ -82,16 +93,43 @@ class TxRows extends ListBase<TxTableRow> {
   TxTableRow operator [](int index) => _rows.putIfAbsent(index, () {
     if (index < unbroadcast.length) {
       final (tx, signing) = unbroadcast[index];
-      return TxTableRow.unbroadcast(tx, signing, label: labelOf(tx));
+      return TxTableRow.unbroadcast(tx, signing, label: _labelAt(index));
     }
     final at = index - unbroadcast.length;
     final tx = history[at];
-    return TxTableRow.canonical(tx, balance: _balances[at], label: labelOf(tx));
+    return TxTableRow.canonical(
+      tx,
+      balance: _balances[at],
+      label: _labelAt(index),
+    );
   });
 
   @override
   void operator []=(int index, TxTableRow value) =>
       throw UnsupportedError('TxRows is read-only');
+
+  /// The rows [query] finds, as [txSearchTexts] reads them, building only those rows.
+  List<TxTableRow> matching(String query, {required bool amounts}) => [
+    for (var i = 0; i < length; i++)
+      if (searchMatches(query, _textsAt(i, amounts: amounts))) this[i],
+  ];
+
+  Transaction _txAt(int index) => index < unbroadcast.length
+      ? unbroadcast[index].$1
+      : history[index - unbroadcast.length];
+
+  List<String?> _textsAt(int index, {required bool amounts}) {
+    final texts = _searchTexts.putIfAbsent(index, () {
+      final tx = _txAt(index);
+      return [
+        _labelAt(index),
+        tx.txid,
+        ...amountSearchTexts(tx.balanceDelta() ?? 0),
+      ];
+    });
+    // The label and txid come first, then the amount's forms.
+    return amounts ? texts : texts.sublist(0, 2);
+  }
 }
 
 /// The sum of the transactions in the balance, or `null` if any effect is
@@ -261,6 +299,26 @@ final List<TableColumn<TxTableRow>> txColumns = [
   ),
 ];
 
+/// The rows a search finds. Transaction rows are read from each transaction before the row is
+/// built, so a search builds only the rows it shows.
+List<TxTableRow> _found(
+  List<TxTableRow> rows,
+  String query, {
+  required bool amounts,
+}) => rows is TxRows
+    ? rows.matching(query, amounts: amounts)
+    : [
+        for (final row in rows)
+          if (searchMatches(query, txSearchTexts(row, amounts: amounts))) row,
+      ];
+
+/// What a search finds a transaction by: its label, its txid and, with [amounts], its amount.
+List<String?> txSearchTexts(TxTableRow row, {bool amounts = true}) => [
+  row.label,
+  row.txid,
+  if (amounts) ...amountSearchTexts(row.amount),
+];
+
 int _settledness(TxTableRow row) => row.needsAction ? -1 : row.tx.confirmations;
 
 /// The rows arrive newest first.
@@ -370,7 +428,11 @@ class _TxTableState extends State<TxTable> {
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
-    final rows = _shown = _layout.sorted(widget.rows);
+    final query = TableSearchScope.queryOf(context);
+    final found = query.trim().isEmpty
+        ? widget.rows
+        : _found(widget.rows, query, amounts: searchesAmounts(context));
+    final rows = _shown = _layout.sorted(found);
     return RowMenu<TxTableRow>(
       key: _menu,
       items: _menuItems(),
@@ -384,8 +446,11 @@ class _TxTableState extends State<TxTable> {
             const Divider(height: 1),
             Expanded(
               child: rows.isEmpty
-                  ? const Center(child: Text('No transactions yet'))
+                  ? widget.rows.isEmpty
+                        ? const Center(child: Text('No transactions yet'))
+                        : NoMatches(query)
                   : TableRows(
+                      resetKey: query,
                       itemCount: rows.length,
                       onMenuKey: (index, position) =>
                           _showMenu(index, position, true),

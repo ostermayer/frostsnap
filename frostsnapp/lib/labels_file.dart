@@ -49,9 +49,13 @@ Future<File> Function() stagedExportNote = () async => File(
 final _unsafeInFileName = RegExp(r'[/\\:*?"<>|]');
 
 /// `<wallet name>-labels.jsonl`, with anything a file name cannot hold replaced.
-String labelsFileName(String walletName) {
+String labelsFileName(String walletName) =>
+    walletFileName(walletName, 'labels.jsonl');
+
+/// `<wallet name>-<what>`, with anything a file name cannot hold replaced.
+String walletFileName(String walletName, String what) {
   final name = walletName.trim().replaceAll(_unsafeInFileName, '-');
-  return '${name.isEmpty ? 'wallet' : name}-labels.jsonl';
+  return '${name.isEmpty ? 'wallet' : name}-$what';
 }
 
 String _count(int n, String one, String many) => '$n ${n == 1 ? one : many}';

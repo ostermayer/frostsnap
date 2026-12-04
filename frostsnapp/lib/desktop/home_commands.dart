@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/csv_export.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/settings.dart';
@@ -31,6 +32,9 @@ AppCommands homeCommands(
       ? null
       : () => views.show(walletCtx.keyId, view);
 
+  VoidCallback? csv(CsvExport what) =>
+      walletCtx == null ? null : () => exportCsv(context, walletCtx, what);
+
   return AppCommands(
     // The drawer's "Create or restore" destination offers both.
     newWallet: () => wallets.selectedIndex = null,
@@ -51,5 +55,11 @@ AppCommands homeCommands(
     importLabels: walletCtx == null
         ? null
         : () => importLabels(context, walletCtx: walletCtx),
+    find: walletCtx == null
+        ? null
+        : () => views.searchOf(walletCtx.keyId).request(),
+    exportTransactionsCsv: csv(CsvExport.transactions),
+    exportCoinsCsv: csv(CsvExport.coins),
+    exportAddressesCsv: csv(CsvExport.addresses),
   );
 }

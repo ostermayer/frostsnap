@@ -4,6 +4,7 @@ import 'package:frostsnap/desktop/row_menu.dart';
 import 'package:frostsnap/desktop/table_columns.dart';
 import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
@@ -139,9 +140,22 @@ class _AddressesTableState extends State<AddressesTable> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final natural = _rows ??= widget.rowsFor(_change);
-    final rows = _layout.sorted(natural);
-    // The unused gap only has a place in the keychain's own order.
-    final lastUsed = _layout.isNatural
+    final query = TableSearchScope.queryOf(context);
+    final searching = query.trim().isNotEmpty;
+    final amounts = searching && searchesAmounts(context);
+    final sorted = _layout.sorted(natural);
+    final rows = !searching
+        ? sorted
+        : [
+            for (final row in sorted)
+              if (searchMatches(
+                query,
+                addressSearchTexts(row, amounts: amounts),
+              ))
+                row,
+          ];
+    // The unused gap only has a place in the keychain's own order, all of it.
+    final lastUsed = _layout.isNatural && !searching
         ? rows.lastIndexWhere((row) => row.used)
         : null;
     final muted = theme.textTheme.bodySmall?.copyWith(
@@ -183,62 +197,70 @@ class _AddressesTableState extends State<AddressesTable> {
                   TableHeader(layout: _layout),
                   const Divider(height: 1),
                   Expanded(
-                    child: TableRows(
-                      itemCount: rows.length,
-                      menuInset: _indexWidth,
-                      onMenuKey: (index, position) =>
-                          _showMenu(rows[index], position, true),
-                      onCopy: (index) => _copy(rows[index]),
-                      indexOfKey: (key) {
-                        final at = rows.indexWhere(
-                          (row) => _rowKey(row) == key,
-                        );
-                        return at < 0 ? null : at;
-                      },
-                      itemBuilder: (context, index) {
-                        final key = _rowKey(rows[index]);
-                        final tile = _AddressRowTile(
-                          row: rows[index],
-                          layout: _layout,
-                          onCopy: () => _copy(rows[index]),
-                          onMenu: (position, fromKeyboard) =>
-                              _showMenu(rows[index], position, fromKeyboard),
-                        );
-                        // A line where the unused gap begins: past it, nothing has
-                        // been paid yet. With nothing used, it begins at the top.
-                        final gapAbove =
-                            lastUsed != null && lastUsed < 0 && index == 0;
-                        final gapBelow =
-                            index == lastUsed && index < rows.length - 1;
-                        if (!gapAbove && !gapBelow) {
-                          return KeyedSubtree(key: key, child: tile);
-                        }
-                        final gap = Semantics(
-                          label:
-                              'The addresses below this line have no payments yet.',
-                          child: Divider(
-                            key: const Key('address-gap'),
-                            height: 1,
-                            color: theme.colorScheme.outline,
+                    child: rows.isEmpty && searching
+                        ? NoMatches(query)
+                        : TableRows(
+                            resetKey: query,
+                            itemCount: rows.length,
+                            menuInset: _indexWidth,
+                            onMenuKey: (index, position) =>
+                                _showMenu(rows[index], position, true),
+                            onCopy: (index) => _copy(rows[index]),
+                            indexOfKey: (key) {
+                              final at = rows.indexWhere(
+                                (row) => _rowKey(row) == key,
+                              );
+                              return at < 0 ? null : at;
+                            },
+                            itemBuilder: (context, index) {
+                              final key = _rowKey(rows[index]);
+                              final tile = _AddressRowTile(
+                                row: rows[index],
+                                layout: _layout,
+                                onCopy: () => _copy(rows[index]),
+                                onMenu: (position, fromKeyboard) => _showMenu(
+                                  rows[index],
+                                  position,
+                                  fromKeyboard,
+                                ),
+                              );
+                              // A line where the unused gap begins: past it, nothing has
+                              // been paid yet. With nothing used, it begins at the top.
+                              final gapAbove =
+                                  lastUsed != null &&
+                                  lastUsed < 0 &&
+                                  index == 0;
+                              final gapBelow =
+                                  index == lastUsed && index < rows.length - 1;
+                              if (!gapAbove && !gapBelow) {
+                                return KeyedSubtree(key: key, child: tile);
+                              }
+                              final gap = Semantics(
+                                label:
+                                    'The addresses below this line have no payments yet.',
+                                child: Divider(
+                                  key: const Key('address-gap'),
+                                  height: 1,
+                                  color: theme.colorScheme.outline,
+                                ),
+                              );
+                              // Over the row's edge rather than beside it, so every row keeps
+                              // one height.
+                              return Stack(
+                                key: key,
+                                children: [
+                                  tile,
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    top: gapAbove ? 0 : null,
+                                    bottom: gapAbove ? null : 0,
+                                    child: gap,
+                                  ),
+                                ],
+                              );
+                            },
                           ),
-                        );
-                        // Over the row's edge rather than beside it, so every row keeps
-                        // one height.
-                        return Stack(
-                          key: key,
-                          children: [
-                            tile,
-                            Positioned(
-                              left: 0,
-                              right: 0,
-                              top: gapAbove ? 0 : null,
-                              bottom: gapAbove ? null : 0,
-                              child: gap,
-                            ),
-                          ],
-                        );
-                      },
-                    ),
                   ),
                 ],
               ),
@@ -266,6 +288,14 @@ class _AddressesTableState extends State<AddressesTable> {
 }
 
 const _indexWidth = 64.0;
+
+/// What a search finds an address by: its label, the address and, with [amounts], its
+/// balance.
+List<String?> addressSearchTexts(AddressRow row, {bool amounts = true}) => [
+  row.label,
+  row.address,
+  if (amounts) ...amountSearchTexts(row.balance),
+];
 
 /// The addresses table's columns. The ids name saved layouts, so they never change.
 final List<TableColumn<AddressRow>> addressColumns = [

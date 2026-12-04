@@ -5,9 +5,11 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
+import 'package:frostsnap/desktop/csv_export.dart';
 import 'package:frostsnap/desktop/owned_address.dart';
 import 'package:frostsnap/desktop/table_columns.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
@@ -75,36 +77,79 @@ class _WalletViews extends StatelessWidget {
       listenable: views,
       builder: (context, _) {
         final view = views.of(walletCtx.keyId);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-              child: Align(
-                alignment: AlignmentDirectional.centerStart,
-                // The same command as the menu and the keys.
-                child: WalletViewStrip(
-                  view: view,
-                  onChanged: (choice) =>
-                      Actions.maybeInvoke(context, choice.intent),
+        final search = views.searchOf(walletCtx.keyId);
+        final settingsCtx = SettingsContext.of(context)!;
+        // Hiding the balance changes what a search may find, so the tables rebuild with it.
+        return StreamBuilder<DisplaySettings>(
+          stream: settingsCtx.displaySettings,
+          builder: (context, display) => TableSearchScope(
+            search: search,
+            searchesAmounts:
+                !(display.data?.hideBalance ??
+                    settingsCtx.settings.hideBalance()),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                  child: Row(
+                    spacing: 8,
+                    children: [
+                      // The same command as the menu and the keys.
+                      WalletViewStrip(
+                        view: view,
+                        onChanged: (choice) =>
+                            Actions.maybeInvoke(context, choice.intent),
+                      ),
+                      Expanded(
+                        child: Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              maxWidth: _searchWidth,
+                            ),
+                            child: TableSearchField(search: search),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Export ${view.label} as CSV…',
+                        onPressed: () =>
+                            exportCsv(context, walletCtx, _csvOf(view)),
+                        icon: const Icon(Icons.file_download_outlined),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ),
-            Expanded(
-              child: switch (view) {
-                WalletView.transactions => _WalletTxTable(walletCtx: walletCtx),
-                WalletView.coins => _WalletCoinsTable(walletCtx: walletCtx),
-                WalletView.addresses => _WalletAddressesTable(
-                  walletCtx: walletCtx,
+                Expanded(
+                  child: switch (view) {
+                    WalletView.transactions => _WalletTxTable(
+                      walletCtx: walletCtx,
+                    ),
+                    WalletView.coins => _WalletCoinsTable(walletCtx: walletCtx),
+                    WalletView.addresses => _WalletAddressesTable(
+                      walletCtx: walletCtx,
+                    ),
+                  },
                 ),
-              },
+              ],
             ),
-          ],
+          ),
         );
       },
     );
   }
 }
+
+/// As wide as the search field gets: room for an address or a txid's start.
+const _searchWidth = 280.0;
+
+CsvExport _csvOf(WalletView view) => switch (view) {
+  WalletView.transactions => CsvExport.transactions,
+  WalletView.coins => CsvExport.coins,
+  WalletView.addresses => CsvExport.addresses,
+};
 
 /// Where [walletCtx]'s [table] keeps its column widths and sort.
 TableLayoutStore _layoutStore(

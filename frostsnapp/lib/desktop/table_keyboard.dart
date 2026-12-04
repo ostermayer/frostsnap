@@ -31,6 +31,10 @@ class TableRows extends StatefulWidget {
   /// How far in from the row's start a menu opened from the keyboard sits.
   final double menuInset;
 
+  /// Changes when the rows are a new set, as when a search changes, and then the list goes
+  /// back to its top.
+  final Object? resetKey;
+
   /// Where the row with a key is now. With it, a row that moves, as in a new sort, keeps its
   /// state and the keyboard with it. The rows' own keys are what it looks up.
   final int? Function(Key key)? indexOfKey;
@@ -44,6 +48,7 @@ class TableRows extends StatefulWidget {
     this.onMoved,
     this.menuInset = 12,
     this.indexOfKey,
+    this.resetKey,
   });
 
   @override
@@ -58,6 +63,14 @@ class TableRowsState extends State<TableRows> {
 
   /// Counts the moves, so a move that waits for a row to be built gives way to a later one.
   int _moves = 0;
+
+  @override
+  void didUpdateWidget(TableRows oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.resetKey != widget.resetKey && _scroll.hasClients) {
+      _scroll.jumpTo(0);
+    }
+  }
 
   @override
   void dispose() {

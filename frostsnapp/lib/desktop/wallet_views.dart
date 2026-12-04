@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/src/rust/api.dart';
 
 /// What the desktop layout shows of the selected wallet.
@@ -21,6 +22,12 @@ enum WalletView {
 /// where the user was.
 class WalletViews extends ChangeNotifier {
   final _views = <KeyId, WalletView>{};
+  final _searches = <KeyId, TableSearch>{};
+
+  /// What the wallet's tables are searched for, kept as the user moves between views and
+  /// wallets.
+  TableSearch searchOf(KeyId wallet) =>
+      _searches.putIfAbsent(wallet, TableSearch.new);
 
   WalletView of(KeyId wallet) => _views[wallet] ?? WalletView.transactions;
 

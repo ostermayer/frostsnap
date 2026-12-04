@@ -45,8 +45,30 @@ class ImportLabelsIntent extends Intent {
   const ImportLabelsIntent();
 }
 
+class FindIntent extends Intent {
+  const FindIntent();
+}
+
+class ExportTransactionsCsvIntent extends Intent {
+  const ExportTransactionsCsvIntent();
+}
+
+class ExportCoinsCsvIntent extends Intent {
+  const ExportCoinsCsvIntent();
+}
+
+class ExportAddressesCsvIntent extends Intent {
+  const ExportAddressesCsvIntent();
+}
+
 /// Commands the menu bar offers without a key of their own.
-const menuOnlyIntents = <Intent>[ExportLabelsIntent(), ImportLabelsIntent()];
+const menuOnlyIntents = <Intent>[
+  ExportLabelsIntent(),
+  ImportLabelsIntent(),
+  ExportTransactionsCsvIntent(),
+  ExportCoinsCsvIntent(),
+  ExportAddressesCsvIntent(),
+];
 
 /// Every app command and the key that runs it. The keyboard and the menu bar
 /// both read this, so a key is defined once.
@@ -72,6 +94,7 @@ List<(Intent, SingleActivator)> appKeyBindings(TargetPlatform platform) {
       const ToggleHideBalanceIntent(),
       key(LogicalKeyboardKey.keyH, shift: true),
     ),
+    (const FindIntent(), key(LogicalKeyboardKey.keyF)),
   ];
 }
 

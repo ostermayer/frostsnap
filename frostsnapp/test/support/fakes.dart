@@ -29,7 +29,9 @@ class FakeSettings implements Settings {
       chainStatus!(network);
 
   @override
-  bool hideBalance() => false;
+  bool hideBalance() => balanceHidden;
+
+  bool balanceHidden = false;
 
   /// Table layouts by wallet and table, as the settings store keeps them.
   final tableLayouts = <(KeyId, DesktopTable), TableLayout>{};
@@ -76,6 +78,9 @@ class FakeTx implements Transaction {
   final int? seconds;
   final List<bool> outputsMine;
 
+  /// What the transaction paid in fees, when every coin it spends is known.
+  final int? paidFee;
+
   FakeTx(
     this.txid, {
     required this.delta,
@@ -83,7 +88,11 @@ class FakeTx implements Transaction {
     this.untrusted = false,
     this.seconds = 1700000000,
     this.outputsMine = const [true],
+    this.paidFee,
   });
+
+  @override
+  int? fee() => paidFee;
 
   @override
   int? balanceDelta() => delta;

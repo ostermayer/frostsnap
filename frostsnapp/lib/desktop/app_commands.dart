@@ -18,6 +18,10 @@ class AppCommands {
   final VoidCallback? toggleHideBalance;
   final VoidCallback? exportLabels;
   final VoidCallback? importLabels;
+  final VoidCallback? find;
+  final VoidCallback? exportTransactionsCsv;
+  final VoidCallback? exportCoinsCsv;
+  final VoidCallback? exportAddressesCsv;
 
   /// Whether the balance is hidden now, which names the toggle in the menu.
   final bool balanceHidden;
@@ -34,6 +38,10 @@ class AppCommands {
     this.toggleHideBalance,
     this.exportLabels,
     this.importLabels,
+    this.find,
+    this.exportTransactionsCsv,
+    this.exportCoinsCsv,
+    this.exportAddressesCsv,
     this.balanceHidden = false,
   });
 
@@ -49,6 +57,10 @@ class AppCommands {
     ToggleHideBalanceIntent() => toggleHideBalance,
     ExportLabelsIntent() => exportLabels,
     ImportLabelsIntent() => importLabels,
+    FindIntent() => find,
+    ExportTransactionsCsvIntent() => exportTransactionsCsv,
+    ExportCoinsCsvIntent() => exportCoinsCsv,
+    ExportAddressesCsvIntent() => exportAddressesCsv,
     _ => null,
   };
 }
@@ -115,8 +127,12 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
           ])
             intent.runtimeType: _CommandAction(
               run: commands[intent],
+              // Find works from the search field too, to pick the words again.
               enabled: () =>
-                  canRun(intent) && DesktopCommandScope._isIdle(route),
+                  canRun(intent) &&
+                  (intent is FindIntent
+                      ? route == null || route.isCurrent
+                      : DesktopCommandScope._isIdle(route)),
               onRun: _runs.ran,
             ),
         },

@@ -9,6 +9,7 @@ import 'package:frostsnap/desktop/row_menu.dart';
 import 'package:frostsnap/desktop/table_columns.dart';
 import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/theme.dart';
@@ -128,8 +129,10 @@ class CoinsTableState extends State<CoinsTable> {
     if (!present.contains(_anchor)) _anchor = null;
   }
 
+  /// The picked coins on show. A search can hide picked coins, and the band's Spend and
+  /// Freeze act on what the user sees, as the row menu and Select All do.
   List<Coin> get _selected => [
-    for (final coin in widget.coins)
+    for (final coin in _shown)
       if (selection.contains(coinKey(coin))) coin,
   ];
 
@@ -213,9 +216,9 @@ class CoinsTableState extends State<CoinsTable> {
     _anchor = key;
   });
 
-  void _selectAll() => setState(
-    () => selection = {for (final coin in widget.coins) coinKey(coin)},
-  );
+  /// Picks every coin on show: all of them, or what a search found.
+  void _selectAll() =>
+      setState(() => selection = {for (final coin in _shown) coinKey(coin)});
 
   /// Opens the menu for [coin]. A coin among several picked opens it for all of them, as in a
   /// file manager. Any other coin opens it for that coin alone, and leaves the pick as it is.
@@ -313,7 +316,17 @@ class CoinsTableState extends State<CoinsTable> {
   @override
   Widget build(BuildContext context) {
     final coins = widget.coins;
-    final shown = _shown = _layout.sorted(coins);
+    final query = TableSearchScope.queryOf(context);
+    final sorted = _layout.sorted(coins);
+    final searching = query.trim().isNotEmpty;
+    final amounts = searching && searchesAmounts(context);
+    final shown = _shown = !searching
+        ? sorted
+        : [
+            for (final coin in sorted)
+              if (searchMatches(query, coinSearchTexts(coin, amounts: amounts)))
+                coin,
+          ];
     final chosen = _selected;
 
     return RowMenu<List<Coin>>(
@@ -357,9 +370,12 @@ class CoinsTableState extends State<CoinsTable> {
                       TableHeader(layout: _layout),
                       const Divider(height: 1),
                       Expanded(
-                        child: coins.isEmpty
-                            ? const Center(child: Text('No coins yet'))
+                        child: shown.isEmpty
+                            ? coins.isEmpty
+                                  ? const Center(child: Text('No coins yet'))
+                                  : NoMatches(query)
                             : TableRows(
+                                resetKey: query,
                                 key: _rows,
                                 itemCount: shown.length,
                                 menuInset: _checkWidth,
@@ -555,6 +571,15 @@ class CoinsSummary extends StatelessWidget {
 }
 
 const _checkWidth = 40.0;
+
+/// What a search finds a coin by: its label, its address, its outpoint and, with [amounts],
+/// its amount.
+List<String?> coinSearchTexts(Coin coin, {bool amounts = true}) => [
+  coin.label,
+  coin.address,
+  '${coin.outpoint}',
+  if (amounts) ...amountSearchTexts(coin.value),
+];
 
 /// The coins table's columns. The ids name saved layouts, so they never change.
 final List<TableColumn<Coin>> coinColumns = [

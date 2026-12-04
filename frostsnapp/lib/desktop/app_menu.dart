@@ -31,6 +31,12 @@ List<AppMenu> appMenus(
     const AppMenuItem('Open PSBT…', OpenPsbtIntent()),
     const AppMenuItem('Export Labels…', ExportLabelsIntent()),
     const AppMenuItem('Import Labels…', ImportLabelsIntent()),
+    const AppMenuItem(
+      'Export Transactions as CSV…',
+      ExportTransactionsCsvIntent(),
+    ),
+    const AppMenuItem('Export Coins as CSV…', ExportCoinsCsvIntent()),
+    const AppMenuItem('Export Addresses as CSV…', ExportAddressesCsvIntent()),
     // macOS keeps Settings in the application menu.
     if (platform != TargetPlatform.macOS)
       const AppMenuItem('Settings…', OpenSettingsIntent()),
@@ -43,6 +49,7 @@ List<AppMenu> appMenus(
       balanceHidden ? 'Show Balance' : 'Hide Balance',
       const ToggleHideBalanceIntent(),
     ),
+    const AppMenuItem('Find…', FindIntent()),
   ]),
   const AppMenu('Wallet', [
     AppMenuItem('Send…', SendIntent()),

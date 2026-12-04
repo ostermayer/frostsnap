@@ -64,6 +64,21 @@ void showOwnedAddressInReceive(
   showAddressInReceive(context, walletCtx, info, verify: verify);
 }
 
+/// The derivation path of `address`, one of the wallet's own at `index` on its keychain, from the
+/// wallet's key, as Receive shows it: "0/0/1/7" for change address 7. Empty when the wallet
+/// doesn't know the address.
+String derivationPathOf(
+  WalletContext walletCtx, {
+  required String address,
+  required int index,
+  required bool change,
+}) {
+  final info = change
+      ? _changeAddressInfo(walletCtx, address)
+      : walletCtx.wallet.getAddressInfo(index);
+  return info?.derivationPath.join('/') ?? '';
+}
+
 /// Receive derives a receive address from its index alone. A change address is looked up by its
 /// script instead.
 AddressInfo? _changeAddressInfo(WalletContext walletCtx, String address) {
