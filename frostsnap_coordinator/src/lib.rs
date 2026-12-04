@@ -24,6 +24,7 @@ pub use frostsnap_comms;
 pub use frostsnap_core;
 pub use serial_port::*;
 pub mod settings;
+pub mod table_layout;
 pub use firmware::{
     FirmwareBin, FirmwareUpgradeEligibility, FirmwareValidationError, FirmwareVersion,
     ValidatedFirmwareBin, VersionNumber,

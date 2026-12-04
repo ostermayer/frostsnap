@@ -10,6 +10,8 @@ pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::Persisted;
 use frostsnap_coordinator::settings::Settings as RSettings;
 pub use frostsnap_coordinator::settings::{Appearance, ElectrumEnabled};
+pub use frostsnap_coordinator::table_layout::{ColumnSort, ColumnWidth, DesktopTable, TableLayout};
+use frostsnap_core::KeyId;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -151,6 +153,60 @@ impl Settings {
         sub_electrum_settings,
         ElectrumSettings
     );
+
+    /// How the user left `table` for `wallet`, or `None` while it keeps the app's defaults.
+    #[frb(sync)]
+    pub fn table_layout(&self, wallet: KeyId, table: DesktopTable) -> Option<TableLayout> {
+        self.settings.table_layouts.get(&(wallet, table)).cloned()
+    }
+
+    pub fn set_table_layout(
+        &mut self,
+        wallet: KeyId,
+        table: DesktopTable,
+        layout: TableLayout,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        self.settings.mutate2(&mut *db, |settings, update| {
+            settings.set_table_layout(wallet, table, layout, update)
+        })
+    }
+
+    /// Drop `wallet`'s table layouts, once the wallet is deleted. A layout holds no wallet data,
+    /// but the key id it is stored under would outlive the wallet.
+    pub fn forget_table_layouts(&mut self, wallet: KeyId) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        self.settings.mutate2(&mut *db, |settings, update| {
+            settings.forget_table_layouts(|kept| kept != wallet, update);
+            Ok(())
+        })
+    }
+
+    /// Drop the table layouts of wallets deleted since they were saved, for a deletion the app
+    /// stopped partway through. A failure is logged, since a launch has to go on, and the next
+    /// launch tries again.
+    pub(crate) fn forget_table_layouts_of_deleted_wallets(&mut self, coord: &Coordinator) {
+        // Asked before the database is locked: the coordinator takes its own lock first and
+        // then the database's, so holding them the other way round could deadlock.
+        let deleted = self
+            .settings
+            .table_layouts
+            .keys()
+            .map(|(wallet, _)| *wallet)
+            .filter(|wallet| coord.get_frost_key(*wallet).is_none())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut db = self.db.lock().unwrap();
+        let forgotten = self.settings.mutate2(&mut *db, |settings, update| {
+            settings.forget_table_layouts(|wallet| !deleted.contains(&wallet), update);
+            Ok(())
+        });
+        if let Err(err) = forgotten {
+            tracing::error!(
+                err = err.to_string(),
+                "failed to forget a deleted wallet's table layouts"
+            );
+        }
+    }
 
     /// Finish the wallet deletions the app stopped partway through, in every network's wallet.
     /// A failure is logged, since a launch has to go on, and the next launch tries again.
@@ -450,6 +506,31 @@ pub enum _Appearance {
     System,
     Light,
     Dark,
+}
+
+#[frb(mirror(DesktopTable))]
+pub enum _DesktopTable {
+    Transactions,
+    Coins,
+    Addresses,
+}
+
+#[frb(mirror(TableLayout))]
+pub struct _TableLayout {
+    pub widths: Vec<ColumnWidth>,
+    pub sort: Option<ColumnSort>,
+}
+
+#[frb(mirror(ColumnWidth))]
+pub struct _ColumnWidth {
+    pub column: String,
+    pub width: f64,
+}
+
+#[frb(mirror(ColumnSort))]
+pub struct _ColumnSort {
+    pub column: String,
+    pub ascending: bool,
 }
 
 #[frb(mirror(ElectrumEnabled))]

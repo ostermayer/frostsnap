@@ -1,9 +1,11 @@
 use crate::{
     bitcoin::chain_sync::{default_backup_electrum_server, default_electrum_server},
     persist::Persist,
+    table_layout::{DesktopTable, TableLayout},
 };
 use bdk_chain::{bitcoin, rusqlite_impl::migrate_schema};
 use core::str::FromStr;
+use frostsnap_core::KeyId;
 use rusqlite::params;
 use std::collections::BTreeMap;
 use tracing::{event, Level};
@@ -79,6 +81,24 @@ pub struct Settings {
     pub hide_balance: bool,
     /// `None` until the user picks one, so each platform can keep its own default.
     pub appearance: Option<Appearance>,
+    /// How the user left each wallet's desktop tables.
+    pub table_layouts: BTreeMap<(KeyId, DesktopTable), TableLayout>,
+}
+
+/// Where a table's layout is stored: one row per wallet and table.
+fn table_layout_key(wallet: KeyId, table: DesktopTable) -> String {
+    format!("{TABLE_LAYOUT_PREFIX}{table}_{wallet}")
+}
+
+const TABLE_LAYOUT_PREFIX: &str = "table_layout_";
+
+/// The wallet and table a stored layout belongs to, from its key.
+fn parse_table_layout_key(key: &str) -> Option<(KeyId, DesktopTable)> {
+    let (table, wallet) = key.strip_prefix(TABLE_LAYOUT_PREFIX)?.split_once('_')?;
+    Some((
+        KeyId::from_str(wallet).ok()?,
+        DesktopTable::from_str(table).ok()?,
+    ))
 }
 
 impl Settings {
@@ -92,6 +112,54 @@ impl Settings {
 
     pub fn set_appearance(&mut self, value: Appearance, mutations: &mut Vec<Mutation>) {
         self.mutate(Mutation::SetAppearance { value }, mutations);
+    }
+
+    /// Keep how the user left `table` for `wallet`. A layout this app could not have written is
+    /// refused, so nothing it holds is stored unchecked.
+    pub fn set_table_layout(
+        &mut self,
+        wallet: KeyId,
+        table: DesktopTable,
+        layout: TableLayout,
+        mutations: &mut Vec<Mutation>,
+    ) -> anyhow::Result<()> {
+        if !layout.is_valid() {
+            return Err(anyhow::anyhow!("invalid table layout"));
+        }
+        self.mutate(
+            Mutation::SetTableLayout {
+                wallet,
+                table,
+                layout,
+            },
+            mutations,
+        );
+        Ok(())
+    }
+
+    /// Drop the table layouts of every wallet `keep` rejects, such as a wallet just deleted,
+    /// and any stored layout this app can't read. A layout's key names its wallet, so none may
+    /// outlive the wallet.
+    pub fn forget_table_layouts(
+        &mut self,
+        keep: impl Fn(KeyId) -> bool,
+        mutations: &mut Vec<Mutation>,
+    ) {
+        let gone = self
+            .table_layouts
+            .keys()
+            .filter(|(wallet, _)| !keep(*wallet))
+            .copied()
+            .collect::<Vec<_>>();
+        for (wallet, table) in gone {
+            self.mutate(Mutation::ForgetTableLayout { wallet, table }, mutations);
+        }
+        let kept = self
+            .table_layouts
+            .keys()
+            .map(|(wallet, table)| table_layout_key(*wallet, *table))
+            .collect();
+        self.mutate(Mutation::DropUnreadableTableLayouts { kept }, mutations);
     }
 
     pub fn get_electrum_server(&self, network: bitcoin::Network) -> String {
@@ -171,6 +239,18 @@ impl Settings {
             Mutation::SetAppearance { value } => {
                 self.appearance = Some(value);
             }
+            Mutation::SetTableLayout {
+                wallet,
+                table,
+                layout,
+            } => {
+                self.table_layouts.insert((wallet, table), layout);
+            }
+            Mutation::ForgetTableLayout { wallet, table } => {
+                self.table_layouts.remove(&(wallet, table));
+            }
+            // Loading skipped them, so memory has none.
+            Mutation::DropUnreadableTableLayouts { .. } => {}
         }
     }
 }
@@ -197,6 +277,20 @@ pub enum Mutation {
     },
     SetAppearance {
         value: Appearance,
+    },
+    SetTableLayout {
+        wallet: KeyId,
+        table: DesktopTable,
+        layout: TableLayout,
+    },
+    ForgetTableLayout {
+        wallet: KeyId,
+        table: DesktopTable,
+    },
+    /// Remove every stored layout row but the `kept` keys: rows loading skipped because they
+    /// don't read as a layout.
+    DropUnreadableTableLayouts {
+        kept: Vec<String>,
     },
 }
 
@@ -253,6 +347,19 @@ impl Persist<rusqlite::Connection> for Settings {
                             continue;
                         }
                     },
+                    layout if layout.starts_with(TABLE_LAYOUT_PREFIX) => {
+                        match (parse_table_layout_key(layout), TableLayout::decode(&value)) {
+                            (Some((wallet, table)), Some(layout)) => Mutation::SetTableLayout {
+                                wallet,
+                                table,
+                                layout,
+                            },
+                            _ => {
+                                event!(Level::WARN, key = key, "invalid table layout setting");
+                                continue;
+                            }
+                        }
+                    }
                     electrum_server if electrum_server.starts_with("electrum_server_") => {
                         let network = electrum_server.strip_prefix("electrum_server_").unwrap();
                         match bitcoin::Network::from_str(network) {
@@ -393,6 +500,36 @@ impl Persist<rusqlite::Connection> for Settings {
                         params!["appearance", value.to_string()],
                     )?;
                 }
+                Mutation::SetTableLayout {
+                    wallet,
+                    table,
+                    layout,
+                } => {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
+                        params![table_layout_key(wallet, table), layout.encode()],
+                    )?;
+                }
+                Mutation::ForgetTableLayout { wallet, table } => {
+                    conn.execute(
+                        "DELETE FROM fs_app_global_settings WHERE key = ?1",
+                        params![table_layout_key(wallet, table)],
+                    )?;
+                }
+                Mutation::DropUnreadableTableLayouts { kept } => {
+                    let stored = conn
+                        .prepare("SELECT key FROM fs_app_global_settings")?
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for key in stored {
+                        if key.starts_with(TABLE_LAYOUT_PREFIX) && !kept.contains(&key) {
+                            conn.execute(
+                                "DELETE FROM fs_app_global_settings WHERE key = ?1",
+                                params![key],
+                            )?;
+                        }
+                    }
+                }
             }
         }
 
@@ -421,6 +558,138 @@ mod test {
             let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
             assert_eq!(reloaded.appearance, Some(appearance));
         }
+    }
+
+    fn wallet(byte: u8) -> KeyId {
+        KeyId([byte; 32])
+    }
+
+    fn widths(width: f64) -> TableLayout {
+        use crate::table_layout::{ColumnSort, ColumnWidth};
+        TableLayout {
+            widths: vec![ColumnWidth {
+                column: "amount".into(),
+                width,
+            }],
+            sort: Some(ColumnSort {
+                column: "label".into(),
+                ascending: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn table_layouts_round_trip_per_wallet_and_table() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .mutate2(&mut conn, |settings, update| {
+                settings.set_table_layout(wallet(1), DesktopTable::Coins, widths(150.0), update)?;
+                settings.set_table_layout(wallet(2), DesktopTable::Coins, widths(200.0), update)?;
+                settings.set_table_layout(
+                    wallet(1),
+                    DesktopTable::Transactions,
+                    widths(250.0),
+                    update,
+                )
+            })
+            .unwrap();
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        let layout = |key, table| reloaded.table_layouts.get(&(wallet(key), table)).cloned();
+        assert_eq!(layout(1, DesktopTable::Coins), Some(widths(150.0)));
+        assert_eq!(layout(2, DesktopTable::Coins), Some(widths(200.0)));
+        assert_eq!(layout(1, DesktopTable::Transactions), Some(widths(250.0)));
+        assert_eq!(layout(2, DesktopTable::Addresses), None);
+    }
+
+    #[test]
+    fn a_layout_this_app_could_not_write_is_refused_and_ignored() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        let refused = settings.mutate2(&mut conn, |settings, update| {
+            settings.set_table_layout(wallet(1), DesktopTable::Coins, widths(f64::NAN), update)
+        });
+        assert!(refused.is_err());
+        assert!(settings.table_layouts.is_empty());
+
+        for (key, value) in [
+            (
+                table_layout_key(wallet(1), DesktopTable::Coins),
+                "{".to_string(),
+            ),
+            ("table_layout_sideways_00".to_string(), widths(1.0).encode()),
+            (
+                "table_layout_coins_nothex".to_string(),
+                widths(1.0).encode(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(reloaded.table_layouts.is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_wallets_layouts_removes_them_from_disk() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .mutate2(&mut conn, |settings, update| {
+                for table in DesktopTable::ALL {
+                    settings.set_table_layout(wallet(1), table, widths(150.0), update)?;
+                }
+                settings.set_table_layout(wallet(2), DesktopTable::Coins, widths(200.0), update)
+            })
+            .unwrap();
+        settings
+            .mutate2(&mut conn, |settings, update| {
+                settings.forget_table_layouts(|key| key == wallet(2), update);
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert_eq!(
+            reloaded.table_layouts.keys().copied().collect::<Vec<_>>(),
+            vec![(wallet(2), DesktopTable::Coins)]
+        );
+    }
+
+    #[test]
+    fn forgetting_layouts_also_removes_unreadable_ones_from_disk() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .mutate2(&mut conn, |settings, update| {
+                settings.set_table_layout(wallet(2), DesktopTable::Coins, widths(200.0), update)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO fs_app_global_settings (key, value) VALUES (?1, '{')",
+            params![table_layout_key(wallet(1), DesktopTable::Coins)],
+        )
+        .unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .mutate2(&mut conn, |settings, update| {
+                settings.forget_table_layouts(|_| true, update);
+                Ok(())
+            })
+            .unwrap();
+        let stored = conn
+            .prepare("SELECT key FROM fs_app_global_settings")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            vec![table_layout_key(wallet(2), DesktopTable::Coins)]
+        );
     }
 
     #[test]

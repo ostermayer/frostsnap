@@ -125,8 +125,9 @@ fn load_internal(
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
     let coordinator = Coordinator(coordinator);
-    let settings = Settings::new(db.clone(), app_dir)?;
+    let mut settings = Settings::new(db.clone(), app_dir)?;
     settings.finish_pending_deletions(&coordinator);
+    settings.forget_table_layouts_of_deleted_wallets(&coordinator);
     let app_state = AppCtx {
         settings: RustAutoOpaque::new(settings),
         psbt_manager: RustAutoOpaque::new(PsbtManager::new(db.clone())),
