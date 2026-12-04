@@ -4,7 +4,12 @@
 //! value — holding, dropping, or rebuilding one costs the wallet nothing.
 
 use flutter_rust_bridge::frb;
-use frostsnap_coordinator::bitcoin::{labels::stored_label, send as coord_send};
+use frostsnap_coordinator::bitcoin::{
+    labels::{payment_labels, send_label, stored_label},
+    send as coord_send,
+    wallet::CoordSuperWallet,
+};
+use frostsnap_coordinator::frostsnap_core::bitcoin_transaction::TransactionTemplate;
 use frostsnap_coordinator::frostsnap_core::tweak::BitcoinAccount;
 
 use super::coordinator::Coordinator;
@@ -14,35 +19,59 @@ use crate::frb_generated::RustAutoOpaque;
 
 /// A finished coin selection that has reserved nothing.
 #[frb(opaque)]
-pub struct SendPlan(pub(crate) coord_send::SendPlan);
+pub struct SendPlan {
+    pub(crate) plan: coord_send::SendPlan,
+    /// Each recipient of the form, in the form's order, by its place among the plan's
+    /// recipients. Planning pays send max after the fixed amounts, wherever the form has it.
+    places: Vec<usize>,
+}
+
+impl From<coord_send::SendPlan> for SendPlan {
+    /// A plan whose recipients are in the form's order already, such as a consolidation's one.
+    fn from(plan: coord_send::SendPlan) -> Self {
+        let places = (0..plan.recipient_count()).collect();
+        Self { plan, places }
+    }
+}
 
 impl SendPlan {
+    pub(crate) fn new(plan: coord_send::SendPlan, places: Vec<usize>) -> Self {
+        debug_assert_eq!(places.len(), plan.recipient_count());
+        Self { plan, places }
+    }
+
+    /// Where the committed transaction pays the form's recipient `index`.
+    fn recipient_vout(&self, index: usize) -> Option<u32> {
+        self.plan.recipient_vout(*self.places.get(index)?)
+    }
+
     #[frb(sync, type_64bit_int)]
     pub fn fee(&self) -> u64 {
-        self.0.fee()
+        self.plan.fee()
     }
 
     #[frb(sync, type_64bit_int)]
     pub fn change_value(&self) -> Option<u64> {
-        self.0.change_value()
+        self.plan.change_value()
     }
 
-    /// What the plan pays this recipient. The review screen must read the amount from here
-    /// rather than re-asking the wallet: under send max the wallet's answer tracks deposits
-    /// that land after planning, and the plan does not.
+    /// What the plan pays the form's recipient `index`. The review screen must read the amount
+    /// from here rather than re-asking the wallet: under send max the wallet's answer tracks
+    /// deposits that land after planning, and the plan does not.
     #[frb(sync, type_64bit_int)]
     pub fn recipient_value(&self, index: u32) -> Option<u64> {
-        self.0.recipient_value(index as usize)
+        let place = *self.places.get(index as usize)?;
+        self.plan.recipient_value(place)
     }
 
     #[frb(sync)]
     pub fn input_count(&self) -> u32 {
-        self.0.input_count() as u32
+        self.plan.input_count() as u32
     }
 
     #[frb(sync, type_64bit_int)]
     pub fn input_total(&self) -> u64 {
-        self.0.input_total()
+        self.plan.input_total()
     }
 }
 
@@ -81,7 +110,7 @@ impl SuperWallet {
             .lock()
             .unwrap()
             .plan_consolidate_wallet(master_appkey, feerate, max_inputs.map(|n| n as usize))
-            .map(SendPlan)
+            .map(SendPlan::from)
             .map_err(ConsolidatePlanError::from)
     }
 
@@ -98,7 +127,7 @@ impl SuperWallet {
             .lock()
             .unwrap()
             .plan_consolidate_stranded(master_appkey, feerate, max_inputs.map(|n| n as usize))
-            .map(SendPlan)
+            .map(SendPlan::from)
             .map_err(ConsolidatePlanError::from)
     }
 
@@ -124,18 +153,72 @@ impl SuperWallet {
                 "A label needs at least one visible character."
             ));
         }
+        let master_appkey = plan.plan.master_appkey();
+        self.commit_labelled(coord, plan, |wallet, template| {
+            wallet.label_send(master_appkey, template, &label)
+        })
+    }
+
+    /// [`Self::commit_send`] for a send of payments, with `labels` naming each of the form's
+    /// recipients in the form's order. A send of one payment is labelled exactly as
+    /// [`Self::commit_send`] labels it. With several, each payment's output keeps its own label,
+    /// and the transaction and its change are named after them all (see
+    /// [`frostsnap_coordinator::bitcoin::labels::send_label`]). Every label is checked before the
+    /// plan commits. A plan that pays no recipient, such as a consolidation, commits through
+    /// [`Self::commit_send`].
+    #[frb(sync)]
+    pub fn commit_send_labelled(
+        &self,
+        coord: RustAutoOpaque<Coordinator>,
+        plan: &SendPlan,
+        labels: Vec<String>,
+    ) -> anyhow::Result<UnsignedTx> {
+        if labels.len() != plan.places.len() {
+            return Err(anyhow::anyhow!("Every payment needs a label."));
+        }
+        let labels = payment_labels(&labels)?;
+        let vouts = (0..labels.len())
+            .map(|index| plan.recipient_vout(index))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| anyhow::anyhow!("the plan pays fewer payments than the form"))?;
+        let payments = vouts.into_iter().zip(labels).collect::<Vec<_>>();
+        let master_appkey = plan.plan.master_appkey();
+        self.commit_labelled(coord, plan, |wallet, template| {
+            wallet.label_send_payments(master_appkey, template, &payments)
+        })
+    }
+
+    /// Commit `plan` and `label` the transaction it makes, under one hold of the wallet, so a
+    /// send is never seen committed and unlabelled.
+    fn commit_labelled(
+        &self,
+        coord: RustAutoOpaque<Coordinator>,
+        plan: &SendPlan,
+        label: impl FnOnce(&mut CoordSuperWallet, &TransactionTemplate) -> anyhow::Result<()>,
+    ) -> anyhow::Result<UnsignedTx> {
+        let master_appkey = plan.plan.master_appkey();
         // The wallet only has the default account today; naming it here keeps that assumption
         // at one visible call site.
         let reserved = coord
             .blocking_read()
             .0
             .inner()
-            .reserved_change_indices(plan.0.master_appkey(), BitcoinAccount::default());
+            .reserved_change_indices(master_appkey, BitcoinAccount::default());
         let mut inner = self.inner.lock().unwrap();
-        let template_tx = inner.commit_send(&plan.0, reserved)?;
-        inner.label_send(plan.0.master_appkey(), &template_tx, &label)?;
-        UnsignedTx::new(template_tx, plan.0.master_appkey())
+        let template_tx = inner.commit_send(&plan.plan, reserved)?;
+        label(&mut inner, &template_tx)?;
+        UnsignedTx::new(template_tx, master_appkey)
             .ok_or_else(|| anyhow::anyhow!("the committed transaction spends none of our coins"))
+    }
+}
+
+/// What a send of payments labelled `labels` will be called, as
+/// [`SuperWallet::commit_send_labelled`] names it, for the form to show before Sign.
+#[frb(sync)]
+pub fn send_label_of(labels: Vec<String>) -> String {
+    match payment_labels(&labels) {
+        Ok(labels) => send_label(&labels),
+        Err(_) => String::new(),
     }
 }
 
@@ -171,7 +254,7 @@ mod test {
             )
             .unwrap();
         assert!(plan.change_value().is_some(), "the fixture pays change");
-        SendPlan(plan)
+        SendPlan::from(plan)
     }
 
     fn label(w: &TestWallet, r: LabelRefFfi) -> Option<String> {
@@ -237,6 +320,113 @@ mod test {
         assert_eq!(
             label(&w, LabelRefFfi::Output(change)).as_deref(),
             Some("Rent")
+        );
+    }
+
+    /// A send of two payments, send max first, labelled one label per payment. Planning pays send
+    /// max last, so the labels must follow each payment to its own output.
+    #[test]
+    fn each_payment_keeps_its_label_wherever_planning_puts_it() {
+        use crate::api::transaction::ConfirmationTarget;
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let coord = RustAutoOpaque::new(signer.coordinator);
+        let state = w
+            .super_wallet
+            .build_tx(coord.clone(), signer.master_appkey)
+            .unwrap();
+        state.set_confirmation_target(ConfirmationTarget::Custom(1.0));
+        let [rest, rent] = [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+        ]
+        .map(|a| {
+            bitcoin::Address::from_str(a)
+                .unwrap()
+                .require_network(NETWORK)
+                .unwrap()
+        });
+        state.set_address(0, &rest);
+        state.set_send_max(0);
+        state.set_address(1, &rent);
+        state.set_amount(1, 30_000);
+        let plan = state.try_finish(100).unwrap();
+
+        let unsigned = w
+            .super_wallet
+            .commit_send_labelled(coord, &plan, vec!["Rest".into(), "Rent".into()])
+            .unwrap();
+        let tx = unsigned.details();
+        let label_paying = |address: &bitcoin::Address| {
+            let vout = tx
+                .inner
+                .output
+                .iter()
+                .position(|txout| txout.script_pubkey == address.script_pubkey())
+                .unwrap();
+            label(&w, LabelRefFfi::Output(format!("{}:{vout}", tx.txid)))
+        };
+        assert_eq!(label_paying(&rest).as_deref(), Some("Rest"));
+        assert_eq!(label_paying(&rent).as_deref(), Some("Rent"));
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(tx.txid.clone())).as_deref(),
+            Some("Rest, Rent")
+        );
+    }
+
+    /// Every payment needs a label the wallet keeps, and the form needs one label per payment.
+    #[test]
+    fn every_payment_needs_a_label_the_wallet_keeps() {
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let coord = RustAutoOpaque::new(signer.coordinator);
+        let plan = plan(&w);
+        for labels in [vec![], vec!["Rent".into(), "Gym".into()], vec![" ".into()]] {
+            assert!(w
+                .super_wallet
+                .commit_send_labelled(coord.clone(), &plan, labels)
+                .is_err());
+        }
+        assert_eq!(
+            send_label_of(vec!["Rent".into(), "Gym".into()]),
+            "Rent, Gym"
+        );
+        assert_eq!(send_label_of(vec!["Rent".into(), " ".into()]), "");
+    }
+
+    /// A consolidation pays no recipient, and commits with the one label the user gave it, on
+    /// its transaction and its change. A label of nothing visible is still refused.
+    #[test]
+    fn a_consolidation_commits_with_its_label() {
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        for index in 3..6 {
+            w.fund(index, 100_000);
+        }
+        let coord = RustAutoOpaque::new(signer.coordinator);
+        let plan = w
+            .super_wallet
+            .plan_consolidate_wallet(w.master_appkey, 1.0, None)
+            .unwrap();
+        assert!(w
+            .super_wallet
+            .commit_send(coord.clone(), &plan, " ".into())
+            .is_err());
+        let unsigned = w
+            .super_wallet
+            .commit_send(coord, &plan, "Merge".into())
+            .unwrap();
+        let tx = unsigned.details();
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(tx.txid.clone())).as_deref(),
+            Some("Merge")
+        );
+        let change = format!("{}:{}", tx.txid, change_vout(&tx));
+        assert_eq!(
+            label(&w, LabelRefFfi::Output(change)).as_deref(),
+            Some("Merge")
         );
     }
 

@@ -85,6 +85,9 @@ Widget? amountErrorText(
     'the Coins page.',
   ),
   AmountError_UnspecifiedAddress() => Text('No recipient address.'),
+  AmountError_TakenByOtherPayments() => Text(
+    'The other payments take the whole balance.',
+  ),
   AmountError_AmountBelowDust(:final minNonDust) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [Text('Minimum amount is '), display(minNonDust.toInt())],

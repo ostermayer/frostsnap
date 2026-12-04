@@ -518,7 +518,7 @@ mod test {
             .unwrap();
         let unsigned = w
             .super_wallet
-            .commit_send(coord.clone(), &SendPlan(plan), "Rent".into())
+            .commit_send(coord.clone(), &SendPlan::from(plan), "Rent".into())
             .unwrap();
         coord
             .blocking_read()

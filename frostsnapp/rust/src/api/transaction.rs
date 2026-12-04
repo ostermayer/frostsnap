@@ -189,12 +189,12 @@ impl BuildTxInner {
             .unwrap()
             .calculate_avaliable_value(
                 master_appkey,
-                self.addresses_from(recipient),
+                self.addresses(),
                 feerate,
                 max_inputs.map(|n| n as usize),
                 &self.coins,
             );
-        Some(available.max(0) as u64)
+        Some(self.left_for(recipient, available))
     }
 
     /// What automatic send max could pay `recipient` if no coin were frozen and nothing capped
@@ -210,21 +210,35 @@ impl BuildTxInner {
             .inner
             .lock()
             .unwrap()
-            .calculate_avaliable_value_if_unfrozen(
-                master_appkey,
-                self.addresses_from(recipient),
-                feerate,
-            );
-        Some(available.max(0) as u64)
+            .calculate_avaliable_value_if_unfrozen(master_appkey, self.addresses(), feerate);
+        Some(self.left_for(recipient, available))
     }
 
-    /// The addresses a send to `recipient` pays alongside it.
-    fn addresses_from(&self, recipient: u32) -> Vec<Address> {
+    /// Every address the send pays. Each one's output adds to the fee, whoever's amount is asked
+    /// about.
+    fn addresses(&self) -> Vec<Address> {
         self.recipients
             .iter()
-            .skip(recipient.saturating_sub(1) as usize)
             .filter_map(|r| r.address.clone())
             .collect()
+    }
+
+    /// What `available`, the most the coins pay once the fee is met, leaves for `recipient`
+    /// after the other recipients' fixed amounts. Send max takes the rest, so it takes nothing
+    /// from the others.
+    fn left_for(&self, recipient: u32, available: i64) -> u64 {
+        let others = i64::try_from(self.others_fixed(recipient)).unwrap_or(i64::MAX);
+        available.saturating_sub(others).max(0) as u64
+    }
+
+    /// What the recipients other than `recipient` pay in fixed amounts.
+    fn others_fixed(&self, recipient: u32) -> u64 {
+        self.recipients
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != recipient as usize)
+            .filter_map(|(_, r)| r.amount?.value())
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -409,6 +423,18 @@ impl BuildTxState {
         (inner.recipients.len() - 1) as u32
     }
 
+    /// The first recipient before `recipient` that pays the same address, if any. Paying one
+    /// address twice in a send is almost always a slip, so the form flags the later payment.
+    #[frb(sync)]
+    pub fn address_paid_before(&self, recipient: u32) -> Option<u32> {
+        let inner = self.inner.read().unwrap();
+        let address = inner.recipients.get(recipient as usize)?.address.as_ref()?;
+        inner.recipients[..recipient as usize]
+            .iter()
+            .position(|r| r.address.as_ref() == Some(address))
+            .map(|i| i as u32)
+    }
+
     /// Determines the target feerate.
     ///
     /// If confirmation target is not `Custom`, this value uses the `ConfirmationEstimates` to
@@ -505,7 +531,7 @@ impl BuildTxState {
     /// it is passed back through `SuperWallet::commit_send`.
     #[frb(sync)]
     pub fn try_finish(&self, max_inputs: u32) -> Result<SendPlan, TryFinishTxError> {
-        let (request, feerate) = {
+        let (request, feerate, places) = {
             let inner = self.inner.read().unwrap();
             let feerate = inner.feerate().ok_or(TryFinishTxError::MissingFeerate)?;
             let recipients = inner
@@ -532,10 +558,18 @@ impl BuildTxState {
                 coins: inner.coins.clone(),
                 ..Default::default()
             };
+            // Planning pays send max after every fixed amount, so each recipient's place among
+            // the plan's is kept for the review and the labels to find it.
+            let last = recipients.len().saturating_sub(1);
+            let mut places = Vec::with_capacity(recipients.len());
             for (address, value) in recipients {
                 match value {
-                    Some(value) => request.recipients.push((address, value)),
+                    Some(value) => {
+                        places.push(request.recipients.len());
+                        request.recipients.push((address, value));
+                    }
                     None => {
+                        places.push(last);
                         let previous = request.drain.replace(address);
                         debug_assert!(
                             previous.is_none(),
@@ -544,7 +578,7 @@ impl BuildTxState {
                     }
                 }
             }
-            (request, feerate)
+            (request, feerate, places)
         };
         let plan = self
             .super_wallet
@@ -558,7 +592,7 @@ impl BuildTxState {
                 Some(max_inputs as usize),
             )
             .map_err(|err| TryFinishTxError::from_plan_error(&err))?;
-        Ok(SendPlan(plan))
+        Ok(SendPlan::new(plan, places))
     }
 
     #[frb(sync)]
@@ -714,9 +748,12 @@ impl BuildTxState {
                 0
             }
         };
+        // Nothing left once the other recipients are paid says nothing about the wallet, so only
+        // a recipient that pays alone, or beside send max, learns the wallet has nothing.
+        let others = self.inner.read().unwrap().others_fixed(recipient);
         // A wallet whose devices can't sign anything still has a balance to measure a typed amount
         // against.
-        if available == 0 && uncapped == 0 {
+        if available == 0 && uncapped == 0 && others == 0 {
             if if_unfrozen() > 0 {
                 return Err(AmountError::OnlyFrozenCoins);
             }
@@ -731,6 +768,9 @@ impl BuildTxState {
             .and_then(|r| r.amount)
             .ok_or(AmountError::UnspecifiedAmount)?
         {
+            AmountType::SendMax if available == 0 && uncapped == 0 => {
+                return Err(AmountError::TakenByOtherPayments)
+            }
             AmountType::SendMax => available,
             AmountType::Value(target) => {
                 if target > uncapped && target <= if_unfrozen() {
@@ -808,6 +848,8 @@ pub enum AmountError {
     OnlyFrozenCoins,
     /// The unfrozen coins can't cover the amount, and the frozen ones would.
     NeedsFrozenCoins,
+    /// Send max has nothing to pay once the form's other recipients take their fixed amounts.
+    TakenByOtherPayments,
 }
 
 #[derive(Debug)]
@@ -1239,6 +1281,140 @@ mod test {
         Address::from_str("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")
             .unwrap()
             .assume_checked()
+    }
+
+    /// With several recipients, each one can have what the coins pay once the fee and the other
+    /// recipients' fixed amounts are met. Without this every row offered the whole balance and
+    /// only planning found the shortfall.
+    #[test]
+    fn each_recipient_can_have_what_the_others_leave() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        state.set_address(1, &second_address());
+        let whole = state.available_amount(0, 100).unwrap();
+        assert_eq!(state.available_amount(1, 100), Some(whole));
+
+        state.set_amount(0, 30_000);
+        assert_eq!(state.available_amount(1, 100), Some(whole - 30_000));
+        assert_eq!(
+            state.available_amount(0, 100),
+            Some(whole),
+            "its own amount"
+        );
+        state.set_amount(1, whole - 30_000 + 1);
+        assert!(matches!(
+            state.amount(1, 100),
+            Err(AmountError::TargetExceedsAvailable { .. })
+        ));
+        state.set_amount(1, whole - 30_000);
+        assert!(state.amount(1, 100).is_ok());
+        assert!(state.try_finish(100).is_ok(), "the two together fit");
+    }
+
+    /// A recipient the others leave nothing for is told what the others take, not that the
+    /// wallet is empty or its coins all frozen: the wallet has coins, the other payments spend
+    /// them.
+    #[test]
+    fn a_payment_the_others_leave_nothing_for_says_so() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        state.set_address(1, &second_address());
+        let whole = state.available_amount(0, 100).unwrap();
+        state.set_amount(0, whole);
+        state.set_amount(1, 1_000);
+        assert!(matches!(
+            state.amount(1, 100),
+            Err(AmountError::TargetExceedsAvailable {
+                target: 1_000,
+                available: 0
+            })
+        ));
+        state.set_send_max(1);
+        assert!(matches!(
+            state.amount(1, 100),
+            Err(AmountError::TakenByOtherPayments)
+        ));
+
+        w.set_frozen(w.fund(5, 50_000), true);
+        state.set_amount(1, 1_000);
+        assert!(matches!(
+            state.amount(1, 100),
+            Err(AmountError::NeedsFrozenCoins)
+        ));
+    }
+
+    /// Planning pays send max after the fixed amounts, wherever the form has it. The review reads
+    /// each recipient's amount by its place in the form, so send max in the first row must not
+    /// read the second row's amount.
+    #[test]
+    fn a_plan_reads_each_recipient_back_by_its_place_in_the_form() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        state.set_address(1, &second_address());
+        state.set_send_max(0);
+        state.set_amount(1, 30_000);
+        let max = state.available_amount(0, 100).unwrap();
+
+        let plan = state.try_finish(100).unwrap();
+        assert_eq!(plan.recipient_value(0), Some(max));
+        assert_eq!(plan.recipient_value(1), Some(30_000));
+        assert_eq!(plan.recipient_value(2), None);
+    }
+
+    /// A second row the user added and hasn't filled in yet holds the plan back, so Sign never
+    /// pays fewer recipients than the form shows.
+    #[test]
+    fn an_added_second_recipient_holds_planning_back_until_it_is_complete() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        state.set_amount(0, 20_000);
+        assert!(state.try_finish(100).is_ok());
+
+        assert_eq!(state.add_recipient(), 1);
+        assert_eq!(state.recipient_count(), 2);
+        assert!(matches!(
+            state.try_finish(100),
+            Err(TryFinishTxError::IncompleteRecipientValues)
+        ));
+        state.set_address(1, &second_address());
+        state.set_amount(1, 10_000);
+        assert!(state.try_finish(100).is_ok());
+    }
+
+    /// The second payment to an address is flagged against the first, and a payment to its own
+    /// address is not flagged at all.
+    #[test]
+    fn a_second_payment_to_one_address_is_flagged() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        let first = state.recipient(0).unwrap().address.unwrap();
+        state.set_address(1, &second_address());
+        state.set_address(2, &first);
+
+        assert_eq!(state.address_paid_before(0), None);
+        assert_eq!(state.address_paid_before(1), None);
+        assert_eq!(state.address_paid_before(2), Some(0));
+        assert_eq!(state.address_paid_before(3), None, "no such recipient");
     }
 
     /// The same classification from what `plan_send` actually returns, not from errors built to
