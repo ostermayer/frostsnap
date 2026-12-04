@@ -68,19 +68,14 @@ class CoinsTable extends StatefulWidget {
   State<CoinsTable> createState() => CoinsTableState();
 }
 
-class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
+class CoinsTableState extends State<CoinsTable> {
   /// [coinKey]s of the chosen coins.
   Set<String> selection = {};
 
   /// Where a Shift-click extends from.
   String? _anchor;
 
-  final _menu = MenuController();
-  final _firstMenuItem = FocusNode(debugLabel: 'first coin menu item');
-
-  @override
-  MenuController get rowMenu => _menu;
-  String? _menuCoin;
+  final _menu = GlobalKey<RowMenuState<List<Coin>>>();
 
   /// Holds the keyboard when no row does, so Select All reaches the table
   /// as soon as it shows, and again after a button that had the keyboard
@@ -117,7 +112,6 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
   void dispose() {
     _layout.removeListener(_relayout);
     _layout.dispose();
-    _firstMenuItem.dispose();
     _tableFocus.dispose();
     super.dispose();
   }
@@ -138,9 +132,6 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
     for (final coin in widget.coins)
       if (selection.contains(coinKey(coin))) coin,
   ];
-
-  Coin? _coin(String? key) =>
-      widget.coins.where((coin) => coinKey(coin) == key).firstOrNull;
 
   bool get _extendKey => defaultTargetPlatform == TargetPlatform.macOS
       ? HardwareKeyboard.instance.isMetaPressed
@@ -226,18 +217,32 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
     () => selection = {for (final coin in widget.coins) coinKey(coin)},
   );
 
+  /// Opens the menu for [coin]. A coin among several picked opens it for all of them, as in a
+  /// file manager. Any other coin opens it for that coin alone, and leaves the pick as it is.
   void _showMenu(Coin coin, Offset globalPosition, bool fromKeyboard) {
-    final box = context.findRenderObject()! as RenderBox;
-    setState(() => _menuCoin = coinKey(coin));
-    _menu.open(position: box.globalToLocal(globalPosition));
-    // A menu opened from the keyboard takes the focus, so the arrow keys and
-    // Enter act on it rather than on the rows under it. Closing it hands the
-    // focus back to the row.
-    if (fromKeyboard) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _menu.isOpen) _firstMenuItem.requestFocus();
-      });
-    }
+    final key = coinKey(coin);
+    final targets = selection.contains(key)
+        ? [
+            for (final shown in _shown)
+              if (selection.contains(coinKey(shown))) coinKey(shown),
+          ]
+        : [key];
+    _menu.currentState?.open(
+      targets,
+      globalPosition,
+      fromKeyboard: fromKeyboard,
+    );
+  }
+
+  /// The coins a menu was opened for, as the list has them now. Coins spent since are left
+  /// out, and with none left the menu acts on nothing.
+  List<Coin>? _resolve(Object key) {
+    final keys = (key as List<String>).toSet();
+    final coins = [
+      for (final coin in _shown)
+        if (keys.contains(coinKey(coin))) coin,
+    ];
+    return coins.isEmpty ? null : coins;
   }
 
   /// Copies a coin's address. A change address, as in the Addresses tab,
@@ -247,10 +252,62 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
     widget.onCopyAddress(coin);
   }
 
-  /// Applies a menu choice to the coin as the list has it now.
-  void _onMenuCoin(void Function(Coin coin) action) {
-    final coin = _coin(_menuCoin);
-    if (coin != null) action(coin);
+  List<RowMenuItem<List<Coin>>> _menuItems() {
+    bool one(List<Coin> coins) => coins.length == 1;
+    String count(List<Coin> coins, String one, String verb) =>
+        coins.length == 1 ? one : '$verb ${coins.length} coins';
+    bool anyFrozen(List<Coin> coins) => coins.any((coin) => coin.frozen);
+    return [
+      RowMenuItem(
+        icon: Icons.copy_rounded,
+        label: (coins) => one(coins) && coins.single.isChange
+            ? 'Copy change address…'
+            : 'Copy address',
+        enabled: one,
+        onSelected: (coins) => _copyAddress(coins.single),
+      ),
+      RowMenuItem(
+        icon: Icons.tag_rounded,
+        label: (_) => 'Copy outpoint',
+        enabled: one,
+        onSelected: (coins) => widget.onCopyOutpoint(coins.single),
+      ),
+      RowMenuItem(
+        icon: Icons.north_east,
+        label: (coins) => count(coins, 'Spend this coin', 'Spend'),
+        // Never offered for a frozen coin; the wallet refuses one anyway.
+        enabled: (coins) => !anyFrozen(coins),
+        onSelected: widget.onSpend,
+      ),
+      // As the band's button: with any frozen, unfreezing them is what lets a spend work.
+      RowMenuItem(
+        icon: Icons.lock_rounded,
+        iconFor: (coins) =>
+            anyFrozen(coins) ? Icons.lock_open_rounded : Icons.lock_rounded,
+        label: (coins) => anyFrozen(coins)
+            ? count(coins, 'Unfreeze', 'Unfreeze')
+            : count(coins, 'Freeze', 'Freeze'),
+        onSelected: (coins) {
+          final frozen = !anyFrozen(coins);
+          widget.onSetFrozen([
+            for (final coin in coins)
+              if (coin.frozen != frozen) coin,
+          ], frozen);
+        },
+      ),
+      RowMenuItem(
+        icon: Icons.open_in_new_rounded,
+        label: (_) => 'View transaction in block explorer',
+        enabled: one,
+        onSelected: (coins) => widget.onExplore(coins.single),
+      ),
+      RowMenuItem(
+        icon: Icons.edit_rounded,
+        label: (_) => 'Edit label…',
+        enabled: one,
+        onSelected: (coins) => widget.onEditLabel(coins.single),
+      ),
+    ];
   }
 
   @override
@@ -258,55 +315,11 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
     final coins = widget.coins;
     final shown = _shown = _layout.sorted(coins);
     final chosen = _selected;
-    final menuCoin = _coin(_menuCoin);
 
-    return MenuAnchor(
-      controller: _menu,
-      menuChildren: [
-        MenuItemButton(
-          focusNode: _firstMenuItem,
-          leadingIcon: const Icon(Icons.copy_rounded),
-          onPressed: () => _onMenuCoin(_copyAddress),
-          child: Text(
-            menuCoin?.isChange == true
-                ? 'Copy change address…'
-                : 'Copy address',
-          ),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.tag_rounded),
-          onPressed: () => _onMenuCoin(widget.onCopyOutpoint),
-          child: const Text('Copy outpoint'),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.north_east),
-          // Never offered for a frozen coin; the wallet refuses one anyway.
-          onPressed: menuCoin == null || menuCoin.frozen
-              ? null
-              : () => _onMenuCoin((coin) => widget.onSpend([coin])),
-          child: const Text('Spend this coin'),
-        ),
-        MenuItemButton(
-          leadingIcon: Icon(
-            menuCoin?.frozen == true
-                ? Icons.lock_open_rounded
-                : Icons.lock_rounded,
-          ),
-          onPressed: () =>
-              _onMenuCoin((coin) => widget.onSetFrozen([coin], !coin.frozen)),
-          child: Text(menuCoin?.frozen == true ? 'Unfreeze' : 'Freeze'),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.open_in_new_rounded),
-          onPressed: () => _onMenuCoin(widget.onExplore),
-          child: const Text('View transaction in block explorer'),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.edit_rounded),
-          onPressed: () => _onMenuCoin(widget.onEditLabel),
-          child: const Text('Edit label…'),
-        ),
-      ],
+    return RowMenu<List<Coin>>(
+      key: _menu,
+      items: _menuItems(),
+      resolve: _resolve,
       // ⌘A (Ctrl+A elsewhere) and the Edit menu's Select All both arrive as
       // this intent, from whatever in the table has the keyboard.
       child: Actions(

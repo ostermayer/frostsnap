@@ -274,6 +274,9 @@ class TxTable extends StatefulWidget {
   final ValueChanged<TxTableRow> onEditLabel;
   final ValueChanged<TxTableRow> onExplore;
 
+  /// More choices for a row's menu, after the standard ones, such as fee bumping.
+  final List<RowMenuItem<TxTableRow>> moreMenuItems;
+
   /// Where the column widths and sort are kept. Without one they last while the table shows.
   final TableLayoutStore? layoutStore;
 
@@ -284,6 +287,7 @@ class TxTable extends StatefulWidget {
     required this.onCopyTxid,
     required this.onEditLabel,
     required this.onExplore,
+    this.moreMenuItems = const [],
     this.layoutStore,
   });
 
@@ -291,12 +295,8 @@ class TxTable extends StatefulWidget {
   State<TxTable> createState() => _TxTableState();
 }
 
-class _TxTableState extends State<TxTable> with ClosesRowMenu {
-  final _menu = MenuController();
-
-  @override
-  MenuController get rowMenu => _menu;
-  final _firstMenuItem = FocusNode(debugLabel: 'first transaction menu item');
+class _TxTableState extends State<TxTable> {
+  final _menu = GlobalKey<RowMenuState<TxTableRow>>();
 
   late final _layout = TableLayoutController<TxTableRow>(
     columns: txColumns,
@@ -306,11 +306,6 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
 
   /// The rows in the order the table shows them.
   List<TxTableRow> _shown = const [];
-
-  /// Where the menu was opened. The rows are rebuilt whenever the wallet
-  /// changes, so a choice is applied to the current row for that
-  /// transaction, not the one on screen when the menu opened.
-  (int, String)? _menuTarget;
 
   @override
   void initState() {
@@ -322,34 +317,23 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
   void dispose() {
     _layout.removeListener(_relayout);
     _layout.dispose();
-    _firstMenuItem.dispose();
     super.dispose();
   }
 
   void _relayout() => setState(() {});
 
-  void _showMenu(int index, Offset globalPosition, bool fromKeyboard) {
-    final box = context.findRenderObject()! as RenderBox;
-    // Rebuilt so the menu offers what applies to this row.
-    setState(() => _menuTarget = (index, _shown[index].txid));
-    _menu.open(position: box.globalToLocal(globalPosition));
-    // A menu opened from the keyboard takes the focus, so the arrow keys and
-    // Enter act on it rather than on the rows under it. Closing it hands the
-    // focus back to the row.
-    if (fromKeyboard) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _menu.isOpen) _firstMenuItem.requestFocus();
-      });
-    }
-  }
+  /// A row's menu is keyed by where it was and its txid. The rows are rebuilt whenever the
+  /// wallet changes, so a choice is applied to the current row for that transaction, not the
+  /// one on screen when the menu opened.
+  void _showMenu(int index, Offset globalPosition, bool fromKeyboard) =>
+      _menu.currentState?.open(
+        (index, _shown[index].txid),
+        globalPosition,
+        fromKeyboard: fromKeyboard,
+      );
 
-  void _run(ValueChanged<TxTableRow> action) {
-    final row = _currentMenuRow();
-    if (row != null) action(row);
-  }
-
-  TxTableRow? _currentMenuRow() {
-    final (index, txid) = _menuTarget ?? (-1, '');
+  TxTableRow? _resolve(Object key) {
+    final (index, txid) = key as (int, String);
     final rows = _shown;
     if (index >= 0 && index < rows.length && rows[index].txid == txid) {
       return rows[index];
@@ -358,38 +342,39 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
     return rows.where((row) => row.txid == txid).firstOrNull;
   }
 
+  List<RowMenuItem<TxTableRow>> _menuItems() => [
+    RowMenuItem(
+      icon: Icons.copy_rounded,
+      label: (_) => 'Copy transaction ID',
+      onSelected: widget.onCopyTxid,
+    ),
+    RowMenuItem(
+      icon: Icons.receipt_long_rounded,
+      label: (_) => 'Show details',
+      onSelected: widget.onOpen,
+    ),
+    RowMenuItem(
+      icon: Icons.open_in_new_rounded,
+      label: (_) => 'View in block explorer',
+      enabled: (row) => row.canExplore,
+      onSelected: widget.onExplore,
+    ),
+    RowMenuItem(
+      icon: Icons.edit_rounded,
+      label: (_) => 'Edit label…',
+      onSelected: widget.onEditLabel,
+    ),
+    ...widget.moreMenuItems,
+  ];
+
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
     final rows = _shown = _layout.sorted(widget.rows);
-    final menuRow = _menu.isOpen ? _currentMenuRow() : null;
-    return MenuAnchor(
-      controller: _menu,
-      menuChildren: [
-        MenuItemButton(
-          focusNode: _firstMenuItem,
-          leadingIcon: const Icon(Icons.copy_rounded),
-          onPressed: () => _run(widget.onCopyTxid),
-          child: const Text('Copy transaction ID'),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.receipt_long_rounded),
-          onPressed: () => _run(widget.onOpen),
-          child: const Text('Show details'),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.open_in_new_rounded),
-          onPressed: menuRow?.canExplore == true
-              ? () => _run(widget.onExplore)
-              : null,
-          child: const Text('View in block explorer'),
-        ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.edit_rounded),
-          onPressed: () => _run(widget.onEditLabel),
-          child: const Text('Edit label…'),
-        ),
-      ],
+    return RowMenu<TxTableRow>(
+      key: _menu,
+      items: _menuItems(),
+      resolve: _resolve,
       child: ScrollsWhenNarrow(
         minWidth: _layout.minWidth(columnScale(context)),
         child: Column(

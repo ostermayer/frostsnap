@@ -44,14 +44,9 @@ class AddressesTable extends StatefulWidget {
   State<AddressesTable> createState() => _AddressesTableState();
 }
 
-class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
+class _AddressesTableState extends State<AddressesTable> {
   bool _change = false;
-  final _menu = MenuController();
-
-  @override
-  MenuController get rowMenu => _menu;
-  final _firstMenuItem = FocusNode(debugLabel: 'first address menu item');
-  (bool, int)? _menuRow;
+  final _menu = GlobalKey<RowMenuState<AddressRow>>();
 
   /// The shown keychain's rows, read once per wallet update rather than on
   /// every rebuild: reading them walks the wallet in Rust.
@@ -82,28 +77,50 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
   void dispose() {
     _layout.removeListener(_relayout);
     _layout.dispose();
-    _firstMenuItem.dispose();
     super.dispose();
   }
 
-  AddressRow? _currentMenuRow(List<AddressRow> rows) {
-    final target = _menuRow;
-    if (target == null || target.$1 != _change) return null;
-    return rows.where((row) => row.index == target.$2).firstOrNull;
+  /// A row's menu is keyed by its keychain and index, and acts on the row as the list has it
+  /// now. The rows already read are searched, since reading them again walks the wallet.
+  AddressRow? _resolve(Object key) {
+    final (change, index) = key as (bool, int);
+    if (change != _change) return null;
+    return _rows?.where((row) => row.index == index).firstOrNull;
   }
 
-  void _showMenu(AddressRow row, Offset globalPosition, bool fromKeyboard) {
-    final box = context.findRenderObject()! as RenderBox;
-    setState(() => _menuRow = (row.isChange, row.index));
-    _menu.open(position: box.globalToLocal(globalPosition));
-    // A menu opened from the keyboard takes the focus, so the arrow keys and
-    // Enter act on it rather than on the rows under it. Closing it hands the
-    // focus back to the row.
-    if (fromKeyboard) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _menu.isOpen) _firstMenuItem.requestFocus();
-      });
-    }
+  void _showMenu(AddressRow row, Offset globalPosition, bool fromKeyboard) =>
+      _menu.currentState?.open(
+        (row.isChange, row.index),
+        globalPosition,
+        fromKeyboard: fromKeyboard,
+      );
+
+  List<RowMenuItem<AddressRow>> _menuItems() {
+    bool receive(AddressRow row) => !row.isChange;
+    return [
+      RowMenuItem(
+        icon: Icons.copy_rounded,
+        label: (row) => row.isChange ? 'Copy change address…' : 'Copy address',
+        onSelected: _copy,
+      ),
+      RowMenuItem(
+        icon: Icons.verified_user_outlined,
+        label: (_) => 'Verify on device',
+        shown: receive,
+        onSelected: widget.onVerify,
+      ),
+      RowMenuItem(
+        icon: Icons.qr_code_rounded,
+        label: (_) => 'Show in Receive',
+        shown: receive,
+        onSelected: widget.onShowInReceive,
+      ),
+      RowMenuItem(
+        icon: Icons.edit_rounded,
+        label: (_) => 'Edit label…',
+        onSelected: widget.onEditLabel,
+      ),
+    ];
   }
 
   /// A change address is the wallet's own, for its change. Handing it out
@@ -127,46 +144,14 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
     final lastUsed = _layout.isNatural
         ? rows.lastIndexWhere((row) => row.used)
         : null;
-    final menuRow = _currentMenuRow(rows);
-    // Applies a menu choice to the row as the list has it now.
-    void onMenuRow(ValueChanged<AddressRow> action) {
-      if (menuRow != null) action(menuRow);
-    }
-
-    final receiveRow = menuRow != null && !menuRow.isChange;
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
 
-    return MenuAnchor(
-      controller: _menu,
-      menuChildren: [
-        MenuItemButton(
-          focusNode: _firstMenuItem,
-          leadingIcon: const Icon(Icons.copy_rounded),
-          onPressed: () => onMenuRow(_copy),
-          child: Text(
-            menuRow?.isChange == true ? 'Copy change address…' : 'Copy address',
-          ),
-        ),
-        if (receiveRow) ...[
-          MenuItemButton(
-            leadingIcon: const Icon(Icons.verified_user_outlined),
-            onPressed: () => onMenuRow(widget.onVerify),
-            child: const Text('Verify on device'),
-          ),
-          MenuItemButton(
-            leadingIcon: const Icon(Icons.qr_code_rounded),
-            onPressed: () => onMenuRow(widget.onShowInReceive),
-            child: const Text('Show in Receive'),
-          ),
-        ],
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.edit_rounded),
-          onPressed: () => onMenuRow(widget.onEditLabel),
-          child: const Text('Edit label…'),
-        ),
-      ],
+    return RowMenu<AddressRow>(
+      key: _menu,
+      items: _menuItems(),
+      resolve: _resolve,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
