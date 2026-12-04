@@ -106,8 +106,10 @@ impl From<ImportSummary> for ImportSummaryFfi {
     }
 }
 
-/// Why an import changed nothing, for Dart to say in its own words. An import is one database
-/// transaction, so each of these leaves the wallet as it was.
+/// Why an import saved none of the file's labels or frozen coins, for Dart to say in its own
+/// words. The labels and freezes are one database transaction, so each of these keeps all of
+/// them out. Addresses the file showed were handed out can stay marked used, which only keeps
+/// Receive from offering them and sends from paying their change there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportLabelsError {
     /// The file belongs to another wallet.
@@ -115,6 +117,8 @@ pub enum ImportLabelsError {
     /// An earlier deletion of this wallet couldn't finish forgetting its labels and frozen
     /// coins, so nothing was imported.
     EarlierDeletion,
+    /// The database refused to mark the file's handed-out addresses as used.
+    AddressesNotSaved,
     /// The database refused the file's labels.
     LabelsNotSaved,
     /// The database refused the file's freezes or unfreezes.
@@ -246,6 +250,7 @@ impl SuperWallet {
                 let reason = match err {
                     ImportError::OtherWallet => ImportLabelsError::OtherWallet,
                     ImportError::Deletion(_) => ImportLabelsError::EarlierDeletion,
+                    ImportError::Addresses(_) => ImportLabelsError::AddressesNotSaved,
                     ImportError::Labels(_) => ImportLabelsError::LabelsNotSaved,
                     ImportError::Freezes(_) => ImportLabelsError::FreezesNotSaved,
                     ImportError::Commit(_) => ImportLabelsError::NotCommitted,
