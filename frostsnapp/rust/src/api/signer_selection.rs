@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use flutter_rust_bridge::frb;
+use frostsnap_core::device::NONCE_BATCH_SIZE;
 use frostsnap_core::schnorr_fun::frost::ShareIndex;
 use frostsnap_core::DeviceId;
 
@@ -118,6 +119,15 @@ impl SignerSelection {
                 .map(|device| (device.share_index, device.nonces)),
             usize::from(self.signers.threshold),
         )
+    }
+
+    /// The most inputs a remote proposal can have. This app holds nonces only for its own
+    /// devices, so it can't count what the other members' devices hold. A device signs a session
+    /// from one nonce stream, and a stream never holds more than one batch, so a bigger proposal
+    /// is one no device could sign.
+    #[frb(sync)]
+    pub fn max_remote_signable_inputs(&self) -> u32 {
+        NONCE_BATCH_SIZE
     }
 
     #[frb(sync)]
@@ -269,6 +279,15 @@ mod tests {
     fn fewer_than_threshold_shares_with_nonces_can_sign_nothing() {
         let selection = two_of([(A, 1, 30), (B, 2, 0), (C, 3, 0)]);
         assert_eq!(selection.max_signable_inputs(), 0);
+    }
+
+    #[test]
+    fn a_remote_proposal_is_not_capped_by_this_apps_nonces() {
+        // In a remote wallet this app holds nonces only for its own device on share 1. The other
+        // members' devices show none here, yet their owners can still sign a proposal.
+        let selection = two_of([(A, 1, 30), (B, 2, 0), (C, 3, 0)]);
+        assert_eq!(selection.max_signable_inputs(), 0);
+        assert_eq!(selection.max_remote_signable_inputs(), NONCE_BATCH_SIZE);
     }
 
     #[test]

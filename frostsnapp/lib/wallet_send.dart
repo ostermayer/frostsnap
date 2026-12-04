@@ -28,12 +28,17 @@ class WalletSendPage extends StatefulWidget {
   final MasterAppkey masterAppkey;
   final double initialFeerate;
   final ScrollController? scrollController;
+  final void Function(UnsignedTx unsignedTx, List<DeviceId> selectedDevices)?
+  onTxReady;
+  final bool remoteSigning;
   const WalletSendPage({
     super.key,
     required this.superWallet,
     required this.masterAppkey,
     this.initialFeerate = 3.0,
     this.scrollController,
+    this.onTxReady,
+    this.remoteSigning = false,
   });
 
   BuildTxState buildTx() {
@@ -67,6 +72,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   var pageIndex = SendPageIndex.recipient;
   bool estimateRunning = false;
+
+  /// The most inputs this spend can have. Other members' devices sign a remote proposal, and this
+  /// app holds no nonces for those devices, so a remote proposal gets the bound every device has.
+  int _maxInputs() => widget.remoteSigning
+      ? selection.maxRemoteSignableInputs()
+      : selection.maxSignableInputs();
 
   @override
   void initState() {
@@ -171,10 +182,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     // picks signers would raise above what the planned transaction actually pays.
     int? liveAmount;
     try {
-      liveAmount = state.amount(
-        recipient: 0,
-        maxInputs: selection.maxSignableInputs(),
-      );
+      liveAmount = state.amount(recipient: 0, maxInputs: _maxInputs());
     } on AmountError catch (e) {
       assert(() {
         print('Must have valid amount at this point: $e');
@@ -392,7 +400,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
       ),
     );
 
-    final maxInputs = selection.maxSignableInputs();
+    final maxInputs = _maxInputs();
     final availableAmount = state.availableAmount(
       recipient: 0,
       maxInputs: maxInputs,
@@ -658,10 +666,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
   }
 
   void amountDone(BuildContext context) {
+    final SendPlan builtPlan;
     try {
-      final plan = state.tryFinish(maxInputs: selection.maxSignableInputs());
-      selection.requireNonces(nonces: plan.inputCount());
-      this.plan = plan;
+      builtPlan = state.tryFinish(maxInputs: _maxInputs());
+      selection.requireNonces(nonces: builtPlan.inputCount());
+      plan = builtPlan;
     } on TryFinishTxError catch (e) {
       final why = switch (e) {
         TryFinishTxError.missingFeerate => 'No feerate',
@@ -672,6 +681,21 @@ class _WalletSendPageState extends State<WalletSendPage> {
               'Lower it, or consolidate your coins from the More menu',
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
+      return;
+    }
+    if (widget.remoteSigning) {
+      final UnsignedTx unsignedTx;
+      try {
+        unsignedTx = widget.superWallet.commitSend(
+          coord: coord,
+          plan: builtPlan,
+        );
+      } catch (e) {
+        showErrorSnackbar(context, 'Wallet changed while building: $e');
+        return;
+      }
+      widget.onTxReady?.call(unsignedTx, const []);
+      Navigator.pop(context);
       return;
     }
     nextPageOrPop(null);
