@@ -106,6 +106,52 @@ pub fn one_line(text: &str) -> String {
     line.trim().to_owned()
 }
 
+/// Each payment's label as [`stored_label`] keeps it, in order, or the first one the wallet
+/// refuses. Every payment needs a label. The error names the payment when there are several, and
+/// for a send of one payment it is the error a send's label always had.
+pub fn payment_labels(labels: &[String]) -> Result<Vec<String>> {
+    if labels.is_empty() {
+        return Err(anyhow!("A send pays at least one payment."));
+    }
+    let several = labels.len() > 1;
+    (1..)
+        .zip(labels)
+        .map(|(number, label)| match stored_label(label) {
+            Ok(Some(label)) => Ok(label),
+            Ok(None) if several => Err(anyhow!("Payment {number} needs a label.")),
+            Ok(None) => Err(anyhow!("A label needs at least one visible character.")),
+            Err(e) if several => Err(anyhow!("Payment {number}: {e}")),
+            Err(e) => Err(e),
+        })
+        .collect()
+}
+
+/// What a send of several payments is called, from each payment's label as [`stored_label`]
+/// keeps it: each label once, in order, joined by commas. When they don't all fit in
+/// [`MAX_LABEL_CHARS`], the first ones that fit lead and the rest are counted, as
+/// "Rent, Gym and 3 more". Each payment's own output keeps its label in full.
+pub fn send_label(labels: &[String]) -> String {
+    let mut distinct: Vec<&str> = Vec::new();
+    for label in labels {
+        if !distinct.contains(&label.as_str()) {
+            distinct.push(label);
+        }
+    }
+    let fits = |label: &String| label.chars().count() <= MAX_LABEL_CHARS;
+    let all = distinct.join(", ");
+    if fits(&all) {
+        return all;
+    }
+    (1..distinct.len())
+        .rev()
+        .map(|shown| {
+            let rest = distinct.len() - shown;
+            format!("{} and {rest} more", distinct[..shown].join(", "))
+        })
+        .find(fits)
+        .unwrap_or_else(|| format!("{} payments", labels.len()))
+}
+
 /// Whether `c` puts something on screen: not a space, a control character or a default
 /// ignorable character. A label needs one, or it reads as no label at all. Right-to-left marks,
 /// variation selectors and the like inside a label stay with the label, they just don't count as
@@ -375,9 +421,50 @@ impl CoordSuperWallet {
         self.apply_label_mutations(mutations)
     }
 
-    /// Forget the labels [`Self::label_send`] gave a send that never reached the network,
-    /// cancelled or forgotten unbroadcast: its transaction and change never existed. A send the
-    /// wallet has seen on the network keeps its labels.
+    /// Label a send of several payments as its plan commits. Each payment's output gets the label
+    /// the user gave that payment, and the transaction and its change get [`send_label`] of them
+    /// all. A send of one payment is labelled the way [`Self::label_send`] labels one, on the
+    /// transaction and change alone, since the transaction's label already names the payment.
+    ///
+    /// `payments` pairs each payment's output in `template` with its label, in the order the user
+    /// sees the payments. Every label is mandatory and is checked before anything is written, so
+    /// one refused label labels nothing, and the error names the payment.
+    pub fn label_send_payments(
+        &mut self,
+        master_appkey: MasterAppkey,
+        template: &TransactionTemplate,
+        payments: &[(u32, String)],
+    ) -> Result<()> {
+        let labels = payment_labels(
+            &payments
+                .iter()
+                .map(|(_, label)| label.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        if let [label] = labels.as_slice() {
+            return self.label_send(master_appkey, template, label);
+        }
+        let name = send_label(&labels);
+        let labelled = payments.iter().map(|(vout, _)| *vout).zip(labels);
+        let txid = template.txid();
+        let set = |r, label| LabelsMutation::Set {
+            key: master_appkey,
+            r,
+            label,
+        };
+        let mutations = send_records(master_appkey, template)
+            .map(|r| set(r, name.clone()))
+            .chain(
+                labelled
+                    .map(|(vout, label)| set(LabelRef::Output(OutPoint::new(txid, vout)), label)),
+            )
+            .collect();
+        self.apply_label_mutations(mutations)
+    }
+
+    /// Forget the labels [`Self::label_send`] or [`Self::label_send_payments`] gave a send that
+    /// never reached the network, cancelled or forgotten unbroadcast: its transaction and outputs
+    /// never existed. A send the wallet has seen on the network keeps its labels.
     pub fn unlabel_send(
         &mut self,
         master_appkey: MasterAppkey,
@@ -386,7 +473,11 @@ impl CoordSuperWallet {
         if self.get_tx(template.txid()).is_some() {
             return Ok(());
         }
-        let mutations = send_records(master_appkey, template)
+        let txid = template.txid();
+        let outputs = (0..template.outputs().len() as u32)
+            .map(|vout| LabelRef::Output(OutPoint::new(txid, vout)));
+        let mutations = std::iter::once(LabelRef::Tx(txid))
+            .chain(outputs)
             .map(|r| LabelsMutation::Clear {
                 key: master_appkey,
                 r,
@@ -471,6 +562,7 @@ mod test {
         bitcoin_transaction::TransactionTemplate, schnorr_fun::fun::Point,
         tweak::BitcoinAccountKeychain,
     };
+    use std::str::FromStr;
 
     fn tx_ref(byte: u8) -> LabelRef {
         LabelRef::Tx(Txid::from_byte_array([byte; 32]))
@@ -913,6 +1005,177 @@ mod test {
             get(&f, &LabelRef::Output(coin)).as_deref(),
             Some("Kept apart"),
             "the coins it would have spent keep their labels"
+        );
+    }
+
+    /// A send of `payments` from the fixture, committed: each payment's address and sats.
+    fn commit_payments(f: &mut Fixture, payments: &[(&str, u64)]) -> TransactionTemplate {
+        let recipients = payments
+            .iter()
+            .map(|(address, sats)| {
+                let address = bitcoin::Address::from_str(address)
+                    .unwrap()
+                    .require_network(f.wallet.network)
+                    .unwrap();
+                (address, *sats)
+            })
+            .collect();
+        let request = crate::bitcoin::send::SendRequest {
+            recipients,
+            ..Default::default()
+        };
+        let plan = f
+            .wallet
+            .plan_send(f.master_appkey, request, 1.0, None)
+            .unwrap();
+        f.wallet.commit_send(&plan, []).unwrap()
+    }
+
+    const RENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    const GYM: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+
+    /// The output of `template` that pays `address`.
+    fn paying(template: &TransactionTemplate, address: &str) -> u32 {
+        let script = bitcoin::Address::from_str(address)
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        template
+            .outputs()
+            .iter()
+            .position(|output| output.txout().script_pubkey == script)
+            .unwrap() as u32
+    }
+
+    /// Each payment of a send keeps the label the user gave it, on its own output. The
+    /// transaction and its change are named after all of them.
+    #[test]
+    fn a_send_of_several_payments_labels_each_payment() {
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        let template = commit_payments(&mut f, &[(RENT, 30_000), (GYM, 20_000)]);
+        let (rent, gym) = (paying(&template, RENT), paying(&template, GYM));
+        f.wallet
+            .label_send_payments(
+                f.master_appkey,
+                &template,
+                &[(rent, " Rent ".into()), (gym, "Gym".into())],
+            )
+            .unwrap();
+
+        let txid = template.txid();
+        let output = |vout| get(&f, &LabelRef::Output(OutPoint::new(txid, vout)));
+        assert_eq!(get(&f, &LabelRef::Tx(txid)).as_deref(), Some("Rent, Gym"));
+        assert_eq!(
+            get(&f, &LabelRef::Output(change_of(&f, &template))).as_deref(),
+            Some("Rent, Gym")
+        );
+        assert_eq!(output(rent).as_deref(), Some("Rent"));
+        assert_eq!(output(gym).as_deref(), Some("Gym"));
+    }
+
+    /// A send of one payment is labelled as it always was: its transaction's label names the
+    /// payment, so the payment's output takes none of its own.
+    #[test]
+    fn a_send_of_one_payment_labels_its_transaction_and_change() {
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        let template = commit_payments(&mut f, &[(RENT, 30_000)]);
+        let rent = paying(&template, RENT);
+        f.wallet
+            .label_send_payments(f.master_appkey, &template, &[(rent, "Rent".into())])
+            .unwrap();
+
+        let txid = template.txid();
+        assert_eq!(get(&f, &LabelRef::Tx(txid)).as_deref(), Some("Rent"));
+        assert_eq!(
+            get(&f, &LabelRef::Output(change_of(&f, &template))).as_deref(),
+            Some("Rent")
+        );
+        assert_eq!(get(&f, &LabelRef::Output(OutPoint::new(txid, rent))), None);
+    }
+
+    /// Every payment needs a label, and one the wallet refuses labels nothing at all, with the
+    /// payment named so the user can find it.
+    #[test]
+    fn a_refused_payment_label_labels_nothing() {
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        let template = commit_payments(&mut f, &[(RENT, 30_000), (GYM, 20_000)]);
+        let (rent, gym) = (paying(&template, RENT), paying(&template, GYM));
+        for (label, why) in [
+            (" \u{200b}".to_string(), "Payment 2 needs a label."),
+            (
+                "a".repeat(MAX_LABEL_CHARS + 1),
+                "Payment 2: A label can be at most 255 characters long.",
+            ),
+        ] {
+            let err = f
+                .wallet
+                .label_send_payments(
+                    f.master_appkey,
+                    &template,
+                    &[(rent, "Rent".into()), (gym, label)],
+                )
+                .unwrap_err();
+            assert_eq!(err.to_string(), why);
+        }
+        let txid = template.txid();
+        assert_eq!(get(&f, &LabelRef::Tx(txid)), None);
+        assert_eq!(get(&f, &LabelRef::Output(OutPoint::new(txid, rent))), None);
+        assert!(f
+            .wallet
+            .label_send_payments(f.master_appkey, &template, &[])
+            .is_err());
+    }
+
+    /// A send of several payments that never went out forgets every label it was given,
+    /// the payments' as well as its own.
+    #[test]
+    fn a_send_of_several_payments_that_never_went_out_loses_every_label() {
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        let template = commit_payments(&mut f, &[(RENT, 30_000), (GYM, 20_000)]);
+        let (rent, gym) = (paying(&template, RENT), paying(&template, GYM));
+        f.wallet
+            .label_send_payments(
+                f.master_appkey,
+                &template,
+                &[(rent, "Rent".into()), (gym, "Gym".into())],
+            )
+            .unwrap();
+
+        f.wallet.unlabel_send(f.master_appkey, &template).unwrap();
+        let txid = template.txid();
+        assert_eq!(get(&f, &LabelRef::Tx(txid)), None);
+        for vout in 0..template.outputs().len() as u32 {
+            assert_eq!(get(&f, &LabelRef::Output(OutPoint::new(txid, vout))), None);
+        }
+    }
+
+    fn labels(labels: &[&str]) -> Vec<String> {
+        labels.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn a_send_is_named_after_its_payments_each_once() {
+        assert_eq!(send_label(&labels(&["Rent"])), "Rent");
+        assert_eq!(send_label(&labels(&["Rent", "Gym", "Rent"])), "Rent, Gym");
+    }
+
+    /// A name that would run past the limit counts the payments it can't show, and is never cut
+    /// mid-label.
+    #[test]
+    fn a_send_too_long_to_name_in_full_counts_the_rest() {
+        let [a, b, c] = ["a", "b", "c"].map(|letter| letter.repeat(100));
+        let named = send_label(&labels(&[&a, &b, &c, "Gym"]));
+        assert_eq!(named, format!("{a}, {b} and 2 more"));
+        assert!(named.chars().count() <= MAX_LABEL_CHARS);
+
+        let longest = "z".repeat(MAX_LABEL_CHARS);
+        assert_eq!(
+            send_label(&labels(&[&longest, &longest.replace('z', "w")])),
+            "2 payments"
         );
     }
 

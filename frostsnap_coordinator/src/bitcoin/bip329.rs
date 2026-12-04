@@ -1101,25 +1101,38 @@ fn is_ours(
             .ok()
             .and_then(|address| address.require_network(wallet.network).ok())
             .is_some_and(|address| ours(&address.script_pubkey())),
-        LabelRef::Output(outpoint) => wallet
-            .get_txout(*outpoint)
-            .or_else(|| {
-                let tx = unbroadcast.get(&outpoint.txid)?;
-                tx.output.get(outpoint.vout as usize).cloned()
-            })
-            .is_some_and(|txout| ours(&txout.script_pubkey)),
+        LabelRef::Output(outpoint) => {
+            let in_graph = wallet.get_tx(outpoint.txid);
+            let tx = in_graph
+                .as_deref()
+                .or_else(|| unbroadcast.get(&outpoint.txid).copied());
+            match tx {
+                // Each payment of one of the wallet's own sends is the wallet's record too: the
+                // user labelled it as they sent it.
+                Some(tx) => tx.output.get(outpoint.vout as usize).is_some_and(|txout| {
+                    ours(&txout.script_pubkey) || spends_ours(wallet, key, tx)
+                }),
+                None => wallet
+                    .get_txout(*outpoint)
+                    .is_some_and(|txout| ours(&txout.script_pubkey)),
+            }
+        }
     }
+}
+
+/// Whether `tx` spends a coin of the wallet `key`: a send of the wallet.
+fn spends_ours(wallet: &CoordSuperWallet, key: MasterAppkey, tx: &bitcoin::Transaction) -> bool {
+    tx.input.iter().any(|txin| {
+        wallet
+            .get_txout(txin.previous_output)
+            .is_some_and(|prevout| wallet.spk_path(key, prevout.script_pubkey).is_some())
+    })
 }
 
 /// Whether `tx` is a transaction of the wallet `key`: one that pays it or spends from it.
 fn tx_is_ours(wallet: &CoordSuperWallet, key: MasterAppkey, tx: &bitcoin::Transaction) -> bool {
     let ours = |spk: &bitcoin::ScriptBuf| wallet.spk_path(key, spk.clone()).is_some();
-    tx.output.iter().any(|txout| ours(&txout.script_pubkey))
-        || tx.input.iter().any(|txin| {
-            wallet
-                .get_txout(txin.previous_output)
-                .is_some_and(|prevout| ours(&prevout.script_pubkey))
-        })
+    tx.output.iter().any(|txout| ours(&txout.script_pubkey)) || spends_ours(wallet, key, tx)
 }
 
 #[cfg(test)]
@@ -1378,6 +1391,57 @@ mod test {
             "the received payment still takes its label from its address"
         );
         assert_eq!(label(&w.f, LabelRef::Output(w.received)), None);
+    }
+
+    /// Each payment of a send keeps its own label on its output, and a backup has to carry it:
+    /// the transaction's own label may name only some of the payments. Export writes every
+    /// payment's label, and importing the file into a wallet that lost them brings them back.
+    #[test]
+    fn a_sends_payment_labels_survive_export_and_import() {
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        let [rent, gym] = [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+        ]
+        .map(|a| {
+            bitcoin::Address::from_str(a)
+                .unwrap()
+                .require_network(f.wallet.network)
+                .unwrap()
+        });
+        let request = crate::bitcoin::send::SendRequest {
+            recipients: vec![(rent.clone(), 30_000), (gym.clone(), 20_000)],
+            ..Default::default()
+        };
+        let plan = f
+            .wallet
+            .plan_send(f.master_appkey, request, 1.0, None)
+            .unwrap();
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        let payments = [
+            (plan.recipient_vout(0).unwrap(), "Rent".to_string()),
+            (plan.recipient_vout(1).unwrap(), "Gym".to_string()),
+        ];
+        f.wallet
+            .label_send_payments(f.master_appkey, &template, &payments)
+            .unwrap();
+        f.wallet.broadcast_success(template.to_rust_bitcoin_tx());
+        let txid = template.txid();
+        let output = |vout| LabelRef::Output(OutPoint::new(txid, vout));
+
+        let exported = export(&mut f);
+        for (vout, name) in &payments {
+            assert!(
+                exported.contains(&format!("\"{}\"", OutPoint::new(txid, *vout))),
+                "{name} is in the backup"
+            );
+            set(&mut f, output(*vout), "");
+        }
+        import(&mut f, &exported).unwrap();
+        for (vout, name) in &payments {
+            assert_eq!(label(&f, output(*vout)).as_deref(), Some(name.as_str()));
+        }
     }
 
     /// A file whose origins all name another wallet is that wallet's file, so not one of its
@@ -1720,8 +1784,8 @@ mod test {
     }
 
     /// A send this wallet committed and has not broadcast is the wallet's, though no sync has
-    /// seen it, so its transaction and its change take labels from a file. Its payment to someone
-    /// else is still not the wallet's.
+    /// seen it, so its transaction, its change and its payment take labels from a file. A send
+    /// labels each of its payments, so the payment to someone else is the wallet's record too.
     #[test]
     fn an_unbroadcast_send_takes_its_labels_from_a_file() {
         let mut w = wallet();
@@ -1760,14 +1824,17 @@ mod test {
         assert_eq!(unseen.skipped_not_in_wallet, 3, "no sync has seen the send");
 
         let summary = import_labels(&mut w.f.wallet, w.f.master_appkey, &text, &[send]).unwrap();
-        assert_eq!(summary.labels_set, 2);
-        assert_eq!(summary.skipped_not_in_wallet, 1, "the payment is not ours");
+        assert_eq!(summary.labels_set, 3);
+        assert_eq!(summary.skipped_not_in_wallet, 0);
         assert_eq!(label(&w.f, LabelRef::Tx(txid)).as_deref(), Some("Rent"));
         assert_eq!(
             label(&w.f, LabelRef::Output(OutPoint::new(txid, 1))).as_deref(),
             Some("Rent")
         );
-        assert_eq!(label(&w.f, LabelRef::Output(OutPoint::new(txid, 0))), None);
+        assert_eq!(
+            label(&w.f, LabelRef::Output(OutPoint::new(txid, 0))).as_deref(),
+            Some("Landlord")
+        );
     }
 
     /// The address of receive index `index` of the fixture's key.

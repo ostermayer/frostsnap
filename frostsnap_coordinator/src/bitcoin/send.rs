@@ -140,6 +140,21 @@ impl SendPlan {
     pub fn recipient_value(&self, index: usize) -> Option<u64> {
         self.recipients.get(index).map(|txo| txo.value.to_sat())
     }
+
+    /// How many recipients the plan pays, send max among them.
+    pub fn recipient_count(&self) -> usize {
+        self.recipients.len()
+    }
+
+    /// Where [`CoordSuperWallet::commit_send`] puts recipient `index` among the committed
+    /// transaction's outputs: after the change, when there is change, in the plan's order. A
+    /// label meant for one payment goes on the output found here.
+    pub fn recipient_vout(&self, index: usize) -> Option<u32> {
+        if index >= self.recipients.len() {
+            return None;
+        }
+        u32::try_from(index + usize::from(self.change_value.is_some())).ok()
+    }
 }
 
 /// Why a consolidation cannot be planned.
@@ -2294,6 +2309,56 @@ pub(crate) mod test {
         assert_eq!(plan.change_value, None);
         assert_eq!(plan.recipient_value(0), Some(100_000));
         assert_eq!(plan.recipient_value(1), Some(available as u64 - 100_000));
+    }
+
+    /// A payment's label goes on the output `recipient_vout` names, so it has to name the output
+    /// that pays that recipient, with change or without.
+    #[test]
+    fn recipient_vout_names_the_output_that_pays_the_recipient() {
+        let [other, rest] = [
+            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+            "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+        ]
+        .map(|address| {
+            bitcoin::Address::from_str(address)
+                .unwrap()
+                .require_network(NETWORK)
+                .unwrap()
+        });
+        for drain in [None, Some(rest.clone())] {
+            let mut f = Fixture::new();
+            f.fund(0, 500_000, 100);
+            let recipients = vec![(f.recipient.clone(), 100_000), (other.clone(), 50_000)];
+            let request = SendRequest {
+                recipients: recipients.clone(),
+                drain: drain.clone(),
+                ..Default::default()
+            };
+            let plan = f
+                .wallet
+                .plan_send(f.master_appkey, request, 1.0, None)
+                .unwrap();
+            assert_eq!(plan.change_value().is_some(), drain.is_none());
+            let template = f.wallet.commit_send(&plan, []).unwrap();
+            let outputs = template.outputs();
+            for (index, (address, value)) in recipients.iter().enumerate() {
+                let vout = plan.recipient_vout(index).unwrap() as usize;
+                let txout = outputs[vout].txout();
+                assert_eq!(txout.script_pubkey, address.script_pubkey());
+                assert_eq!(txout.value.to_sat(), *value);
+            }
+            let last = recipients.len();
+            match &drain {
+                // Send max pays one more recipient, after the rest.
+                Some(rest) => {
+                    let txout = outputs[plan.recipient_vout(last).unwrap() as usize].txout();
+                    assert_eq!(txout.script_pubkey, rest.script_pubkey());
+                    assert_eq!(Some(txout.value.to_sat()), plan.recipient_value(last));
+                }
+                None => assert_eq!(plan.recipient_vout(last), None),
+            }
+            assert_eq!(plan.recipient_vout(last + 1), None);
+        }
     }
 
     /// A send-max plan's amount is fixed when the plan is. A deposit landing while the user picks
