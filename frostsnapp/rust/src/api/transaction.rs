@@ -399,6 +399,16 @@ impl BuildTxState {
         inner.recipients.get(recipient as usize).cloned()
     }
 
+    /// Add an empty recipient at the end of the form, and return its index. Planning waits for
+    /// it like any other, so a form never pays fewer recipients than it shows.
+    #[frb(sync)]
+    pub fn add_recipient(&self) -> u32 {
+        let mut inner = self.inner.write().unwrap();
+        inner.recipients.push(Recipient::default());
+        self._trigger_changed();
+        (inner.recipients.len() - 1) as u32
+    }
+
     /// Determines the target feerate.
     ///
     /// If confirmation target is not `Custom`, this value uses the `ConfirmationEstimates` to
@@ -563,6 +573,35 @@ impl BuildTxState {
         }
 
         Ok(())
+    }
+
+    /// Set `recipient`'s address from what the user typed or pasted: an address, or a `bitcoin:`
+    /// URI. The amount is left alone, so a form showing every field at once keeps the amount it
+    /// shows. The URI's amount, if it names one, is returned for the form to put in its amount
+    /// field.
+    ///
+    /// Text that names no address clears the recipient's address. A form that checks the text as
+    /// it changes can then never plan a payment to an address its field no longer shows.
+    #[frb(sync)]
+    pub fn set_address_text(&self, recipient: u32, text: &str) -> Result<Option<u64>, String> {
+        let parsed = self
+            .super_wallet
+            .network
+            .validate_destination_address(text)
+            .and_then(|info| match info.amount {
+                Some(sats) if sats > bitcoin::Amount::MAX_MONEY.to_sat() => {
+                    Err("Invalid BIP21 URI: the amount is over 21 million bitcoin".to_string())
+                }
+                _ => Ok(info),
+            });
+        let address = parsed.as_ref().ok().map(|info| info.address.clone());
+        let mut inner = self.inner.write().unwrap();
+        let r = inner.get_or_create_recipient(recipient);
+        if r.address != address {
+            r.address = address;
+            self._trigger_changed();
+        }
+        parsed.map(|info| info.amount)
     }
 
     #[frb(sync)]
@@ -1028,6 +1067,113 @@ mod test {
             let plan = state.try_finish(3).expect("at the cap it plans");
             assert_eq!(plan.input_count(), 3, "send max {send_max}");
         }
+    }
+
+    /// The desktop form shows the address and the amount together. Typing an address keeps the
+    /// amount already entered, and a URI's amount comes back for the amount field rather than
+    /// replacing it behind the field's back.
+    #[test]
+    fn an_address_typed_beside_an_amount_keeps_the_amount() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        state.set_amount(0, 20_000);
+
+        let other = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+        assert_eq!(state.set_address_text(0, other), Ok(None));
+        let recipient = state.recipient(0).unwrap();
+        assert_eq!(recipient.address.unwrap().to_string(), other);
+        assert!(recipient.amount == Some(AmountType::Value(20_000)));
+
+        let uri = format!("bitcoin:{other}?amount=0.0005");
+        assert_eq!(state.set_address_text(0, &uri), Ok(Some(50_000)));
+        assert!(state.recipient(0).unwrap().amount == Some(AmountType::Value(20_000)));
+    }
+
+    /// While the user edits an address, the text in between names no address. The form forgets the
+    /// address it had, so ✓ can't plan a payment to the address the field showed before the edit.
+    #[test]
+    fn an_address_edited_into_nothing_valid_is_forgotten() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = send_form(signer, &w);
+        state.set_amount(0, 20_000);
+        assert!(state.recipient(0).unwrap().address.is_some());
+
+        let edited = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t";
+        assert_eq!(
+            state.set_address_text(0, edited),
+            Err("Invalid address".to_string())
+        );
+        assert!(state.recipient(0).unwrap().address.is_none());
+        assert!(matches!(
+            state.try_finish(100),
+            Err(TryFinishTxError::IncompleteRecipientValues)
+        ));
+    }
+
+    /// A link asking for more than there can ever be is no payment request. The address it names
+    /// is not taken either.
+    #[test]
+    fn a_link_for_more_than_all_bitcoin_is_refused() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        let state = send_form(signer, &w);
+        let address = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+        let uri = format!("bitcoin:{address}?amount=21000000.00000001");
+        assert!(state.set_address_text(0, &uri).is_err());
+        assert!(state.recipient(0).unwrap().address.is_none());
+        let uri = format!("bitcoin:{address}?amount=21000000");
+        assert_eq!(
+            state.set_address_text(0, &uri),
+            Ok(Some(2_100_000_000_000_000))
+        );
+    }
+
+    /// The desktop form adds its first recipient as it opens, so Send Max works before anything
+    /// is typed, and the plan waits for the recipient like any other.
+    #[test]
+    fn an_added_recipient_holds_planning_back_until_it_is_complete() {
+        use crate::frb_generated::RustAutoOpaque;
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let state = w
+            .super_wallet
+            .build_tx(
+                RustAutoOpaque::new(signer.coordinator),
+                signer.master_appkey,
+            )
+            .unwrap();
+        state.set_confirmation_target(ConfirmationTarget::Custom(1.0));
+        assert_eq!(state.add_recipient(), 0);
+        assert!(!state.toggle_send_max(0, None), "it was not send max");
+        assert!(state.is_send_max(0));
+        assert!(matches!(
+            state.try_finish(100),
+            Err(TryFinishTxError::IncompleteRecipientValues)
+        ));
+        let address = second_address();
+        state.set_address(0, &address);
+        assert!(state.try_finish(100).is_ok());
+    }
+
+    /// A second address the form can pay beside [`send_form`]'s.
+    fn second_address() -> Address {
+        use std::str::FromStr;
+        Address::from_str("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")
+            .unwrap()
+            .assume_checked()
     }
 
     /// The same classification from what `plan_send` actually returns, not from errors built to
