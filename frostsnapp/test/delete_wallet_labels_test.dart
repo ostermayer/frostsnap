@@ -78,6 +78,13 @@ class _FakeSuperWallet extends _Stub implements SuperWallet {
   }
 }
 
+/// Settings that note forgetting a wallet's table layouts as a step.
+class _Settings extends FakeSettings {
+  @override
+  Future<void> forgetTableLayouts({required KeyId wallet}) async =>
+      _steps.add('layouts');
+}
+
 /// Opens the delete page for `superWallet` and holds the delete button down.
 Future<void> _holdToDelete(
   WidgetTester tester,
@@ -87,7 +94,7 @@ Future<void> _holdToDelete(
   coord = coordinator ?? _FakeCoordinator();
   await tester.pumpWidget(
     SettingsContext(
-      settings: FakeSettings(),
+      settings: _Settings(),
       // The error snack draws on the root navigator's overlay, as in the app.
       child: MaterialApp(
         navigatorKey: rootNavKey,
@@ -128,7 +135,8 @@ void main() {
     tester,
   ) async {
     await _holdToDelete(tester, _FakeSuperWallet());
-    expect(_steps, ['note', 'key', 'forget']);
+    // The desktop tables' layouts go with the key, since they're stored under its id.
+    expect(_steps, ['note', 'key', 'layouts', 'forget']);
     expect(
       find.text('The wallet has been successfully deleted.'),
       findsOneWidget,
@@ -197,7 +205,7 @@ void main() {
       tester,
       _FakeSuperWallet()..forgetRefusal = Exception('database is locked'),
     );
-    expect(_steps, ['note', 'key']);
+    expect(_steps, ['note', 'key', 'layouts']);
     expect(find.text('Wallet Deleted'), findsOneWidget);
     expect(find.textContaining('next time the app starts'), findsOneWidget);
   });

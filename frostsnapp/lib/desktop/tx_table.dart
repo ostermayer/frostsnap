@@ -1,10 +1,12 @@
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:frostsnap/desktop/row_menu.dart';
+import 'package:frostsnap/desktop/table_columns.dart';
+import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
@@ -206,6 +208,64 @@ class TxTableRow {
   }
 }
 
+/// The transactions table's columns. The ids name saved layouts, so they never change.
+final List<TableColumn<TxTableRow>> txColumns = [
+  TableColumn(
+    id: 'date',
+    title: 'Date',
+    // Each fits its longest label in full at the default text size.
+    // desktop_window_test.dart checks this at the minimum window size.
+    width: 150,
+    minWidth: 80,
+    // Not yet in a block, or not yet sent, counts as newest.
+    compare: (a, b) => compareMissingLast(a.time, b.time),
+  ),
+  TableColumn(
+    id: 'type',
+    title: 'Type',
+    width: 110,
+    minWidth: 60,
+    compare: (a, b) => a.type.compareTo(b.type),
+  ),
+  TableColumn(
+    id: 'label',
+    title: 'Label',
+    minWidth: labelColumnMinWidth,
+    flexible: true,
+    compare: (a, b) => compareLabels(a.label, b.label),
+  ),
+  TableColumn(
+    id: 'amount',
+    title: 'Amount',
+    // Room for an amount such as "- 12.34 567 890 ₿". A longer one scales down.
+    width: 155,
+    minWidth: 60,
+    alignment: AlignmentDirectional.centerEnd,
+    compare: (a, b) => a.amount.compareTo(b.amount),
+  ),
+  TableColumn(
+    id: 'balance',
+    title: 'Balance',
+    width: 155,
+    minWidth: 60,
+    alignment: AlignmentDirectional.centerEnd,
+    compare: (a, b) => compareMissingLast(a.balance, b.balance),
+  ),
+  TableColumn(
+    id: 'status',
+    title: 'Status',
+    width: 160,
+    minWidth: 60,
+    // Waiting on the user first, then the least settled.
+    compare: (a, b) => _settledness(a).compareTo(_settledness(b)),
+  ),
+];
+
+int _settledness(TxTableRow row) => row.needsAction ? -1 : row.tx.confirmations;
+
+/// The rows arrive newest first.
+const txNaturalSort = ColumnSort(column: 'date', ascending: false);
+
 /// A dense, keyboard-reachable transactions table for the desktop layout.
 class TxTable extends StatefulWidget {
   final List<TxTableRow> rows;
@@ -214,6 +274,9 @@ class TxTable extends StatefulWidget {
   final ValueChanged<TxTableRow> onEditLabel;
   final ValueChanged<TxTableRow> onExplore;
 
+  /// Where the column widths and sort are kept. Without one they last while the table shows.
+  final TableLayoutStore? layoutStore;
+
   const TxTable({
     super.key,
     required this.rows,
@@ -221,6 +284,7 @@ class TxTable extends StatefulWidget {
     required this.onCopyTxid,
     required this.onEditLabel,
     required this.onExplore,
+    this.layoutStore,
   });
 
   @override
@@ -234,21 +298,40 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
   MenuController get rowMenu => _menu;
   final _firstMenuItem = FocusNode(debugLabel: 'first transaction menu item');
 
+  late final _layout = TableLayoutController<TxTableRow>(
+    columns: txColumns,
+    naturalSort: txNaturalSort,
+    store: widget.layoutStore,
+  );
+
+  /// The rows in the order the table shows them.
+  List<TxTableRow> _shown = const [];
+
   /// Where the menu was opened. The rows are rebuilt whenever the wallet
   /// changes, so a choice is applied to the current row for that
   /// transaction, not the one on screen when the menu opened.
   (int, String)? _menuTarget;
 
   @override
+  void initState() {
+    super.initState();
+    _layout.addListener(_relayout);
+  }
+
+  @override
   void dispose() {
+    _layout.removeListener(_relayout);
+    _layout.dispose();
     _firstMenuItem.dispose();
     super.dispose();
   }
 
+  void _relayout() => setState(() {});
+
   void _showMenu(int index, Offset globalPosition, bool fromKeyboard) {
     final box = context.findRenderObject()! as RenderBox;
     // Rebuilt so the menu offers what applies to this row.
-    setState(() => _menuTarget = (index, widget.rows[index].txid));
+    setState(() => _menuTarget = (index, _shown[index].txid));
     _menu.open(position: box.globalToLocal(globalPosition));
     // A menu opened from the keyboard takes the focus, so the arrow keys and
     // Enter act on it rather than on the rows under it. Closing it hands the
@@ -267,7 +350,7 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
 
   TxTableRow? _currentMenuRow() {
     final (index, txid) = _menuTarget ?? (-1, '');
-    final rows = widget.rows;
+    final rows = _shown;
     if (index >= 0 && index < rows.length && rows[index].txid == txid) {
       return rows[index];
     }
@@ -278,7 +361,7 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
-    final rows = widget.rows;
+    final rows = _shown = _layout.sorted(widget.rows);
     final menuRow = _menu.isOpen ? _currentMenuRow() : null;
     return MenuAnchor(
       controller: _menu,
@@ -308,23 +391,32 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
         ),
       ],
       child: ScrollsWhenNarrow(
-        minWidth: _minTableWidth * columnScale(context),
+        minWidth: _layout.minWidth(columnScale(context)),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const _TxHeaderRow(),
+            TableHeader(layout: _layout),
             const Divider(height: 1),
             Expanded(
               child: rows.isEmpty
                   ? const Center(child: Text('No transactions yet'))
-                  : ListView.builder(
+                  : TableRows(
                       itemCount: rows.length,
+                      onMenuKey: (index, position) =>
+                          _showMenu(index, position, true),
+                      onCopy: (index) => widget.onCopyTxid(rows[index]),
                       itemBuilder: (context, index) => _TxRow(
+                        // A transaction can be both still being broadcast and in the
+                        // history, so which list it came from is part of its key.
+                        key: ValueKey((
+                          rows[index].needsAction,
+                          rows[index].txid,
+                        )),
                         row: rows[index],
+                        layout: _layout,
                         now: now,
                         onOpen: () => widget.onOpen(rows[index]),
-                        onMenu: (position, fromKeyboard) =>
-                            _showMenu(index, position, fromKeyboard),
+                        onMenu: (position) => _showMenu(index, position, false),
                       ),
                     ),
             ),
@@ -335,105 +427,19 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
   }
 }
 
-const _rowHeight = 40.0;
-const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
-// Each fits its longest label in full at the default text size.
-// desktop_window_test.dart checks this at the minimum window size.
-const _dateWidth = 150.0;
-const _typeWidth = 110.0;
-const _statusWidth = 160.0;
-
-/// Room for an amount such as "- 12.34 567 890 ₿". A longer one scales down.
-/// The amounts keep this width, and the Label column takes what a wider
-/// window adds.
-const _amountWidth = 155.0;
-const _minTableWidth =
-    _dateWidth +
-    _typeWidth +
-    labelColumnMinWidth +
-    2 * _amountWidth +
-    _statusWidth;
-
-/// Lays the six columns out the same way for the header and every row.
-class _Columns extends StatelessWidget {
-  final Widget date, type, label, amount, balance, status;
-
-  const _Columns({
-    required this.date,
-    required this.type,
-    required this.label,
-    required this.amount,
-    required this.balance,
-    required this.status,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scale = columnScale(context);
-    Widget cell(Widget child, {AlignmentGeometry? align}) => Padding(
-      padding: _cellPadding,
-      child: Align(
-        alignment: align ?? AlignmentDirectional.centerStart,
-        child: child,
-      ),
-    );
-    Widget amountCell(Widget child) => SizedBox(
-      width: _amountWidth * scale,
-      child: cell(
-        FittedAmount(child: child),
-        align: AlignmentDirectional.centerEnd,
-      ),
-    );
-    return Row(
-      children: [
-        SizedBox(width: _dateWidth * scale, child: cell(date)),
-        SizedBox(width: _typeWidth * scale, child: cell(type)),
-        Expanded(child: cell(label)),
-        amountCell(amount),
-        amountCell(balance),
-        SizedBox(width: _statusWidth * scale, child: cell(status)),
-      ],
-    );
-  }
-}
-
-class _TxHeaderRow extends StatelessWidget {
-  const _TxHeaderRow();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return DefaultTextStyle(
-      style: theme.textTheme.labelMedium!.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
-      ),
-      // A minimum, not a fixed height, so larger text still fits.
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 32),
-        child: const _Columns(
-          date: Text('Date'),
-          type: Text('Type'),
-          label: Text('Label'),
-          amount: Text('Amount'),
-          balance: Text('Balance'),
-          status: Text('Status'),
-        ),
-      ),
-    );
-  }
-}
-
 class _TxRow extends StatelessWidget {
   final TxTableRow row;
+  final TableLayoutController<TxTableRow> layout;
   final DateTime now;
   final VoidCallback onOpen;
 
-  /// Opens the row's menu at a global position, saying whether the
-  /// keyboard asked for it.
-  final void Function(Offset position, bool fromKeyboard) onMenu;
+  /// Opens the row's menu at a global position.
+  final ValueChanged<Offset> onMenu;
 
   const _TxRow({
+    super.key,
     required this.row,
+    required this.layout,
     required this.now,
     required this.onOpen,
     required this.onMenu,
@@ -445,54 +451,41 @@ class _TxRow extends StatelessWidget {
     final text = theme.textTheme.bodyMedium!;
     final muted = text.copyWith(color: theme.colorScheme.onSurfaceVariant);
 
-    // The keyboard opens the menu under the row's start, as a click would.
-    void menuFromKeyboard() {
-      final box = context.findRenderObject()! as RenderBox;
-      onMenu(
-        box.localToGlobal(Offset(_cellPadding.left, box.size.height)),
-        true,
-      );
-    }
+    Widget cell(TableColumn<TxTableRow> column) => switch (column.id) {
+      'date' => Text(txTimeLabel(row.time, now), style: muted),
+      'type' => Text(row.type),
+      'label' => LabelCell(row.label),
+      'amount' => FittedAmount(
+        child: SatoshiText(value: row.amount, showSign: true, style: text),
+      ),
+      'balance' => FittedAmount(
+        child: row.balance == null
+            ? Text('—', style: muted)
+            : SatoshiText(value: row.balance, style: text),
+      ),
+      'status' => Text(
+        row.status,
+        style: row.needsAction
+            ? text.copyWith(color: theme.colorScheme.primary)
+            : muted,
+      ),
+      _ => const SizedBox.shrink(),
+    };
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f10, shift: true):
-            menuFromKeyboard,
-        const SingleActivator(LogicalKeyboardKey.contextMenu): menuFromKeyboard,
-      },
-      child: GestureDetector(
-        onSecondaryTapUp: (details) => onMenu(details.globalPosition, false),
-        child: MergeSemantics(
-          child: Semantics(
-            button: true,
-            child: InkWell(
-              onTap: onOpen,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: _rowHeight),
-                child: DefaultTextStyle(
-                  style: text,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  child: _Columns(
-                    date: Text(txTimeLabel(row.time, now), style: muted),
-                    type: Text(row.type),
-                    label: LabelCell(row.label),
-                    amount: SatoshiText(
-                      value: row.amount,
-                      showSign: true,
-                      style: text,
-                    ),
-                    balance: row.balance == null
-                        ? Text('—', style: muted)
-                        : SatoshiText(value: row.balance, style: text),
-                    status: Text(
-                      row.status,
-                      style: row.needsAction
-                          ? text.copyWith(color: theme.colorScheme.primary)
-                          : muted,
-                    ),
-                  ),
-                ),
+    return GestureDetector(
+      onSecondaryTapUp: (details) => onMenu(details.globalPosition),
+      child: MergeSemantics(
+        child: Semantics(
+          button: true,
+          child: InkWell(
+            onTap: onOpen,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: tableRowHeight),
+              child: DefaultTextStyle(
+                style: text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                child: TableCells(layout: layout, cell: cell),
               ),
             ),
           ),

@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:frostsnap/desktop/change_address.dart';
 import 'package:frostsnap/desktop/row_menu.dart';
+import 'package:frostsnap/desktop/table_columns.dart';
+import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
@@ -24,6 +26,9 @@ class AddressesTable extends StatefulWidget {
   final ValueChanged<AddressRow> onVerify;
   final ValueChanged<AddressRow> onShowInReceive;
 
+  /// Where the column widths and sort are kept. Without one they last while the table shows.
+  final TableLayoutStore? layoutStore;
+
   const AddressesTable({
     super.key,
     required this.rowsFor,
@@ -32,6 +37,7 @@ class AddressesTable extends StatefulWidget {
     required this.onEditLabel,
     required this.onVerify,
     required this.onShowInReceive,
+    this.layoutStore,
   });
 
   @override
@@ -51,6 +57,20 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
   /// every rebuild: reading them walks the wallet in Rust.
   List<AddressRow>? _rows;
 
+  late final _layout = TableLayoutController<AddressRow>(
+    columns: addressColumns,
+    naturalSort: addressesNaturalSort,
+    store: widget.layoutStore,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _layout.addListener(_relayout);
+  }
+
+  void _relayout() => setState(() {});
+
   @override
   void didUpdateWidget(AddressesTable oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -60,6 +80,8 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
 
   @override
   void dispose() {
+    _layout.removeListener(_relayout);
+    _layout.dispose();
     _firstMenuItem.dispose();
     super.dispose();
   }
@@ -91,11 +113,20 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
     if (await confirmCopyChangeAddress(context)) widget.onCopy(row);
   }
 
+  static Key _rowKey(AddressRow row) => ValueKey((row.isChange, row.index));
+
+  void _copy(AddressRow row) =>
+      row.isChange ? _copyChange(row) : widget.onCopy(row);
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final rows = _rows ??= widget.rowsFor(_change);
-    final lastUsed = rows.lastIndexWhere((row) => row.used);
+    final natural = _rows ??= widget.rowsFor(_change);
+    final rows = _layout.sorted(natural);
+    // The unused gap only has a place in the keychain's own order.
+    final lastUsed = _layout.isNatural
+        ? rows.lastIndexWhere((row) => row.used)
+        : null;
     final menuRow = _currentMenuRow(rows);
     // Applies a menu choice to the row as the list has it now.
     void onMenuRow(ValueChanged<AddressRow> action) {
@@ -113,9 +144,7 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
         MenuItemButton(
           focusNode: _firstMenuItem,
           leadingIcon: const Icon(Icons.copy_rounded),
-          onPressed: () => onMenuRow(
-            menuRow?.isChange == true ? _copyChange : widget.onCopy,
-          ),
+          onPressed: () => onMenuRow(_copy),
           child: Text(
             menuRow?.isChange == true ? 'Copy change address…' : 'Copy address',
           ),
@@ -162,27 +191,43 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
           ),
           Expanded(
             child: ScrollsWhenNarrow(
-              minWidth: _minTableWidth(context),
+              minWidth: _layout.minWidth(columnScale(context)),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const _AddressHeaderRow(),
+                  TableHeader(layout: _layout),
                   const Divider(height: 1),
                   Expanded(
-                    child: ListView.builder(
+                    child: TableRows(
                       itemCount: rows.length,
+                      menuInset: _indexWidth,
+                      onMenuKey: (index, position) =>
+                          _showMenu(rows[index], position, true),
+                      onCopy: (index) => _copy(rows[index]),
+                      indexOfKey: (key) {
+                        final at = rows.indexWhere(
+                          (row) => _rowKey(row) == key,
+                        );
+                        return at < 0 ? null : at;
+                      },
                       itemBuilder: (context, index) {
+                        final key = _rowKey(rows[index]);
                         final tile = _AddressRowTile(
                           row: rows[index],
+                          layout: _layout,
+                          onCopy: () => _copy(rows[index]),
                           onMenu: (position, fromKeyboard) =>
                               _showMenu(rows[index], position, fromKeyboard),
                         );
                         // A line where the unused gap begins: past it, nothing has
                         // been paid yet. With nothing used, it begins at the top.
-                        final gapAbove = lastUsed < 0 && index == 0;
+                        final gapAbove =
+                            lastUsed != null && lastUsed < 0 && index == 0;
                         final gapBelow =
                             index == lastUsed && index < rows.length - 1;
-                        if (!gapAbove && !gapBelow) return tile;
+                        if (!gapAbove && !gapBelow) {
+                          return KeyedSubtree(key: key, child: tile);
+                        }
                         final gap = Semantics(
                           label:
                               'The addresses below this line have no payments yet.',
@@ -192,9 +237,20 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
                             color: theme.colorScheme.outline,
                           ),
                         );
-                        return Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: gapAbove ? [gap, tile] : [tile, gap],
+                        // Over the row's edge rather than beside it, so every row keeps
+                        // one height.
+                        return Stack(
+                          key: key,
+                          children: [
+                            tile,
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              top: gapAbove ? 0 : null,
+                              bottom: gapAbove ? null : 0,
+                              child: gap,
+                            ),
+                          ],
                         );
                       },
                     ),
@@ -224,110 +280,120 @@ class _AddressesTableState extends State<AddressesTable> with ClosesRowMenu {
   }
 }
 
-const _rowHeight = 40.0;
-const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
 const _indexWidth = 64.0;
-const _txsWidth = 120.0;
-const _balanceWidth = 170.0;
-const _statusWidth = 80.0;
 
-/// Room for a shortened address before the table scrolls sideways.
-const _addressMinWidth = 160.0;
+/// The addresses table's columns. The ids name saved layouts, so they never change.
+final List<TableColumn<AddressRow>> addressColumns = [
+  TableColumn(
+    id: 'index',
+    title: '#',
+    width: _indexWidth,
+    minWidth: 40,
+    alignment: AlignmentDirectional.centerEnd,
+    compare: (a, b) => a.index.compareTo(b.index),
+  ),
+  // The address and its label share what the window leaves, in step with their minimums,
+  // so neither drops below its own. Below that the table scrolls sideways.
+  TableColumn(
+    id: 'address',
+    title: 'Address',
+    minWidth: 160,
+    flexible: true,
+    compare: (a, b) => a.address.compareTo(b.address),
+  ),
+  TableColumn(
+    id: 'label',
+    title: 'Label',
+    minWidth: labelColumnMinWidth,
+    flexible: true,
+    compare: (a, b) => compareLabels(a.label, b.label),
+  ),
+  TableColumn(
+    id: 'transactions',
+    title: 'Transactions',
+    width: 120,
+    minWidth: 60,
+    alignment: AlignmentDirectional.centerEnd,
+    compare: (a, b) => a.txCount.compareTo(b.txCount),
+  ),
+  TableColumn(
+    id: 'balance',
+    title: 'Balance',
+    width: 170,
+    minWidth: 60,
+    alignment: AlignmentDirectional.centerEnd,
+    compare: (a, b) => a.balance.compareTo(b.balance),
+  ),
+  TableColumn(
+    id: 'status',
+    title: 'Status',
+    width: 80,
+    minWidth: 50,
+    // The next address first, then the used ones.
+    compare: (a, b) => _statusRank(a) - _statusRank(b),
+  ),
+];
 
-/// The narrowest the columns go before the table scrolls sideways. They
-/// widen with the text.
-double _minTableWidth(BuildContext context) =>
-    columnScale(context) *
-    (_indexWidth +
-        _addressMinWidth +
-        labelColumnMinWidth +
-        _txsWidth +
-        _balanceWidth +
-        _statusWidth);
+int _statusRank(AddressRow row) => row.isNext
+    ? 0
+    : row.used
+    ? 1
+    : 2;
 
-class _AddressColumns extends StatelessWidget {
-  final Widget index, address, label, txs, balance, status;
-
-  const _AddressColumns({
-    required this.index,
-    required this.address,
-    required this.label,
-    required this.txs,
-    required this.balance,
-    required this.status,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scale = columnScale(context);
-    Widget cell(Widget child, {AlignmentGeometry? align}) => Padding(
-      padding: _cellPadding,
-      child: Align(
-        alignment: align ?? AlignmentDirectional.centerStart,
-        child: child,
-      ),
-    );
-    return Row(
-      children: [
-        SizedBox(
-          width: _indexWidth * scale,
-          child: cell(index, align: AlignmentDirectional.centerEnd),
-        ),
-        // The address and its label share what the window leaves, in step
-        // with their minimums, so neither drops below its own.
-        Expanded(flex: _addressMinWidth.round(), child: cell(address)),
-        Expanded(flex: labelColumnMinWidth.round(), child: cell(label)),
-        SizedBox(
-          width: _txsWidth * scale,
-          child: cell(txs, align: AlignmentDirectional.centerEnd),
-        ),
-        SizedBox(
-          width: _balanceWidth * scale,
-          child: cell(
-            FittedAmount(child: balance),
-            align: AlignmentDirectional.centerEnd,
-          ),
-        ),
-        SizedBox(width: _statusWidth * scale, child: cell(status)),
-      ],
-    );
-  }
-}
-
-class _AddressHeaderRow extends StatelessWidget {
-  const _AddressHeaderRow();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return DefaultTextStyle(
-      style: theme.textTheme.labelMedium!.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
-      ),
-      // A minimum, not a fixed height, so larger text still fits.
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 32),
-        child: const _AddressColumns(
-          index: Text('#'),
-          address: Text('Address'),
-          label: Text('Label'),
-          txs: Text('Transactions'),
-          balance: Text('Balance'),
-          status: Text('Status'),
-        ),
-      ),
-    );
-  }
-}
+/// The wallet lists a keychain's addresses in order.
+const addressesNaturalSort = ColumnSort(column: 'index', ascending: true);
 
 class _AddressRowTile extends StatelessWidget {
   final AddressRow row;
+  final TableLayoutController<AddressRow> layout;
+  final VoidCallback onCopy;
 
   /// Opens the row's menu at a global position, saying whether the
   /// keyboard asked for it.
   final void Function(Offset position, bool fromKeyboard) onMenu;
 
-  const _AddressRowTile({required this.row, required this.onMenu});
+  const _AddressRowTile({
+    required this.row,
+    required this.layout,
+    required this.onCopy,
+    required this.onMenu,
+  });
+
+  Widget _cell(
+    TableColumn<AddressRow> column,
+    ThemeData theme,
+    TextStyle text,
+    TextStyle muted,
+  ) => switch (column.id) {
+    'index' => Text('${row.index}', style: muted),
+    'address' => CopyCell(
+      tooltip: row.isChange ? 'Copy change address…' : 'Copy address',
+      onCopy: onCopy,
+      child: Text(
+        row.address,
+        style: monospaceTextStyle.copyWith(
+          fontSize: text.fontSize,
+          color: row.used ? muted.color : text.color,
+        ),
+      ),
+    ),
+    'label' => LabelCell(row.label),
+    'transactions' => Text('${row.txCount}'),
+    'balance' => FittedAmount(
+      child: SatoshiText(value: row.balance, style: text),
+    ),
+    'status' => Text(
+      row.isNext
+          ? 'Next'
+          : row.used
+          ? 'Used'
+          : '',
+      style: row.isNext
+          ? text.copyWith(color: theme.colorScheme.primary)
+          : muted,
+    ),
+    _ => const SizedBox.shrink(),
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -335,7 +401,7 @@ class _AddressRowTile extends StatelessWidget {
     final text = theme.textTheme.bodyMedium!;
     final muted = text.copyWith(color: theme.colorScheme.onSurfaceVariant);
 
-    void menuFromKeyboard() {
+    void menuUnderRow() {
       final box = context.findRenderObject()! as RenderBox;
       onMenu(box.localToGlobal(Offset(_indexWidth, box.size.height)), true);
     }
@@ -344,55 +410,29 @@ class _AddressRowTile extends StatelessWidget {
     // at the pointer for a click, under the row for Enter or a screen reader.
     Offset? pointer;
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f10, shift: true):
-            menuFromKeyboard,
-        const SingleActivator(LogicalKeyboardKey.contextMenu): menuFromKeyboard,
-      },
-      child: GestureDetector(
-        onSecondaryTapUp: (details) => onMenu(details.globalPosition, false),
-        child: MergeSemantics(
-          child: Semantics(
-            button: true,
-            child: InkWell(
-              onTapDown: (details) => pointer = details.globalPosition,
-              // A press that became a drag leaves no pointer for Enter.
-              onTapCancel: () => pointer = null,
-              onTap: () {
-                final at = pointer;
-                pointer = null;
-                at == null ? menuFromKeyboard() : onMenu(at, false);
-              },
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: _rowHeight),
-                child: DefaultTextStyle(
-                  style: text,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  child: _AddressColumns(
-                    index: Text('${row.index}', style: muted),
-                    address: Text(
-                      row.address,
-                      style: monospaceTextStyle.copyWith(
-                        fontSize: text.fontSize,
-                        color: row.used ? muted.color : text.color,
-                      ),
-                    ),
-                    label: LabelCell(row.label),
-                    txs: Text('${row.txCount}'),
-                    balance: SatoshiText(value: row.balance, style: text),
-                    status: Text(
-                      row.isNext
-                          ? 'Next'
-                          : row.used
-                          ? 'Used'
-                          : '',
-                      style: row.isNext
-                          ? text.copyWith(color: theme.colorScheme.primary)
-                          : muted,
-                    ),
-                  ),
+    return GestureDetector(
+      onSecondaryTapUp: (details) => onMenu(details.globalPosition, false),
+      child: MergeSemantics(
+        child: Semantics(
+          button: true,
+          child: InkWell(
+            onTapDown: (details) => pointer = details.globalPosition,
+            // A press that became a drag leaves no pointer for Enter.
+            onTapCancel: () => pointer = null,
+            onTap: () {
+              final at = pointer;
+              pointer = null;
+              at == null ? menuUnderRow() : onMenu(at, false);
+            },
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: tableRowHeight),
+              child: DefaultTextStyle(
+                style: text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                child: TableCells(
+                  layout: layout,
+                  cell: (column) => _cell(column, theme, text, muted),
                 ),
               ),
             ),

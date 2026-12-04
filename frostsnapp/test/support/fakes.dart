@@ -1,3 +1,4 @@
+import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -29,6 +30,22 @@ class FakeSettings implements Settings {
 
   @override
   bool hideBalance() => false;
+
+  /// Table layouts by wallet and table, as the settings store keeps them.
+  final tableLayouts = <(KeyId, DesktopTable), TableLayout>{};
+
+  @override
+  TableLayout? tableLayout({
+    required KeyId wallet,
+    required DesktopTable table,
+  }) => tableLayouts[(wallet, table)];
+
+  @override
+  Future<void> setTableLayout({
+    required KeyId wallet,
+    required DesktopTable table,
+    required TableLayout layout,
+  }) async => tableLayouts[(wallet, table)] = layout;
 
   @override
   bool isInDeveloperMode() => false;

@@ -1130,6 +1130,12 @@ Future<bool?> _deleteWallet(
     }
     return null;
   }
+  unawaited(
+    _forgetTableLayouts(
+      context.mounted ? SettingsContext.of(context)?.settings : null,
+      keyId,
+    ),
+  );
   try {
     superWallet.finishForgetWallet(masterAppkey: masterAppkey);
     return true;
@@ -1138,6 +1144,16 @@ Future<bool?> _deleteWallet(
       'Forgetting a deleted wallet failed, so the next launch will: $e',
     );
     return false;
+  }
+}
+
+/// The desktop tables' layouts are stored under the wallet's key id, so they go with the
+/// wallet. Any left by a failure here go at the next launch.
+Future<void> _forgetTableLayouts(Settings? settings, KeyId keyId) async {
+  try {
+    await settings?.forgetTableLayouts(wallet: keyId);
+  } catch (e) {
+    debugPrint('Forgetting a deleted wallet\'s table layouts failed: $e');
   }
 }
 

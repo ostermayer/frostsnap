@@ -6,7 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/desktop/change_address.dart';
 import 'package:frostsnap/desktop/row_menu.dart';
+import 'package:frostsnap/desktop/table_columns.dart';
+import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
@@ -45,6 +48,9 @@ class CoinsTable extends StatefulWidget {
   final ValueChanged<Coin> onEditLabel;
   final ValueChanged<Coin> onExplore;
 
+  /// Where the column widths and sort are kept. Without one they last while the table shows.
+  final TableLayoutStore? layoutStore;
+
   const CoinsTable({
     super.key,
     required this.coins,
@@ -55,6 +61,7 @@ class CoinsTable extends StatefulWidget {
     required this.onCopyOutpoint,
     required this.onEditLabel,
     required this.onExplore,
+    this.layoutStore,
   });
 
   @override
@@ -80,9 +87,21 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
   /// goes away.
   final _tableFocus = FocusNode(debugLabel: 'coins table', skipTraversal: true);
 
+  final _rows = GlobalKey<TableRowsState>();
+
+  late final _layout = TableLayoutController<Coin>(
+    columns: coinColumns,
+    naturalSort: coinsNaturalSort,
+    store: widget.layoutStore,
+  );
+
+  /// The coins in the order the table shows them.
+  List<Coin> _shown = const [];
+
   @override
   void initState() {
     super.initState();
+    _layout.addListener(_relayout);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
       final focused = FocusManager.instance.primaryFocus?.context;
@@ -96,10 +115,14 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
 
   @override
   void dispose() {
+    _layout.removeListener(_relayout);
+    _layout.dispose();
     _firstMenuItem.dispose();
     _tableFocus.dispose();
     super.dispose();
   }
+
+  void _relayout() => setState(() {});
 
   @override
   void didUpdateWidget(CoinsTable oldWidget) {
@@ -124,19 +147,9 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
       : HardwareKeyboard.instance.isControlPressed;
 
   void _click(int index) {
-    final key = coinKey(widget.coins[index]);
+    final key = coinKey(_shown[index]);
     setState(() {
-      final anchor = _anchor;
-      final anchorIndex = widget.coins.indexWhere(
-        (coin) => coinKey(coin) == anchor,
-      );
-      if (HardwareKeyboard.instance.isShiftPressed && anchorIndex >= 0) {
-        final (from, to) = anchorIndex < index
-            ? (anchorIndex, index)
-            : (index, anchorIndex);
-        selection = {
-          for (final coin in widget.coins.sublist(from, to + 1)) coinKey(coin),
-        };
+      if (HardwareKeyboard.instance.isShiftPressed && _selectRangeTo(index)) {
         return;
       }
       if (_extendKey) {
@@ -147,6 +160,55 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
       _anchor = key;
     });
   }
+
+  /// Picks every coin shown from the anchor to [index], and says whether there was an anchor
+  /// to pick from.
+  bool _selectRangeTo(int index) {
+    final anchor = _anchor;
+    final anchorIndex = _shown.indexWhere((coin) => coinKey(coin) == anchor);
+    if (anchorIndex < 0) return false;
+    final (from, to) = anchorIndex < index
+        ? (anchorIndex, index)
+        : (index, anchorIndex);
+    selection = {
+      for (final coin in _shown.sublist(from, to + 1)) coinKey(coin),
+    };
+    return true;
+  }
+
+  /// Shift and an arrow key pick from the anchor to the row the keyboard moved to, as a
+  /// Shift-click does. Without an anchor, the row the keyboard left becomes one, or the row it
+  /// moved to when it came from no row.
+  void _keyboardMoved(int index, {int? from, required bool extend}) {
+    if (!extend) return;
+    setState(() {
+      _anchor ??= coinKey(_shown[from ?? index]);
+      _selectRangeTo(index);
+    });
+  }
+
+  /// With no row holding the keyboard, Down and Home move onto the first row, and Up and End
+  /// onto the last, as in a file manager.
+  KeyEventResult _keyWithNoRow(FocusNode node, KeyEvent event) {
+    final rows = _rows.currentState;
+    if (!node.hasPrimaryFocus || event is KeyUpEvent || rows == null) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    // Shift picks the row it lands on, as the start of a range.
+    final extend = HardwareKeyboard.instance.isShiftPressed;
+    if (key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.home) {
+      rows.focusRow(0, extend: extend);
+    } else if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.end) {
+      rows.focusRow(_shown.length - 1, extend: extend);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  static Key _rowKey(Coin coin) => ValueKey('coin ${coinKey(coin)}');
 
   void _toggleKey(String key) {
     if (!selection.remove(key)) selection.add(key);
@@ -194,6 +256,7 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
   @override
   Widget build(BuildContext context) {
     final coins = widget.coins;
+    final shown = _shown = _layout.sorted(coins);
     final chosen = _selected;
     final menuCoin = _coin(_menuCoin);
 
@@ -254,6 +317,7 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
         },
         child: Focus(
           focusNode: _tableFocus,
+          onKeyEvent: _keyWithNoRow,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -273,33 +337,43 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
               ),
               Expanded(
                 child: ScrollsWhenNarrow(
-                  minWidth: _minTableWidth(context),
+                  minWidth: _layout.minWidth(columnScale(context)),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const _CoinHeaderRow(),
+                      TableHeader(layout: _layout),
                       const Divider(height: 1),
                       Expanded(
                         child: coins.isEmpty
                             ? const Center(child: Text('No coins yet'))
-                            : ListView.builder(
-                                itemCount: coins.length,
+                            : TableRows(
+                                key: _rows,
+                                itemCount: shown.length,
+                                menuInset: _checkWidth,
+                                onMenuKey: (index, position) =>
+                                    _showMenu(shown[index], position, true),
+                                onCopy: (index) => _copyAddress(shown[index]),
+                                onMoved: _keyboardMoved,
+                                indexOfKey: (key) {
+                                  final at = shown.indexWhere(
+                                    (coin) => _rowKey(coin) == key,
+                                  );
+                                  return at < 0 ? null : at;
+                                },
                                 itemBuilder: (context, index) => _CoinRow(
-                                  key: ValueKey(
-                                    'coin ${coinKey(coins[index])}',
-                                  ),
-                                  coin: coins[index],
+                                  key: _rowKey(shown[index]),
+                                  coin: shown[index],
+                                  layout: _layout,
                                   tipHeight: widget.tipHeight,
                                   selected: selection.contains(
-                                    coinKey(coins[index]),
+                                    coinKey(shown[index]),
                                   ),
                                   onClick: () => _click(index),
-                                  onToggle: () => _toggle(coins[index]),
-                                  onMenu: (position, fromKeyboard) => _showMenu(
-                                    coins[index],
-                                    position,
-                                    fromKeyboard,
-                                  ),
+                                  onToggle: () => _toggle(shown[index]),
+                                  onCopyAddress: () =>
+                                      _copyAddress(shown[index]),
+                                  onMenu: (position) =>
+                                      _showMenu(shown[index], position, false),
                                 ),
                               ),
                       ),
@@ -467,127 +541,98 @@ class CoinsSummary extends StatelessWidget {
   }
 }
 
-const _rowHeight = 40.0;
-const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
-// Each fits its longest label in full at the default text size.
-// desktop_window_test.dart checks this at the minimum window size.
 const _checkWidth = 40.0;
-const _addressWidth = 180.0;
-const _originWidth = 115.0;
-const _confirmationsWidth = 135.0;
-const _statusWidth = 95.0;
 
-/// Room for an amount such as "12.34 567 890 ₿". A longer one scales down.
-/// The amount keeps this width, and the Label column takes what a wider
-/// window adds.
-const _amountWidth = 155.0;
+/// The coins table's columns. The ids name saved layouts, so they never change.
+final List<TableColumn<Coin>> coinColumns = [
+  const TableColumn(
+    id: 'check',
+    title: '',
+    width: _checkWidth,
+    minWidth: _checkWidth,
+    resizable: false,
+    // The checkbox keeps its size, and the text columns widen with the text.
+    scales: false,
+    padded: false,
+    alignment: Alignment.center,
+  ),
+  TableColumn(
+    id: 'amount',
+    title: 'Amount',
+    // Room for an amount such as "12.34 567 890 ₿". A longer one scales down.
+    width: 155,
+    minWidth: 60,
+    alignment: AlignmentDirectional.centerEnd,
+    compare: (a, b) => a.value.compareTo(b.value),
+  ),
+  TableColumn(
+    id: 'label',
+    title: 'Label',
+    minWidth: labelColumnMinWidth,
+    flexible: true,
+    compare: (a, b) => compareLabels(a.label, b.label),
+  ),
+  TableColumn(
+    id: 'address',
+    title: 'Address',
+    // Each fits its longest label in full at the default text size.
+    // desktop_window_test.dart checks this at the minimum window size.
+    width: 180,
+    minWidth: 60,
+    compare: (a, b) => a.address.compareTo(b.address),
+  ),
+  TableColumn(
+    id: 'origin',
+    title: 'Origin',
+    width: 115,
+    minWidth: 60,
+    // Receive before change, then by number.
+    compare: (a, b) => a.isChange != b.isChange
+        ? (a.isChange ? 1 : -1)
+        : a.derivationIndex.compareTo(b.derivationIndex),
+  ),
+  TableColumn(
+    id: 'confirmations',
+    title: 'Confirmations',
+    width: 135,
+    minWidth: 60,
+    // Fewest first: unconfirmed, then the most recent block.
+    compare: (a, b) =>
+        compareMissingLast(b.confirmationHeight, a.confirmationHeight),
+  ),
+  TableColumn(
+    id: 'status',
+    title: 'Status',
+    width: 95,
+    minWidth: 60,
+    compare: (a, b) => (a.frozen ? 1 : 0) - (b.frozen ? 1 : 0),
+  ),
+];
 
-/// The narrowest the columns go before the table scrolls sideways. The
-/// checkbox keeps its size, and the text columns widen with the text.
-double _minTableWidth(BuildContext context) =>
-    _checkWidth +
-    columnScale(context) *
-        (_amountWidth +
-            labelColumnMinWidth +
-            _addressWidth +
-            _originWidth +
-            _confirmationsWidth +
-            _statusWidth);
-
-class _CoinColumns extends StatelessWidget {
-  final Widget check, amount, label, address, origin, confirmations, status;
-
-  const _CoinColumns({
-    required this.check,
-    required this.amount,
-    required this.label,
-    required this.address,
-    required this.origin,
-    required this.confirmations,
-    required this.status,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scale = columnScale(context);
-    Widget cell(Widget child, {AlignmentGeometry? align}) => Padding(
-      padding: _cellPadding,
-      child: Align(
-        alignment: align ?? AlignmentDirectional.centerStart,
-        child: child,
-      ),
-    );
-    return Row(
-      children: [
-        SizedBox(
-          width: _checkWidth,
-          child: Center(child: check),
-        ),
-        SizedBox(
-          width: _amountWidth * scale,
-          child: cell(
-            FittedAmount(child: amount),
-            align: AlignmentDirectional.centerEnd,
-          ),
-        ),
-        Expanded(child: cell(label)),
-        SizedBox(width: _addressWidth * scale, child: cell(address)),
-        SizedBox(width: _originWidth * scale, child: cell(origin)),
-        SizedBox(
-          width: _confirmationsWidth * scale,
-          child: cell(confirmations),
-        ),
-        SizedBox(width: _statusWidth * scale, child: cell(status)),
-      ],
-    );
-  }
-}
-
-class _CoinHeaderRow extends StatelessWidget {
-  const _CoinHeaderRow();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return DefaultTextStyle(
-      style: theme.textTheme.labelMedium!.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
-      ),
-      // A minimum, not a fixed height, so larger text still fits.
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 32),
-        child: const _CoinColumns(
-          check: SizedBox.shrink(),
-          amount: Text('Amount'),
-          label: Text('Label'),
-          address: Text('Address'),
-          origin: Text('Origin'),
-          confirmations: Text('Confirmations'),
-          status: Text('Status'),
-        ),
-      ),
-    );
-  }
-}
+/// The wallet lists its coins unconfirmed first, then newest first.
+const coinsNaturalSort = ColumnSort(column: 'confirmations', ascending: true);
 
 class _CoinRow extends StatefulWidget {
   final Coin coin;
+  final TableLayoutController<Coin> layout;
   final int tipHeight;
   final bool selected;
   final VoidCallback onClick;
   final VoidCallback onToggle;
+  final VoidCallback onCopyAddress;
 
-  /// Opens the coin's menu at a global position, saying whether the
-  /// keyboard asked for it.
-  final void Function(Offset position, bool fromKeyboard) onMenu;
+  /// Opens the coin's menu at a global position.
+  final ValueChanged<Offset> onMenu;
 
   const _CoinRow({
     super.key,
     required this.coin,
+    required this.layout,
     required this.tipHeight,
     required this.selected,
     required this.onClick,
     required this.onToggle,
+    required this.onCopyAddress,
     required this.onMenu,
   });
 
@@ -604,32 +649,60 @@ class _CoinRowState extends State<_CoinRow> {
     super.dispose();
   }
 
-  void _menuFromKeyboard() {
-    final box = context.findRenderObject()! as RenderBox;
-    widget.onMenu(
-      box.localToGlobal(Offset(_checkWidth, box.size.height)),
-      true,
-    );
+  Widget _cell(TableColumn<Coin> column, TextStyle text, TextStyle muted) {
+    final coin = widget.coin;
+    return switch (column.id) {
+      // The row takes the keyboard; the box is for the mouse.
+      'check' => ExcludeFocus(
+        child: Checkbox(
+          value: widget.selected,
+          onChanged: (_) {
+            // As a click on the row does, so Space acts here.
+            _focus.requestFocus();
+            widget.onToggle();
+          },
+        ),
+      ),
+      'amount' => FittedAmount(
+        child: SatoshiText(value: coin.value, style: text),
+      ),
+      'label' => LabelCell(coin.label),
+      'address' => CopyCell(
+        tooltip: coin.isChange ? 'Copy change address…' : 'Copy address',
+        onCopy: widget.onCopyAddress,
+        child: Text(
+          shortAddress(coin.address),
+          style: monospaceTextStyle.copyWith(
+            fontSize: Theme.of(context).textTheme.bodySmall?.fontSize,
+            color: muted.color,
+          ),
+        ),
+      ),
+      'origin' => Text(
+        '${coin.isChange ? 'Change' : 'Receive'} #${coin.derivationIndex}',
+        style: muted,
+      ),
+      'confirmations' => Text(
+        _confirmations(coin, widget.tipHeight),
+        style: muted,
+      ),
+      'status' => coin.frozen ? const _FrozenChip() : const SizedBox.shrink(),
+      _ => const SizedBox.shrink(),
+    };
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final coin = widget.coin;
     final text = theme.textTheme.bodyMedium!;
     final muted = text.copyWith(color: theme.colorScheme.onSurfaceVariant);
 
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.space): widget.onToggle,
-        const SingleActivator(LogicalKeyboardKey.f10, shift: true):
-            _menuFromKeyboard,
-        const SingleActivator(LogicalKeyboardKey.contextMenu):
-            _menuFromKeyboard,
       },
       child: GestureDetector(
-        onSecondaryTapUp: (details) =>
-            widget.onMenu(details.globalPosition, false),
+        onSecondaryTapUp: (details) => widget.onMenu(details.globalPosition),
         child: MergeSemantics(
           child: Material(
             color: widget.selected
@@ -644,44 +717,14 @@ class _CoinRowState extends State<_CoinRow> {
                 widget.onClick();
               },
               child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: _rowHeight),
+                constraints: const BoxConstraints(minHeight: tableRowHeight),
                 child: DefaultTextStyle(
                   style: text,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  child: _CoinColumns(
-                    // The row takes the keyboard; the box is for the mouse.
-                    check: ExcludeFocus(
-                      child: Checkbox(
-                        value: widget.selected,
-                        onChanged: (_) {
-                          // As a click on the row does, so Space acts here.
-                          _focus.requestFocus();
-                          widget.onToggle();
-                        },
-                      ),
-                    ),
-                    amount: SatoshiText(value: coin.value, style: text),
-                    label: LabelCell(coin.label),
-                    address: Text(
-                      shortAddress(coin.address),
-                      style: monospaceTextStyle.copyWith(
-                        fontSize: theme.textTheme.bodySmall?.fontSize,
-                        color: muted.color,
-                      ),
-                    ),
-                    origin: Text(
-                      '${coin.isChange ? 'Change' : 'Receive'} '
-                      '#${coin.derivationIndex}',
-                      style: muted,
-                    ),
-                    confirmations: Text(
-                      _confirmations(coin, widget.tipHeight),
-                      style: muted,
-                    ),
-                    status: coin.frozen
-                        ? const _FrozenChip()
-                        : const SizedBox.shrink(),
+                  child: TableCells(
+                    layout: widget.layout,
+                    cell: (column) => _cell(column, text, muted),
                   ),
                 ),
               ),

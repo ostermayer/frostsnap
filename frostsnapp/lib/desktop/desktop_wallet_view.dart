@@ -6,10 +6,12 @@ import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/owned_address.dart';
+import 'package:frostsnap/desktop/table_columns.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/global.dart';
@@ -104,6 +106,17 @@ class _WalletViews extends StatelessWidget {
   }
 }
 
+/// Where [walletCtx]'s [table] keeps its column widths and sort.
+TableLayoutStore _layoutStore(
+  BuildContext context,
+  WalletContext walletCtx,
+  DesktopTable table,
+) => SettingsTableLayoutStore(
+  SettingsContext.of(context)!.settings,
+  walletCtx.keyId,
+  table,
+);
+
 /// Feeds [CoinsTable] from the wallet, re-listing the coins on every update.
 class _WalletCoinsTable extends StatelessWidget {
   final WalletContext walletCtx;
@@ -155,6 +168,7 @@ class _WalletCoinsTable extends StatelessWidget {
         onEditLabel: (coin) => editCoinLabel(context, coin),
         onExplore: (coin) =>
             explorerAction(context, txid: '${coin.outpoint}'.split(':').first),
+        layoutStore: _layoutStore(context, walletCtx, DesktopTable.coins),
       ),
     );
   }
@@ -256,6 +270,7 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
               editAddressLabel(context, walletCtx, row.address),
           onVerify: (row) => _openInReceive(context, row, verify: true),
           onShowInReceive: (row) => _openInReceive(context, row, verify: false),
+          layoutStore: _layoutStore(context, walletCtx, DesktopTable.addresses),
         ),
       ),
     );
@@ -527,6 +542,7 @@ class _WalletTxTable extends StatelessWidget {
       onCopyTxid: (row) => copyToClipboard(row.txid),
       onEditLabel: (row) => editTxLabel(context, walletCtx, row.tx),
       onExplore: (row) => explorerAction(context, txid: row.txid),
+      layoutStore: _layoutStore(context, walletCtx, DesktopTable.transactions),
     );
   }
 }

@@ -133,3 +133,59 @@ class LabelCell extends StatelessWidget {
     );
   }
 }
+
+/// A cell holding something people copy, such as an address. Pointing at the cell shows a
+/// copy button at its end, which does what the row menu's Copy does. The keyboard copies with
+/// ⌘C or Ctrl+C instead, so the button is never a tab stop.
+class CopyCell extends StatefulWidget {
+  final Widget child;
+  final String tooltip;
+  final VoidCallback onCopy;
+
+  const CopyCell({
+    super.key,
+    required this.child,
+    required this.tooltip,
+    required this.onCopy,
+  });
+
+  @override
+  State<CopyCell> createState() => _CopyCellState();
+}
+
+const _copyButtonSize = 28.0;
+
+class _CopyCellState extends State<CopyCell> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: widget.child),
+          if (_hovered)
+            // The row reads as one item to a screen reader, and its menu has Copy.
+            ExcludeSemantics(
+              child: ExcludeFocus(
+                child: IconButton(
+                  constraints: const BoxConstraints.tightFor(
+                    width: _copyButtonSize,
+                    height: _copyButtonSize,
+                  ),
+                  padding: EdgeInsets.zero,
+                  iconSize: 16,
+                  tooltip: widget.tooltip,
+                  onPressed: widget.onCopy,
+                  icon: const Icon(Icons.copy_rounded),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
