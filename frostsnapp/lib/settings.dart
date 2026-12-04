@@ -10,6 +10,8 @@ import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/bullet_list.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/preferences_window.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/logs.dart';
@@ -49,7 +51,9 @@ class SettingsContent extends StatelessWidget {
 
 class SettingsContext extends InheritedWidget {
   final Settings settings;
-  late final Stream<DeveloperSettings> developerSettings;
+
+  /// Holds the latest value, so a row built later can start from it.
+  late final BehaviorSubject<DeveloperSettings> developerSettings;
   late final Stream<ElectrumSettings> electrumSettings;
   late final Stream<DisplaySettings> displaySettings;
   late final List<(BitcoinNetwork, Stream<ChainStatus>)> chainStatuses;
@@ -276,7 +280,10 @@ class SettingsPage extends StatelessWidget {
 }
 
 /// Opens Settings, with the wallet section when [context] is in a wallet.
+/// The desktop layout opens its preferences window instead, which keeps the
+/// wallet's own settings in the wallet's menu.
 Future<void> openSettings(BuildContext context) {
+  if (isDesktopLayout()) return showPreferencesWindow(context);
   final walletCtx = WalletContext.of(context);
   return Navigator.push(
     context,

@@ -413,6 +413,13 @@ class _FakeCoordinator implements Coordinator {
     for (final tx in wallets.first.unbroadcasted) _FakeUnbroadcastedTx(tx),
   ];
 
+  // About in Settings reads these.
+  @override
+  String? upgradeFirmwareVersionName() => null;
+
+  @override
+  String? upgradeFirmwareDigest() => null;
+
   @override
   DeviceListState deviceListState() =>
       DeviceListState(devices: [plugged], unlisted: const [], stateId: 0);
@@ -517,6 +524,9 @@ class _HomeSettings extends FakeSettings {
   @override
   SuperWallet getSuperWallet({required BitcoinNetwork network}) =>
       wallets.first.superWallet;
+
+  @override
+  Appearance? appearance() => null;
 }
 
 /// The real home screen over [wallets], with the first one selected.

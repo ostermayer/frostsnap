@@ -58,9 +58,11 @@ class DeveloperModeTile extends StatelessWidget {
     final settingsCtx = SettingsContext.of(context)!;
     return StreamBuilder(
       stream: settingsCtx.developerSettings,
+      initialData: settingsCtx.developerSettings.valueOrNull,
       builder: (context, snap) {
         return Tooltip(
-          message: "enables wallets on Bitcoin test networks",
+          message:
+              "Developer mode turns on wallets for Bitcoin's test networks.",
           child: SwitchListTile(
             title: title,
             onChanged: (value) async {
@@ -90,6 +92,7 @@ class UsbTile extends StatelessWidget {
     final settingsCtx = SettingsContext.of(context)!;
     return StreamBuilder(
       stream: settingsCtx.developerSettings,
+      initialData: settingsCtx.developerSettings.valueOrNull,
       builder: (context, snap) {
         return StatefulBuilder(
           builder: (context, setState) {
@@ -99,7 +102,8 @@ class UsbTile extends StatelessWidget {
             final usbEnabled = coord.usbEnabled();
             return Tooltip(
               message:
-                  "lets another app instance on this computer use the devices",
+                  "Turning USB off lets another copy of the app on this "
+                  "computer use the devices.",
               child: SwitchListTile(
                 title: title,
                 value: usbEnabled,
@@ -129,6 +133,7 @@ class EraseDevicesTile extends StatelessWidget {
     final settingsCtx = SettingsContext.of(context)!;
     return StreamBuilder(
       stream: settingsCtx.developerSettings,
+      initialData: settingsCtx.developerSettings.valueOrNull,
       builder: (context, snap) {
         final isDeveloperMode = snap.data?.developerMode ?? false;
 
@@ -155,13 +160,13 @@ Future<void> _showEraseAllDialog(BuildContext context) async {
       // intentionally erasing all and not filtering out "blank"
       .map((device) => device.id)
       .toList();
+  // Settings may have closed while the device list arrived.
+  if (!context.mounted) return;
 
   if (devicesToErase.isEmpty) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Connect one or more devices to erase')),
-      );
-    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Connect one or more devices to erase')),
+    );
     return;
   }
 
