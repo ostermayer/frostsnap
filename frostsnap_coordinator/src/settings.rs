@@ -1,6 +1,6 @@
 use crate::{
     bitcoin::chain_sync::{default_backup_electrum_server, default_electrum_server},
-    persist::Persist,
+    persist::{Persist, Persisted},
     table_layout::{DesktopTable, TableLayout},
 };
 use bdk_chain::{bitcoin, rusqlite_impl::migrate_schema};
@@ -83,6 +83,11 @@ pub struct Settings {
     pub appearance: Option<Appearance>,
     /// How the user left each wallet's desktop tables.
     pub table_layouts: BTreeMap<(KeyId, DesktopTable), TableLayout>,
+    /// Whether the desktop app tells the system about incoming payments. Off until the user
+    /// turns it on: a notification shows on a locked or shared screen.
+    pub desktop_notifications: bool,
+    /// Whether those notifications say how much came in. Off until the user turns it on.
+    pub notification_amounts: bool,
 }
 
 /// Where a table's layout is stored: one row per wallet and table.
@@ -112,6 +117,14 @@ impl Settings {
 
     pub fn set_appearance(&mut self, value: Appearance, mutations: &mut Vec<Mutation>) {
         self.mutate(Mutation::SetAppearance { value }, mutations);
+    }
+
+    pub fn set_desktop_notifications(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
+        self.mutate(Mutation::SetDesktopNotifications { value }, mutations);
+    }
+
+    pub fn set_notification_amounts(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
+        self.mutate(Mutation::SetNotificationAmounts { value }, mutations);
     }
 
     /// Keep how the user left `table` for `wallet`. A layout this app could not have written is
@@ -251,7 +264,58 @@ impl Settings {
             }
             // Loading skipped them, so memory has none.
             Mutation::DropUnreadableTableLayouts { .. } => {}
+            Mutation::SetDesktopNotifications { value } => {
+                self.desktop_notifications = value;
+            }
+            Mutation::SetNotificationAmounts { value } => {
+                self.notification_amounts = value;
+            }
         }
+    }
+}
+
+/// The two notification choices the user makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSetting {
+    Notify,
+    Amounts,
+}
+
+impl Settings {
+    pub fn notification_setting(&self, which: NotificationSetting) -> bool {
+        match which {
+            NotificationSetting::Notify => self.desktop_notifications,
+            NotificationSetting::Amounts => self.notification_amounts,
+        }
+    }
+}
+
+impl Persisted<Settings> {
+    /// Saves a notification choice. Memory changes before the write, so a write that fails puts
+    /// the old value back: the app never notifies, or shows an amount, on a choice that the
+    /// settings don't hold.
+    pub fn set_notification_setting(
+        &mut self,
+        conn: &mut rusqlite::Connection,
+        which: NotificationSetting,
+        value: bool,
+    ) -> anyhow::Result<()> {
+        let before = self.notification_setting(which);
+        let saved = self.mutate2(conn, |settings, update| {
+            match which {
+                NotificationSetting::Notify => settings.set_desktop_notifications(value, update),
+                NotificationSetting::Amounts => settings.set_notification_amounts(value, update),
+            }
+            Ok(())
+        });
+        if saved.is_err() {
+            let settings = self.MUTATE_NO_PERSIST();
+            match which {
+                NotificationSetting::Notify => settings.desktop_notifications = before,
+                NotificationSetting::Amounts => settings.notification_amounts = before,
+            }
+        }
+        saved
     }
 }
 
@@ -291,6 +355,12 @@ pub enum Mutation {
     /// don't read as a layout.
     DropUnreadableTableLayouts {
         kept: Vec<String>,
+    },
+    SetDesktopNotifications {
+        value: bool,
+    },
+    SetNotificationAmounts {
+        value: bool,
     },
 }
 
@@ -339,6 +409,15 @@ impl Persist<rusqlite::Connection> for Settings {
                     },
                     "hide_balance" => Mutation::SetHideBalance {
                         value: bool::from_str(value.as_str())?,
+                    },
+                    // A value that doesn't read leaves the choice off, and the rest loads.
+                    "desktop_notifications" => match bool::from_str(&value) {
+                        Ok(value) => Mutation::SetDesktopNotifications { value },
+                        Err(_) => continue,
+                    },
+                    "notification_amounts" => match bool::from_str(&value) {
+                        Ok(value) => Mutation::SetNotificationAmounts { value },
+                        Err(_) => continue,
                     },
                     "appearance" => match Appearance::from_str(&value) {
                         Ok(value) => Mutation::SetAppearance { value },
@@ -516,6 +595,18 @@ impl Persist<rusqlite::Connection> for Settings {
                         params![table_layout_key(wallet, table)],
                     )?;
                 }
+                Mutation::SetDesktopNotifications { value } => {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
+                        params!["desktop_notifications", value.to_string()],
+                    )?;
+                }
+                Mutation::SetNotificationAmounts { value } => {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
+                        params!["notification_amounts", value.to_string()],
+                    )?;
+                }
                 Mutation::DropUnreadableTableLayouts { kept } => {
                     let stored = conn
                         .prepare("SELECT key FROM fs_app_global_settings")?
@@ -690,6 +781,52 @@ mod test {
             stored,
             vec![table_layout_key(wallet(2), DesktopTable::Coins)]
         );
+    }
+
+    #[test]
+    fn notifications_are_off_until_turned_on_and_stay_on() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(!settings.desktop_notifications);
+        assert!(!settings.notification_amounts);
+        settings
+            .mutate2(&mut conn, |settings, update| {
+                settings.set_desktop_notifications(true, update);
+                settings.set_notification_amounts(true, update);
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(reloaded.desktop_notifications);
+        assert!(reloaded.notification_amounts);
+    }
+
+    #[test]
+    fn a_notification_choice_that_fails_to_save_stays_as_it_was() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        conn.execute("DROP TABLE fs_app_global_settings", [])
+            .unwrap();
+        for which in [NotificationSetting::Notify, NotificationSetting::Amounts] {
+            assert!(settings
+                .set_notification_setting(&mut conn, which, true)
+                .is_err());
+            assert!(!settings.notification_setting(which));
+        }
+    }
+
+    #[test]
+    fn a_notification_choice_that_doesnt_read_stays_off() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Settings::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO fs_app_global_settings (key, value) VALUES ('desktop_notifications', 'True'), ('hide_balance', 'true')",
+            [],
+        )
+        .unwrap();
+        let settings = Settings::load(&mut conn, ()).unwrap();
+        assert!(!settings.desktop_notifications);
+        assert!(settings.hide_balance);
     }
 
     #[test]

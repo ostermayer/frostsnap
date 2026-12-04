@@ -8,8 +8,8 @@ pub use frostsnap_coordinator::bitcoin::chain_sync::{
 };
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::Persisted;
-use frostsnap_coordinator::settings::Settings as RSettings;
 pub use frostsnap_coordinator::settings::{Appearance, ElectrumEnabled};
+use frostsnap_coordinator::settings::{NotificationSetting, Settings as RSettings};
 pub use frostsnap_coordinator::table_layout::{ColumnSort, ColumnWidth, DesktopTable, TableLayout};
 use frostsnap_core::KeyId;
 use std::collections::HashMap;
@@ -279,6 +279,30 @@ impl Settings {
     #[frb(sync)]
     pub fn appearance(&self) -> Option<Appearance> {
         self.settings.appearance
+    }
+
+    /// Whether the desktop app tells the system about incoming payments. Off by default.
+    #[frb(sync)]
+    pub fn desktop_notifications(&self) -> bool {
+        self.settings.desktop_notifications
+    }
+
+    pub fn set_desktop_notifications(&mut self, value: bool) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        self.settings
+            .set_notification_setting(&mut db, NotificationSetting::Notify, value)
+    }
+
+    /// Whether those notifications say how much came in. Off by default.
+    #[frb(sync)]
+    pub fn notification_amounts(&self) -> bool {
+        self.settings.notification_amounts
+    }
+
+    pub fn set_notification_amounts(&mut self, value: bool) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        self.settings
+            .set_notification_setting(&mut db, NotificationSetting::Amounts, value)
     }
 
     pub fn check_and_set_electrum_server(
