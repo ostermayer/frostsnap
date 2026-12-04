@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/labels.dart';
@@ -46,9 +47,11 @@ Future<bool> copyOwnedAddress(
   return copyToClipboard(address);
 }
 
-/// Open `address`, one of the wallet's own at `index` on its keychain, in the receive sheet,
-/// where Copy, QR Code and Verify Address wait for its label. With `verify`, straight into
-/// checking it on a device once it has a label.
+/// Open `address`, one of the wallet's own at `index` on its keychain, in Receive, where Copy,
+/// the QR code and Verify on device wait for its label. With `verify`, straight into checking it
+/// on a device once it has a label. A receive address opens in the Receive pane. A change
+/// address opens in the receive sheet, which names it as change and never checks it on a
+/// device.
 void showOwnedAddressInReceive(
   BuildContext context,
   WalletContext walletCtx, {
@@ -57,6 +60,10 @@ void showOwnedAddressInReceive(
   required bool change,
   bool verify = false,
 }) {
+  if (!change) {
+    showReceivePane(context, walletCtx, index: index, verify: verify);
+    return;
+  }
   final info = change
       ? _changeAddressInfo(walletCtx, address)
       : walletCtx.wallet.getAddressInfo(index);

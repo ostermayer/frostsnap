@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
@@ -341,7 +342,7 @@ void main() {
       await press(tester, LogicalKeyboardKey.digit3);
 
       await pickFromRowMenu(tester, find.text(_receive0), 'Copy address');
-      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(find.byType(DesktopReceivePane), findsOneWidget);
       expect(clipboard.text, isNull);
       expect(wallet.shared, isEmpty);
     }, variant: macOS);
@@ -440,9 +441,29 @@ void main() {
       await press(tester, LogicalKeyboardKey.digit2);
 
       await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
-      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(find.byType(DesktopReceivePane), findsOneWidget);
       expect(clipboard.text, isNull);
       expect(wallet.shared, isEmpty);
+    }, variant: macOS);
+
+    testWidgets('copying a coin\'s address offers to finish the backup '
+        'first', (tester) async {
+      final clipboard = _Clipboard(tester);
+      final wallet = labelsWallet(backupsUnfinished: true)
+        ..labels[_receive0] = 'Rent';
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit2);
+
+      await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
+      expect(find.text('Secure your wallet'), findsOneWidget);
+      expect(wallet.shared, isEmpty);
+      expect(clipboard.text, isNull);
+      await tester.tap(find.text('Later'));
+      await settle(tester);
+      expect(wallet.shared, [24]);
+      expect(clipboard.text, _receive0);
+      // The copy's confirmation times out.
+      await tester.pump(const Duration(seconds: 3));
     }, variant: macOS);
 
     testWidgets('copying a coin\'s address with a label copies it', (
@@ -456,7 +477,7 @@ void main() {
       await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
       expect(wallet.shared, [24]);
       expect(clipboard.text, _receive0);
-      expect(find.byType(ReceivePage), findsNothing);
+      expect(find.byType(DesktopReceivePane), findsNothing);
     }, variant: macOS);
 
     testWidgets('nothing is copied once another wallet is selected', (
@@ -482,7 +503,7 @@ void main() {
 
       expect(wallet.shared, [24]);
       expect(clipboard.text, isNull);
-      expect(find.byType(ReceivePage), findsNothing);
+      expect(find.byType(DesktopReceivePane), findsNothing);
     }, variant: macOS);
 
     testWidgets('an address the wallet can\'t mark shared is never copied', (
@@ -497,7 +518,7 @@ void main() {
 
       await pickFromRowMenu(tester, find.text(_receive0), 'Copy address');
       expect(clipboard.text, isNull);
-      expect(find.byType(ReceivePage), findsNothing);
+      expect(find.byType(DesktopReceivePane), findsNothing);
       expect(
         find.textContaining('Handing out the address failed.'),
         findsOneWidget,
@@ -511,7 +532,7 @@ void main() {
 
       await pickFromRowMenu(tester, find.text(_receive0), 'Verify on device');
       await tester.pump(const Duration(seconds: 1));
-      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(find.byType(DesktopReceivePane), findsOneWidget);
       expect(wallet.verified, isEmpty);
       expect(wallet.shared, isEmpty);
     }, variant: macOS);

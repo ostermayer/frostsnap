@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/desktop/send_pane.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/settings.dart';
-import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
 import 'package:frostsnap/wallet_more.dart';
 
@@ -55,7 +55,17 @@ AppCommands homeCommands(
     send: walletCtx == null || sending
         ? null
         : () => openSendPane(context, walletCtx),
-    receive: walletCtx == null ? null : () => showReceive(context, walletCtx),
+    // Receive over an open Send would take its place and lose the form. Over
+    // an open Receive it would only start again and drop a label being typed.
+    // Send may still replace Receive, like Esc, since a label goes into the
+    // wallet once the address is handed out and an address nobody has been
+    // given loses nothing.
+    receive:
+        walletCtx == null ||
+            sending ||
+            views.taskOf(walletCtx.keyId) is ReceiveTask
+        ? null
+        : () => openReceivePane(context, walletCtx),
     exportLabels: walletCtx == null
         ? null
         : () => exportLabels(context, walletCtx: walletCtx),

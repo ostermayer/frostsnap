@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/status_bar.dart';
@@ -20,7 +21,6 @@ import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
-import 'package:frostsnap/wallet_receive.dart';
 
 import 'support/fake_home.dart';
 import 'support/fakes.dart';
@@ -910,7 +910,9 @@ void main() {
       expect(wallet.verified, [24]);
       expect(find.text('Verify address on device'), findsOneWidget);
       expect(
-        ModalRoute.of(tester.element(find.byType(ReceivePage)))!.isCurrent,
+        ModalRoute.of(
+          tester.element(find.byType(DesktopReceivePane)),
+        )!.isCurrent,
         isFalse,
       );
     },
@@ -946,7 +948,7 @@ void main() {
       // As in Receive, the address was marked shared before the copy, so the
       // wallet never offers it again whatever the clipboard did.
       expect(wallet.shared, [24]);
-      expect(find.byType(ReceivePage), findsNothing);
+      expect(find.byType(DesktopReceivePane), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
@@ -976,17 +978,19 @@ void main() {
       await tester.tap(find.text('Verify on device'));
       await settle(tester);
       expect(find.text('Secure your wallet'), findsOneWidget);
-      expect(find.byType(ReceivePage), findsNothing);
+      expect(find.byType(DesktopReceivePane), findsNothing);
       await tester.tap(find.text('Later'));
       await settle(tester);
       await tester.pump(const Duration(seconds: 1));
 
-      expect(find.byType(ReceivePage), findsOneWidget);
+      expect(find.byType(DesktopReceivePane), findsOneWidget);
       expect(wallet.verified, [24]);
       // The device prompt sits over the Receive sheet, which waits under it.
       expect(find.text('Verify address on device'), findsOneWidget);
       expect(
-        ModalRoute.of(tester.element(find.byType(ReceivePage)))!.isCurrent,
+        ModalRoute.of(
+          tester.element(find.byType(DesktopReceivePane)),
+        )!.isCurrent,
         isFalse,
       );
     },

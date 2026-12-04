@@ -6,6 +6,7 @@ import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/owned_address.dart';
+import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/desktop/send_pane.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
@@ -39,6 +40,12 @@ class DesktopWalletView extends StatelessWidget {
       builder: (context, _) => switch (views.taskOf(walletCtx.keyId)) {
         // Keyed by the task, so opening Send again starts a fresh form.
         final SendTask task => DesktopSendPane(
+          key: ObjectKey(task),
+          walletCtx: walletCtx,
+          task: task,
+          views: views,
+        ),
+        final ReceiveTask task => DesktopReceivePane(
           key: ObjectKey(task),
           walletCtx: walletCtx,
           task: task,
@@ -161,13 +168,21 @@ class _WalletCoinsTable extends StatelessWidget {
           coins: [for (final coin in coins) coin.outpoint],
         ),
         onSetFrozen: (coins, frozen) => _setFrozen(context, coins, frozen),
-        onCopyAddress: (coin) => copyOwnedAddress(
-          context,
-          walletCtx,
-          address: coin.address,
-          index: coin.derivationIndex,
-          change: coin.isChange,
-        ),
+        // A receive address goes out after the offer to finish the backup,
+        // as from the Addresses tab and Receive.
+        onCopyAddress: (coin) async {
+          if (!coin.isChange && !await readyToReceive(context, walletCtx)) {
+            return;
+          }
+          if (!context.mounted) return;
+          await copyOwnedAddress(
+            context,
+            walletCtx,
+            address: coin.address,
+            index: coin.derivationIndex,
+            change: coin.isChange,
+          );
+        },
         onCopyOutpoint: (coin) => copyToClipboard('${coin.outpoint}'),
         onEditLabel: (coin) => editCoinLabel(context, coin),
         onExplore: (coin) =>

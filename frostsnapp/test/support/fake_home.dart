@@ -84,6 +84,19 @@ class FakeHomeWallet {
   /// Receive indices the app asked a device to show.
   final verified = <int>[];
 
+  /// How often the app stopped a device protocol.
+  var protocolCancels = 0;
+
+  /// Whether the one device is plugged in.
+  bool devicePlugged = true;
+
+  /// Receive addresses the wallet derives beyond the bridge's test address,
+  /// #24, by index.
+  final receiveInfos = <int, AddressInfo>{};
+
+  /// The receive address the wallet hands out next.
+  int nextReceive = 24;
+
   /// Each send form the app opened, the latest last.
   final sendForms = <FakeSendForm>[];
 
@@ -365,12 +378,18 @@ class _FakeSuperWallet implements SuperWallet {
     throw StateError('stop before signing');
   }
 
-  /// Always the bridge's test address, #24: Dart cannot make another.
+  /// The bridge's test address, #24, and any address a test adds.
   @override
   AddressInfo? getAddressInfo({
     required MasterAppkey masterAppkey,
     required int index,
-  }) => index == 24 ? SuperWallet.testAddressInfo() : null;
+  }) =>
+      wallet.receiveInfos[index] ??
+      (index == 24 ? SuperWallet.testAddressInfo() : null);
+
+  @override
+  AddressInfo nextAddress({required MasterAppkey masterAppkey}) =>
+      getAddressInfo(masterAppkey: masterAppkey, index: wallet.nextReceive)!;
 
   @override
   void setCoinFrozen({
@@ -445,7 +464,7 @@ class _FakeCoordinator implements Coordinator {
   }
 
   @override
-  Future<void> cancelProtocol() async {}
+  Future<void> cancelProtocol() async => wallets.first.protocolCancels++;
 
   @override
   SignerSelection signerSelection({required AccessStructure accessStructure}) =>
@@ -460,13 +479,47 @@ class _FakeCoordinator implements Coordinator {
   ];
 
   @override
-  DeviceListState deviceListState() =>
-      DeviceListState(devices: [plugged], unlisted: const [], stateId: 0);
+  DeviceListState deviceListState() => DeviceListState(
+    devices: [if (wallets.first.devicePlugged) plugged],
+    unlisted: const [],
+    stateId: 0,
+  );
 
   @override
   Stream<DeviceListUpdate> subDeviceEvents() => Stream.value(
     DeviceListUpdate(changes: const [], state: deviceListState()),
   );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// A receive address of the fake wallet at `index`, paying `address`.
+class FakeReceiveAddress implements AddressInfo {
+  @override
+  final int index;
+  @override
+  final Address address;
+  @override
+  final bool used;
+  @override
+  final bool revealed;
+
+  FakeReceiveAddress(
+    this.index,
+    String address, {
+    this.used = false,
+    this.revealed = false,
+  }) : address = Address.fromString(
+         s: address,
+         network: BitcoinNetwork.bitcoin,
+       )!;
+
+  @override
+  bool get external => true;
+
+  @override
+  Uint32List get derivationPath => Uint32List.fromList([0, 0, index]);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

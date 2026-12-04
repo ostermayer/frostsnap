@@ -34,6 +34,18 @@ final class SendTask extends WalletTask {
   const SendTask({this.coins});
 }
 
+/// Handing out a receive address.
+final class ReceiveTask extends WalletTask {
+  /// The receive address to open on, by its index, or the next one the
+  /// wallet hands out when null.
+  final int? index;
+
+  /// Whether the device check starts as Receive opens.
+  final bool verify;
+
+  const ReceiveTask({this.index, this.verify = false});
+}
+
 /// Which view each wallet is on, so switching wallets and back returns to
 /// where the user was, and the task covering it, if any.
 class WalletViews extends ChangeNotifier {
