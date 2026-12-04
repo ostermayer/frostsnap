@@ -184,43 +184,31 @@ class _WalletSendPageState extends State<WalletSendPage> {
     }
     final amount = plan?.recipientValue(index: 0) ?? liveAmount;
 
-    Widget leadingCard(String data) => summaryRowChip(context, data);
-
     return Column(
       children: [
         ListTile(
           onTap: () => setState(() => pageIndex = SendPageIndex.amount),
-          leading: Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            spacing: 4.0,
-            children: [
-              completedCardLabel(context, 'Amount'),
-              if (isSendMax) Flexible(child: leadingCard('Max')),
-            ],
+          title: labelAndAmount(
+            label: summaryRowLabelWithChip(
+              context,
+              'Amount',
+              chip: isSendMax ? 'Max' : null,
+            ),
+            amount: SatoshiText(value: amount),
           ),
-          title: SatoshiText(value: amount),
         ),
         ListTile(
           onTap: () => showFeeRateDialog(context),
-          leading: Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            spacing: 4.0,
-            children: [
-              completedCardLabel(context, 'Fee'),
-              Flexible(
-                child: leadingCard(
-                  '${state.feerate()?.toStringAsFixed(1) ?? '~'} sat/vB',
-                ),
-              ),
-            ],
-          ),
-          title: SatoshiText(
-            value: plan?.fee(),
-            style: TextStyle(color: theme.colorScheme.secondary),
+          title: labelAndAmount(
+            label: summaryRowLabelWithChip(
+              context,
+              'Fee',
+              chip: '${state.feerate()?.toStringAsFixed(1) ?? '~'} sat/vB',
+            ),
+            amount: SatoshiText(
+              value: plan?.fee(),
+              style: TextStyle(color: theme.colorScheme.secondary),
+            ),
           ),
         ),
       ],
