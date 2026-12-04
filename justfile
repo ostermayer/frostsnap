@@ -287,7 +287,7 @@ build-appimage +ARGS="":
     export LD_LIBRARY_PATH="$dir/usr/lib:${LD_LIBRARY_PATH:-}"
     frostsnapp/appimage/linuxdeploy \
     --appdir $dir \
-    --desktop-file "$dir/com.frostsnapp.app.desktop" \
+    --desktop-file "$dir/com.frostsnap.desktop" \
     --icon-file "$dir/Frostsnap.png" \
     --executable "$executable" \
     --output appimage

@@ -103,6 +103,9 @@ class FakeHomeWallet {
     this.changeRows = const [],
   });
 
+  /// Pushes a wallet update, as a sync that finds a transaction does.
+  void push(TxState state) => _updates.add(state);
+
   BackupRun get backupRun => BackupRun(
     devices: [
       BackupDevice(

@@ -129,6 +129,79 @@ static void desktop_files_attach(GtkWindow* window, FlView* view) {
                     GDK_ACTION_COPY);
 }
 
+// The system can't list an app's notifications, so payments take turns in a
+// few fixed slots, which "clear" can always find, and a burst of payments shows
+// that many before the oldest gives way. GNOME keeps the ids across runs, so
+// "clear" there takes back notifications from an earlier run too. Other
+// desktops forget them as the app quits.
+static const guint kPaymentSlots = 8;
+static guint next_payment_slot = 0;
+
+static gchar* payment_slot_id(guint slot) {
+  return g_strdup_printf("payment-%u", slot);
+}
+
+// Shows the notifications Flutter asks for, through GNotification. See
+// lib/desktop/payment_notifications.dart.
+static void notifications_method_call(FlMethodChannel* channel,
+                                      FlMethodCall* call, gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(call);
+  if (g_strcmp0(method, "request") == 0) {
+    g_autoptr(FlValue) granted = fl_value_new_bool(TRUE);
+    fl_method_call_respond_success(call, granted, nullptr);
+    return;
+  }
+  // "clear" withdraws every slot, as when amounts go off or the balance is
+  // hidden.
+  if (g_strcmp0(method, "clear") == 0) {
+    for (guint slot = 0; slot < kPaymentSlots; slot++) {
+      g_autofree gchar* id = payment_slot_id(slot);
+      g_application_withdraw_notification(G_APPLICATION(user_data), id);
+    }
+    fl_method_call_respond_success(call, nullptr, nullptr);
+    return;
+  }
+  if (g_strcmp0(method, "show") != 0) {
+    fl_method_call_respond_not_implemented(call, nullptr);
+    return;
+  }
+  FlValue* args = fl_method_call_get_args(call);
+  FlValue* title = fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+                       ? fl_value_lookup_string(args, "title")
+                       : nullptr;
+  FlValue* body = fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+                      ? fl_value_lookup_string(args, "body")
+                      : nullptr;
+  if (title == nullptr || body == nullptr ||
+      fl_value_get_type(title) != FL_VALUE_TYPE_STRING ||
+      fl_value_get_type(body) != FL_VALUE_TYPE_STRING) {
+    fl_method_call_respond_error(call, "bad_arguments",
+                                 "expected a title and a body", nullptr,
+                                 nullptr);
+    return;
+  }
+  g_autoptr(GNotification) notification =
+      g_notification_new(fl_value_get_string(title));
+  g_notification_set_body(notification, fl_value_get_string(body));
+  g_autofree gchar* id = payment_slot_id(next_payment_slot);
+  next_payment_slot = (next_payment_slot + 1) % kPaymentSlots;
+  g_application_send_notification(G_APPLICATION(user_data), id, notification);
+  fl_method_call_respond_success(call, nullptr, nullptr);
+}
+
+// Held for as long as the app runs, like the desktop_files channel.
+static FlMethodChannel* notifications_channel = nullptr;
+
+static void notifications_attach(GApplication* application, FlView* view) {
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_clear_object(&notifications_channel);
+  notifications_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "frostsnap/notifications", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      notifications_channel, notifications_method_call, application, nullptr);
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -180,6 +253,7 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
   desktop_files_attach(window, view);
+  notifications_attach(application, view);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

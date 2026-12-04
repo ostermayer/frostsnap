@@ -7,6 +7,7 @@ import 'package:frostsnap/desktop/desktop_files.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
 import 'package:frostsnap/desktop/home_commands.dart';
+import 'package:frostsnap/desktop/payment_notifications.dart';
 import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/device_list.dart';
 import 'package:frostsnap/firmware_upgrade_bubble.dart';
@@ -250,9 +251,12 @@ class WalletHome extends StatelessWidget {
                       display.data?.hideBalance ??
                       settingsCtx.settings.hideBalance(),
                 ),
-                child: DesktopOpenTarget(
+                child: PaymentNotifier(
                   wallets: walletListController,
-                  child: frame!,
+                  child: DesktopOpenTarget(
+                    wallets: walletListController,
+                    child: frame!,
+                  ),
                 ),
               ),
             ),

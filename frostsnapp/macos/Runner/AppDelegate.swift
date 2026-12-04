@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import UserNotifications
 
 @main
 class AppDelegate: FlutterAppDelegate {
@@ -69,5 +70,73 @@ final class DesktopFiles {
     let items = pending
     pending = []
     channel.invokeMethod("open", arguments: items)
+  }
+}
+
+/// Shows the notifications Flutter asks for (see lib/desktop/payment_notifications.dart). The
+/// system asks the user once, when they turn notifications on.
+final class PaymentNotifications: NSObject, UNUserNotificationCenterDelegate {
+  static let shared = PaymentNotifications()
+
+  private var channel: FlutterMethodChannel?
+
+  func attach(to controller: FlutterViewController) {
+    let channel = FlutterMethodChannel(
+      name: "frostsnap/notifications", binaryMessenger: controller.engine.binaryMessenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      switch call.method {
+      case "request": self?.request(result)
+      case "show": self?.show(call.arguments, result)
+      case "clear":
+        // Takes back what was shown, as when amounts go off or the balance is hidden.
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        center.removeAllPendingNotificationRequests()
+        result(nil)
+      default: result(FlutterMethodNotImplemented)
+      }
+    }
+    self.channel = channel
+    UNUserNotificationCenter.current().delegate = self
+  }
+
+  private func request(_ result: @escaping FlutterResult) {
+    // Banners only, without sound: a payment needn't call out across the room.
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) {
+      granted, _ in
+      DispatchQueue.main.async { result(granted) }
+    }
+  }
+
+  private func show(_ arguments: Any?, _ result: @escaping FlutterResult) {
+    guard let fields = arguments as? [String: String] else {
+      result(FlutterError(code: "bad_arguments", message: nil, details: nil))
+      return
+    }
+    let content = UNMutableNotificationContent()
+    content.title = fields["title"] ?? ""
+    content.body = fields["body"] ?? ""
+    let request = UNNotificationRequest(
+      identifier: UUID().uuidString, content: content, trigger: nil)
+    // A failure, as when the user has since turned notifications off for the app, reaches
+    // Flutter, which logs it.
+    UNUserNotificationCenter.current().add(request) { error in
+      DispatchQueue.main.async {
+        if let error = error {
+          result(
+            FlutterError(code: "not_shown", message: error.localizedDescription, details: nil))
+        } else {
+          result(nil)
+        }
+      }
+    }
+  }
+
+  // A payment that arrives while the app is in front still shows.
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    completionHandler([.banner, .list])
   }
 }

@@ -40,11 +40,15 @@ with `open` goes to whichever app Launch Services picked as the scheme's handler
 ## Linux
 
 - **Drop.** `my_application.cc` makes the window a GTK drop target for `text/uri-list`.
-- **Files and links.** The AppImage's desktop entry declares
-  `MimeType=application/x-psbt;x-scheme-handler/bitcoin;` and passes them after `--` with
-  `%U`, and
-  `usr/share/mime/packages/frostsnap-psbt.xml` names `*.psbt` files. A desktop that integrates
-  AppImages registers both. The app reads `file://` URIs as paths.
+- **Files and links.** The AppImage's desktop entry, named after the app id com.frostsnap so GNOME
+  shows its notifications, declares `MimeType=application/x-psbt;x-scheme-handler/bitcoin;` and
+  passes them after `--` with `%U`, and `usr/share/mime/packages/frostsnap-psbt.xml` names
+  `*.psbt` files. A desktop that integrates AppImages registers both. The app reads `file://` URIs
+  as paths.
+- **Notifications.** GNotification, in eight fixed ids that payments take turns in, so turning
+  amounts off or hiding the balance takes back every one shown. GNOME keeps the ids across runs.
+  Other desktops forget them as the app quits, so a notification from an earlier run stays until
+  the user dismisses it.
 
 Each launch is its own instance (`G_APPLICATION_NON_UNIQUE`), so opening a file while the app
 runs starts a second one until the app keeps to a single instance.

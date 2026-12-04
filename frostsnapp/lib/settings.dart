@@ -27,6 +27,7 @@ import 'package:frostsnap/udev_setup.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:frostsnap/stream_ext.dart';
+import 'package:frostsnap/desktop/payment_notifications.dart';
 import 'package:frostsnap/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/gestures.dart';
@@ -247,6 +248,20 @@ class SettingsPage extends StatelessWidget {
                     );
                   },
                 ),
+                // Only where the runner can show one.
+                if (isDesktopLayout() && canNotify)
+                  SettingsItem(
+                    title: Text('Notifications'),
+                    icon: Icons.notifications_outlined,
+                    builder: (context, title, icon) => ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                      ),
+                      leading: Icon(icon),
+                      title: title,
+                      subtitle: const NotificationSettings(),
+                    ),
+                  ),
                 SettingsItem(
                   title: Text('Electrum server'),
                   icon: Icons.cloud,

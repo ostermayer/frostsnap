@@ -33,6 +33,24 @@ class FakeSettings implements Settings {
 
   bool balanceHidden = false;
 
+  /// The notification settings, off as the app starts them.
+  bool notifications = false;
+  bool notificationAmounts_ = false;
+
+  @override
+  bool desktopNotifications() => notifications;
+
+  @override
+  Future<void> setDesktopNotifications({required bool value}) async =>
+      notifications = value;
+
+  @override
+  bool notificationAmounts() => notificationAmounts_;
+
+  @override
+  Future<void> setNotificationAmounts({required bool value}) async =>
+      notificationAmounts_ = value;
+
   /// Table layouts by wallet and table, as the settings store keeps them.
   final tableLayouts = <(KeyId, DesktopTable), TableLayout>{};
 

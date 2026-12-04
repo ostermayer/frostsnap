@@ -18,6 +18,7 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     DesktopFiles.shared.attach(to: flutterViewController)
+    PaymentNotifications.shared.attach(to: flutterViewController)
     // The Flutter view takes no file drags, so a file dropped anywhere on it comes to the
     // window.
     self.registerForDraggedTypes([.fileURL])
