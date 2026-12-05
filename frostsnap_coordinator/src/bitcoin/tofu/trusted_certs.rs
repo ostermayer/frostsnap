@@ -125,6 +125,11 @@ impl TrustedCertificates {
         self.certificates.get(server_url).map(|tc| &tc.certificate)
     }
 
+    /// The certificate trusted for `server`, with when it was trusted.
+    pub fn trusted_certificate_for_server(&self, server: &str) -> Option<&TrustedCertificate> {
+        self.certificates.get(server)
+    }
+
     #[cfg(test)]
     pub fn new_for_test(network: bitcoin::Network) -> Self {
         Self {

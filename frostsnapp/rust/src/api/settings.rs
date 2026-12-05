@@ -8,6 +8,8 @@ use frostsnap_coordinator::bitcoin::chain_sync::{
 pub use frostsnap_coordinator::bitcoin::chain_sync::{
     ChainStatus, ChainStatusState, ConnectionResult,
 };
+use frostsnap_coordinator::bitcoin::tofu::trust::server_trust;
+pub use frostsnap_coordinator::bitcoin::tofu::trust::ServerTrust;
 use frostsnap_coordinator::bitcoin::tofu::trusted_certs::TrustedCertificates;
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::{Persist, Persisted};
@@ -423,7 +425,7 @@ impl ElectrumSettings {
     }
 }
 
-/// Tests Electrum servers. It's a handle of its
+/// Tests Electrum servers and reads how their connections are protected. It's a handle of its
 /// own because the bridge holds Settings for as long as a call on Settings runs. A test waits on
 /// the network for seconds, and on Settings it would hold up every other setting meanwhile, the
 /// app's synchronous reads included.
@@ -438,6 +440,11 @@ impl ElectrumServerCheck {
     pub fn test(&self, network: BitcoinNetwork, url: String) -> Result<ConnectionResult> {
         let trusted_certificates = self.trusted_certificates(network)?;
         Ok(test_electrum_server(network, &url, &trusted_certificates))
+    }
+
+    /// How a connection to `url` on `network` is protected.
+    pub fn trust(&self, network: BitcoinNetwork, url: String) -> Result<ServerTrust> {
+        Ok(server_trust(&url, &self.trusted_certificates(network)?))
     }
 
     /// The certificates the user trusted on `network`, read fresh, since the connection handler
@@ -497,6 +504,17 @@ pub struct _UntrustedCertificate {
     pub old_fingerprint: Option<String>,
     pub certificate_der: Vec<u8>,
     pub valid_for_names: Option<Vec<String>>,
+}
+
+#[frb(mirror(ServerTrust))]
+pub enum _ServerTrust {
+    Unencrypted,
+    Unsupported,
+    PublicAuthorities,
+    TrustedOnFirstUse {
+        fingerprint: String,
+        trusted_since: i64,
+    },
 }
 
 #[frb(mirror(Appearance))]
