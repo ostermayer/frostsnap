@@ -94,6 +94,7 @@ pub const SUPPORTED_NETWORKS: [bitcoin::Network; 4] = {
 pub type SyncResponse = spk_client::SyncResponse<ConfirmationBlockTime>;
 pub type KeychainClient = bdk_electrum_streaming::AsyncClient<KeychainId>;
 pub type KeychainClientReceiver = bdk_electrum_streaming::AsyncReceiver<KeychainId>;
+pub type TrackedKeychain = (KeychainId, u32, Vec<(bitcoin::ScriptBuf, bitcoin::Txid)>);
 
 /// The messages the client can send to the backend
 pub enum Message {
@@ -101,6 +102,12 @@ pub enum Message {
     SetStatusSink(Box<dyn Sink<ChainStatus>>),
     /// Start the client loop (sent once when first sync request is made)
     StartClient,
+    /// Replace the tracked keychains on this client, stopping the connection
+    /// when none remain.
+    ResetTracked {
+        keychains: Vec<TrackedKeychain>,
+        chain_tip: CheckPoint,
+    },
     Reconnect,
     TrustCertificate {
         server_url: String,
@@ -126,6 +133,9 @@ impl std::fmt::Display for Message {
             Message::ChangeUrlReq(_) => write!(f, "Message::ChangeUrlReq"),
             Message::SetStatusSink(_) => write!(f, "Message::SetStatusSink"),
             Message::StartClient => write!(f, "Message::StartClient"),
+            Message::ResetTracked { keychains, .. } => {
+                write!(f, "Message::ResetTracked(len={})", keychains.len())
+            }
             Message::Reconnect => write!(f, "Message::Reconnect"),
             Message::TrustCertificate { server_url, .. } => {
                 write!(f, "Message::TrustCertificate({})", server_url)
@@ -164,7 +174,8 @@ impl ChainClient {
         db: Arc<sync::Mutex<rusqlite::Connection>>,
     ) -> (Self, ConnectionHandler) {
         let (req_sender, req_recv) = mpsc::unbounded();
-        let (client, client_recv) = KeychainClient::new();
+        let (client_tx, client_recv) = mpsc::unbounded();
+        let client = KeychainClient::from_sender(client_tx.clone());
         let (config_tx, config_rx) = watch::channel(config);
         let cache = Cache::default();
         (
@@ -176,6 +187,7 @@ impl ChainClient {
             },
             ConnectionHandler {
                 req_recv,
+                client_tx,
                 client_recv,
                 cache,
                 client,
@@ -221,6 +233,19 @@ impl ChainClient {
         self.client
             .track_descriptor(keychain, descriptor, next_index, expected_spk_txids)
             .expect("must track keychain");
+    }
+
+    /// Replace the monitored keychains on this client. When `keychains` is empty,
+    /// the handler stops connecting and returns to idle until a wallet starts
+    /// monitoring again.
+    pub fn reset_tracked(&self, keychains: Vec<TrackedKeychain>, chain_tip: CheckPoint) {
+        if keychains.is_empty() {
+            self.connection_requested.store(false, Ordering::Relaxed);
+        }
+        let _ = self.req_sender.unbounded_send(Message::ResetTracked {
+            keychains,
+            chain_tip,
+        });
     }
 
     pub fn broadcast(&self, transaction: bitcoin::Transaction) -> Result<bitcoin::Txid> {
@@ -352,6 +377,7 @@ pub const fn default_backup_electrum_server(network: bitcoin::Network) -> &'stat
 
 pub struct ConnectionHandler {
     client: KeychainClient,
+    client_tx: mpsc::UnboundedSender<bdk_electrum_streaming::AsyncClientAction<KeychainId>>,
     client_recv: KeychainClientReceiver,
     req_recv: mpsc::UnboundedReceiver<Message>,
     cache: Cache,
@@ -424,6 +450,7 @@ impl ConnectionHandler {
         let mut conn_loop = ConnLoop {
             handler,
             client: self.client,
+            client_tx: self.client_tx,
             req_recv: self.req_recv,
             client_recv: self.client_recv,
             update_sender,
@@ -487,6 +514,7 @@ enum Next {
 struct ConnLoop {
     handler: HandlerState,
     client: KeychainClient,
+    client_tx: mpsc::UnboundedSender<bdk_electrum_streaming::AsyncClientAction<KeychainId>>,
     req_recv: mpsc::UnboundedReceiver<Message>,
     client_recv: KeychainClientReceiver,
     update_sender: mpsc::UnboundedSender<Update<KeychainId>>,
@@ -497,6 +525,46 @@ struct ConnLoop {
 impl ConnLoop {
     const PING_DELAY: Duration = Duration::from_secs(21);
     const PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn apply_reset_tracked(&mut self, keychains: Vec<TrackedKeychain>, chain_tip: CheckPoint) {
+        // Drain any stale AddDescriptor actions queued before this reset while
+        // preserving pending user requests such as broadcasts or fee estimates.
+        let mut preserved_requests = Vec::new();
+        while let Ok(action) = self.client_recv.try_recv() {
+            if let bdk_electrum_streaming::ClientAction::Request(batch) = action {
+                preserved_requests.push(batch);
+            }
+        }
+        for batch in preserved_requests {
+            let _ = self
+                .client_tx
+                .unbounded_send(bdk_electrum_streaming::ClientAction::Request(batch));
+        }
+
+        let mut tracker = DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD);
+        for (keychain, next_index, expected_spk_txids) in &keychains {
+            let descriptor = descriptor_for_account_keychain(*keychain, bitcoin::NetworkKind::Main);
+            tracker.insert_descriptor(
+                *keychain,
+                descriptor,
+                *next_index,
+                expected_spk_txids.iter().cloned(),
+            );
+        }
+
+        let mut cache = Cache::default();
+        cache.tx_cache = self.electrum_state.cache().tx_cache.clone();
+        cache.headers = self.electrum_state.cache().headers.clone();
+        self.electrum_state = AsyncState::new(
+            ReqCoord::new(rand::random::<u32>()),
+            cache,
+            tracker,
+            chain_tip,
+        );
+        if keychains.is_empty() {
+            self.handler.started = false;
+        }
+    }
 
     async fn drive(&mut self) {
         let mut next = Next::Idle;
@@ -527,6 +595,9 @@ impl ConnLoop {
         while !self.handler.should_connect() {
             select_biased! {
                 msg_opt = self.req_recv.next() => match msg_opt {
+                    Some(Message::ResetTracked { keychains, chain_tip }) => {
+                        self.apply_reset_tracked(keychains, chain_tip);
+                    }
                     Some(msg) => { self.handler.handle_msg(msg).await; }
                     None => return Next::Stop,
                 },
@@ -568,17 +639,19 @@ impl ConnLoop {
     /// stop or deliberate reconnect → `Connect`; a session failure (sync error / ping timeout)
     /// → `Backoff` with failover; a disable → `Idle`.
     async fn service(&mut self, mut conn: Conn, info: ConnectedTo) -> Next {
-        let Self {
-            handler,
-            client,
-            req_recv,
-            client_recv,
-            update_sender,
-            electrum_state,
-            config_rx,
-        } = self;
-
+        let mut pending_reset: Option<(Vec<TrackedKeychain>, CheckPoint)> = None;
         let next = {
+            let Self {
+                handler,
+                client,
+                req_recv,
+                client_recv,
+                update_sender,
+                electrum_state,
+                config_rx,
+                ..
+            } = self;
+
             let conn_fut =
                 Self::run_connection(&mut conn, electrum_state, client_recv, update_sender).fuse();
             let ping_fut = async {
@@ -614,6 +687,11 @@ impl ConnLoop {
                             None => break Next::Stop,
                         };
                         tracing::info!(msg = msg.to_string(), "Handling message");
+                        if let Message::ResetTracked { keychains, chain_tip } = msg {
+                            let go_idle = keychains.is_empty();
+                            pending_reset = Some((keychains, chain_tip));
+                            break if go_idle { Next::Idle } else { Next::Connect };
+                        }
                         let should_reconnect = handler.handle_msg(msg).await;
 
                         if !handler.should_connect() {
@@ -661,6 +739,10 @@ impl ConnLoop {
             }
         };
 
+        if let Some((keychains, chain_tip)) = pending_reset {
+            self.apply_reset_tracked(keychains, chain_tip);
+        }
+
         // The control channel closed: stop without touching status (the app is going away).
         if matches!(next, Next::Stop) {
             return Next::Stop;
@@ -671,10 +753,10 @@ impl ConnLoop {
         // stale Connected while the socket closes. We don't infer it from `next`: a disable
         // arrives as a config change that maps to Next::Connect, the same as a same-server
         // reconnect, so `next` can't tell them apart.
-        if handler.should_connect() {
-            handler.status.set_disconnected();
+        if self.handler.should_connect() {
+            self.handler.status.set_disconnected();
         } else {
-            handler.status.set_phase(ConnPhase::Idle);
+            self.handler.status.set_phase(ConnPhase::Idle);
         }
         let shutdown_result = match conn {
             Conn::Tcp((rh, wh)) => rh.unsplit(wh).shutdown().await,
@@ -694,14 +776,38 @@ impl ConnLoop {
         if failover {
             self.handler.prefer_other_server(was_on_backup);
         }
-        select_biased! {
-            res = self.config_rx.changed().fuse() => match res {
-                Ok(()) => self.handler.on_config_changed(),
-                Err(_) => return Next::Stop,
-            },
-            _ = tokio::time::sleep(HandlerState::RECONNECT_DELAY).fuse() => {}
+        let sleep = tokio::time::sleep(HandlerState::RECONNECT_DELAY).fuse();
+        pin_mut!(sleep);
+        loop {
+            select_biased! {
+                msg_opt = self.req_recv.next() => match msg_opt {
+                    Some(Message::ResetTracked { keychains, chain_tip }) => {
+                        self.apply_reset_tracked(keychains, chain_tip);
+                        if !self.handler.should_connect() {
+                            return Next::Idle;
+                        }
+                    }
+                    Some(msg) => {
+                        let reconnect = self.handler.handle_msg(msg).await;
+                        if !self.handler.should_connect() {
+                            return Next::Idle;
+                        }
+                        if reconnect {
+                            return Next::Connect;
+                        }
+                    }
+                    None => return Next::Stop,
+                },
+                res = self.config_rx.changed().fuse() => match res {
+                    Ok(()) => {
+                        self.handler.on_config_changed();
+                        return Next::Connect;
+                    }
+                    Err(_) => return Next::Stop,
+                },
+                _ = sleep => return Next::Connect,
+            }
         }
-        Next::Connect
     }
 
     /// Run the sync loop with an established connection. `Ok` is a graceful stop; `Err` is a
@@ -856,5 +962,192 @@ mod test {
             Some((keychain, 900)),
             "the window must never narrow"
         );
+    }
+
+    #[test]
+    fn stop_monitoring_drops_removed_key_and_idles_when_none_remain() {
+        use bdk_chain::bitcoin::{consensus, constants::genesis_block, params::Params, Network};
+        use std::collections::BTreeSet;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Condvar, Mutex};
+
+        let network = Network::Signet;
+        let genesis = genesis_block(Params::new(network));
+        let header_hex = consensus::encode::serialize_hex(&genesis.header);
+
+        #[derive(Default)]
+        struct ServerState {
+            conns: Vec<BTreeSet<String>>,
+            closed: usize,
+        }
+        let server_state = Arc::new((Mutex::new(ServerState::default()), Condvar::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_state = server_state.clone();
+        let accept_header = header_hex.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let state = accept_state.clone();
+                let header_hex = accept_header.clone();
+                std::thread::spawn(move || {
+                    let conn_idx = {
+                        let (lock, cv) = &*state;
+                        let mut guard = lock.lock().unwrap();
+                        let idx = guard.conns.len();
+                        guard.conns.push(BTreeSet::new());
+                        cv.notify_all();
+                        idx
+                    };
+                    let mut writer = stream.try_clone().unwrap();
+                    let reader = BufReader::new(stream);
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            break;
+                        };
+                        let id = req.get("id").cloned().unwrap_or(serde_json::json!(0));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let result = match method {
+                            "blockchain.block.header" => serde_json::json!(header_hex),
+                            "blockchain.headers.subscribe" => {
+                                serde_json::json!({ "height": 0, "hex": header_hex })
+                            }
+                            "blockchain.scripthash.subscribe" => {
+                                if let Some(hash) = req
+                                    .get("params")
+                                    .and_then(|p| p.get(0))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    let (lock, cv) = &*state;
+                                    lock.lock().unwrap().conns[conn_idx].insert(hash.to_string());
+                                    cv.notify_all();
+                                }
+                                serde_json::Value::Null
+                            }
+                            _ => serde_json::Value::Null,
+                        };
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result,
+                        });
+                        if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                    let (lock, cv) = &*state;
+                    lock.lock().unwrap().closed += 1;
+                    cv.notify_all();
+                });
+            }
+        });
+
+        let wait_server = |pred: &dyn Fn(&ServerState) -> bool| {
+            let (lock, cv) = &*server_state;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut guard = lock.lock().unwrap();
+            while !pred(&guard) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for fake server");
+                let (g, _) = cv.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+        };
+
+        let status_state = Arc::new((Mutex::new(Vec::<ChainStatusState>::new()), Condvar::new()));
+        struct StatusSink(Arc<(Mutex<Vec<ChainStatusState>>, Condvar)>);
+        impl Sink<ChainStatus> for StatusSink {
+            fn send(&self, data: ChainStatus) {
+                let (lock, cv) = &*self.0;
+                lock.lock().unwrap().push(data.state);
+                cv.notify_all();
+            }
+        }
+
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let trusted = {
+            let mut conn = db.lock().unwrap();
+            Persisted::<TrustedCertificates>::new(&mut *conn, network).unwrap()
+        };
+        let (client, handler) = ChainClient::new(
+            genesis.block_hash(),
+            ElectrumConfig {
+                enabled: ElectrumEnabled::PrimaryOnly,
+                primary: format!("tcp://{addr}"),
+                backup: String::new(),
+            },
+            trusted,
+            db.clone(),
+        );
+        client.set_status_sink(Box::new(StatusSink(status_state.clone())));
+        let wallet = Arc::new(Mutex::new(
+            CoordSuperWallet::load_or_init(db, network, client).unwrap(),
+        ));
+        let run_wallet = wallet.clone();
+        std::thread::spawn(move || {
+            handler.run(run_wallet, |_, _| {});
+        });
+
+        let key_a = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let key_b = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let hash_a = spk_hash_at((key_a, BitcoinAccountKeychain::external()), 0).to_string();
+        let hash_b = spk_hash_at((key_b, BitcoinAccountKeychain::external()), 0).to_string();
+
+        wallet.lock().unwrap().list_transactions(key_a);
+        wallet.lock().unwrap().list_transactions(key_b);
+        wait_server(&|s| {
+            s.conns
+                .first()
+                .is_some_and(|c| c.contains(&hash_a) && c.contains(&hash_b))
+        });
+
+        // Stop monitoring key_b: reconnects subscribing only to key_a.
+        wallet.lock().unwrap().stop_monitoring(key_b);
+        assert!(!wallet.lock().unwrap().is_monitoring(key_b));
+        assert!(wallet.lock().unwrap().is_monitoring(key_a));
+        let per_wallet_spks = (WATCHED_PAST_NEXT as usize + 1) * 2;
+        wait_server(&|s| {
+            s.closed >= 1
+                && s.conns
+                    .get(1)
+                    .is_some_and(|c| c.len() >= per_wallet_spks && c.contains(&hash_a))
+        });
+        {
+            let guard = server_state.0.lock().unwrap();
+            assert!(
+                !guard.conns[1].contains(&hash_b),
+                "stopped wallet must not be subscribed on the fresh connection"
+            );
+        }
+
+        // Stop monitoring the last wallet: closes the socket and returns to Idle.
+        wallet.lock().unwrap().stop_monitoring(key_a);
+        wait_server(&|s| s.closed >= 2);
+        {
+            let (lock, cv) = &*status_state;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut guard = lock.lock().unwrap();
+            while guard.last() != Some(&ChainStatusState::Idle) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for Idle status, saw {:?}",
+                    *guard
+                );
+                let (g, _) = cv.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+        }
+
+        // Watching key_b again reconnects and subscribes only to key_b.
+        wallet.lock().unwrap().list_transactions(key_b);
+        wait_server(&|s| s.conns.get(2).is_some_and(|c| c.contains(&hash_b)));
+        {
+            let guard = server_state.0.lock().unwrap();
+            assert!(!guard.conns[2].contains(&hash_a));
+        }
     }
 }

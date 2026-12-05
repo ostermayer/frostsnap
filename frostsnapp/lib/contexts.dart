@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:confetti/confetti.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
@@ -43,7 +45,7 @@ class SuperWalletContext extends InheritedWidget {
 
   SuperWalletContext({super.key, required super.child, required this.appCtx});
 
-  final Map<KeyId, Stream<TxState>> _txStreams = {};
+  final Map<KeyId, SharedLatestStream<TxState>> _txStreams = {};
   final Map<KeyId, Stream<void>> _signingSessionSignals = {};
   final Map<KeyId, Stream<BackupRun>> _backupStreams = {};
 
@@ -71,7 +73,8 @@ class SuperWalletContext extends InheritedWidget {
   }
 
   void evictWallet(KeyId keyId) {
-    _txStreams.remove(keyId);
+    final stream = _txStreams.remove(keyId);
+    if (stream != null) unawaited(stream.close());
     _signingSessionSignals.remove(keyId);
     _backupStreams.remove(keyId);
   }
@@ -90,12 +93,14 @@ class SuperWalletContext extends InheritedWidget {
     final masterAppkey = frostKey.masterAppkey();
     final wallet = Wallet(superWallet: superWallet, masterAppkey: masterAppkey);
 
-    // Get or create tx stream
+    // Get or create a ref-counted tx stream that detaches in Rust once no
+    // widget or notifier listens.
     var stream = _txStreams[keyId];
     if (stream == null) {
-      stream = superWallet
-          .subTxState(masterAppkey: masterAppkey)
-          .toBehaviorSubject();
+      stream = SharedLatestStream<TxState>(
+        () => superWallet.subTxState(masterAppkey: masterAppkey),
+        onIdle: () => superWallet.unsubTxState(masterAppkey: masterAppkey),
+      );
       _txStreams[keyId] = stream;
     }
 

@@ -82,6 +82,12 @@ class FakeHomeWallet {
   /// How often [SuperWallet.subTxState] was opened for this wallet.
   var txStreamSubscriptions = 0;
 
+  /// How many [SuperWallet.subTxState] streams are currently open for this wallet.
+  var activeTxStreamSubscriptions = 0;
+
+  /// How often [SuperWallet.unsubTxState] was called for this wallet.
+  var txStreamUnsubscribes = 0;
+
   /// Receive indices the app asked a device to show.
   final verified = <int>[];
   final List<AddressRow> receiveRows;
@@ -164,11 +170,32 @@ class _FakeSuperWallet implements SuperWallet {
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
   @override
-  Stream<TxState> subTxState({required MasterAppkey masterAppkey}) async* {
+  Stream<TxState> subTxState({required MasterAppkey masterAppkey}) {
     final target = _walletFor(masterAppkey);
-    target.txStreamSubscriptions++;
-    yield target.txState;
-    yield* target._updates.stream;
+    late final StreamController<TxState> controller;
+    StreamSubscription<TxState>? sub;
+    controller = StreamController<TxState>(
+      onListen: () {
+        target.txStreamSubscriptions++;
+        target.activeTxStreamSubscriptions++;
+        controller.add(target.txState);
+        sub = target._updates.stream.listen(
+          controller.add,
+          onError: controller.addError,
+          onDone: controller.close,
+        );
+      },
+      onCancel: () {
+        target.activeTxStreamSubscriptions--;
+        return sub?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
+  @override
+  Future<void> unsubTxState({required MasterAppkey masterAppkey}) async {
+    _walletFor(masterAppkey).txStreamUnsubscribes++;
   }
 
   @override

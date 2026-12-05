@@ -192,6 +192,7 @@ void main() {
         await tester.pump(Duration.zero);
       }
       expect(other.txStreamSubscriptions, 1);
+      expect(other.activeTxStreamSubscriptions, 1);
       // Baseline on start of watching stays quiet.
       expect(shown, isEmpty);
 
@@ -206,11 +207,15 @@ void main() {
       }
       expect(shown, ['Cold received a payment.']);
 
-      // Turning notifications off cancels subscriptions.
+      // Turning notifications off tears down the underlying wallet stream.
       settings.notifications = false;
       for (var i = 0; i < 3; i++) {
         await tester.pump(Duration.zero);
       }
+      expect(
+        (other.activeTxStreamSubscriptions, other.txStreamUnsubscribes),
+        (0, 1),
+      );
       other.push(
         state([
           FakeTx('after-off', delta: 500, confirmations: 0),
@@ -222,6 +227,54 @@ void main() {
         await tester.pump(Duration.zero);
       }
       expect(shown, ['Cold received a payment.']);
+
+      // Turning notifications back on opens a fresh subscription.
+      settings.notifications = true;
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(
+        (
+          other.txStreamSubscriptions,
+          other.activeTxStreamSubscriptions,
+          other.txStreamUnsubscribes,
+        ),
+        (2, 1, 1),
+      );
+    }, variant: macOS);
+
+    testWidgets('evictWallet tears down the deleted wallet stream in Rust', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final selected = FakeHomeWallet('Savings', txState: state([]));
+      final other = FakeHomeWallet('Cold', txState: state([]));
+      await tester.pumpWidget(
+        fakeHome(
+          [selected, other],
+          theme: appTheme(darkColorScheme()),
+          notifications: true,
+        ),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(other.activeTxStreamSubscriptions, 1);
+      expect(other.txStreamUnsubscribes, 0);
+
+      final superCtx = SuperWalletContext.of(
+        tester.element(find.byType(PaymentNotifier)),
+      )!;
+      superCtx.evictWallet(other.keyId);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(
+        (other.activeTxStreamSubscriptions, other.txStreamUnsubscribes),
+        (0, 1),
+      );
     }, variant: macOS);
 
     testWidgets(

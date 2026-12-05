@@ -268,6 +268,7 @@ impl HandlerState {
                 self.started = true;
                 false
             }
+            Message::ResetTracked { .. } => false,
             Message::Reconnect => {
                 tracing::info!(msg = "Reconnect - forcing reconnection");
                 true

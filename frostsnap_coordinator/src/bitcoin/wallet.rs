@@ -1,5 +1,5 @@
 use super::{
-    chain_sync::ChainClient,
+    chain_sync::{ChainClient, TrackedKeychain},
     coins::FrozenCoins,
     forget::PendingDeletions,
     handed_out::{HandedOutChange, HandedOutChangeMutation},
@@ -63,6 +63,9 @@ pub struct CoordSuperWallet {
     pub(super) pending_deletions: Persisted<PendingDeletions>,
     /// Change addresses the user handed out. See [`super::handed_out`].
     pub(super) handed_out_change: Persisted<HandedOutChange>,
+    /// Keys currently watched on `chain_client`. Dropping a key removes its
+    /// script subscriptions and lets an idle network disconnect.
+    pub(super) monitored_keys: BTreeSet<MasterAppkey>,
     pub(super) chain_client: ChainClient,
     pub network: bitcoin::Network,
     pub(super) db: Arc<Mutex<rusqlite::Connection>>,
@@ -118,6 +121,7 @@ impl CoordSuperWallet {
             labels,
             pending_deletions,
             handed_out_change,
+            monitored_keys: BTreeSet::new(),
             chain_client,
             db,
             network,
@@ -227,12 +231,12 @@ impl CoordSuperWallet {
                 "Finishing the deletion of a wallet whose key is gone failed"
             );
         }
-        if self
+        let newly_initialized = self
             .tx_graph
             .index
             .get_descriptor((master_appkey, BitcoinAccountKeychain::external()))
-            .is_none()
-        {
+            .is_none();
+        if newly_initialized {
             // bdk does not persist the txout index and is not going to, so attribution has to be
             // rebuilt from the stored transactions. That part is permanent; doing it on whichever
             // call happens to touch a key first is not.
@@ -261,34 +265,78 @@ impl CoordSuperWallet {
                 .expect("rebuilding the index cannot fail");
             drop(db);
             self.mark_handed_out_change_used(master_appkey);
-
-            // again in case it found something tell electrum that it's got to start looking further.
-            // This is the chain source's first sight of the key, so provide it with
-            // `expected_spk_txids` so that evictions (e.g. a tx dropped while we were offline)
-            // can be detected against the local tx set.
-            // bdk_electrum_streaming only takes expected txids per keychain (`track_descriptor`).
-            let mut expected = HashMap::<KeychainId, Vec<(ScriptBuf, Txid)>>::new();
-            for (spk, txid) in self.tx_graph.list_expected_spk_txids(
-                self.chain.as_ref(),
-                self.chain.tip().block_id(),
-                ((master_appkey, BitcoinAccountKeychain::external()), 0)
-                    ..=(
-                        (master_appkey, BitcoinAccountKeychain::internal()),
-                        u32::MAX,
-                    ),
-            ) {
-                let &(keychain_id, _) = self
-                    .tx_graph
-                    .index
-                    .index_of_spk(spk.clone())
-                    .expect("listed spks are indexed");
-                expected.entry(keychain_id).or_default().push((spk, txid));
-            }
+        }
+        let newly_monitored = self.monitored_keys.insert(master_appkey);
+        if newly_initialized || newly_monitored {
+            // Tell electrum about this key and provide its `expected_spk_txids`
+            // so evictions (such as a tx dropped while offline) are detected
+            // against the local tx set.
+            let expected = self.expected_spk_txids_for_key(master_appkey);
             self.resync_monitoring(expected);
         }
     }
 
-    /// Tell the chain source where every keychain we know about now ends.
+    fn expected_spk_txids_for_key(
+        &self,
+        master_appkey: MasterAppkey,
+    ) -> HashMap<KeychainId, Vec<(ScriptBuf, Txid)>> {
+        let mut expected = HashMap::<KeychainId, Vec<(ScriptBuf, Txid)>>::new();
+        for (spk, txid) in self.tx_graph.list_expected_spk_txids(
+            self.chain.as_ref(),
+            self.chain.tip().block_id(),
+            ((master_appkey, BitcoinAccountKeychain::external()), 0)
+                ..=(
+                    (master_appkey, BitcoinAccountKeychain::internal()),
+                    u32::MAX,
+                ),
+        ) {
+            let &(keychain_id, _) = self
+                .tx_graph
+                .index
+                .index_of_spk(spk.clone())
+                .expect("listed spks are indexed");
+            expected.entry(keychain_id).or_default().push((spk, txid));
+        }
+        expected
+    }
+
+    /// Whether `master_appkey` is currently monitored on the chain source.
+    pub fn is_monitoring(&self, master_appkey: MasterAppkey) -> bool {
+        self.monitored_keys.contains(&master_appkey)
+    }
+
+    /// Stop monitoring `master_appkey` on the chain source and rebuild tracked
+    /// keychains from whichever monitored wallets remain.
+    pub fn stop_monitoring(&mut self, master_appkey: MasterAppkey) {
+        if !self.monitored_keys.remove(&master_appkey) {
+            return;
+        }
+        let mut expected = HashMap::<KeychainId, Vec<(ScriptBuf, Txid)>>::new();
+        for &key in &self.monitored_keys {
+            expected.extend(self.expected_spk_txids_for_key(key));
+        }
+        let remaining: Vec<TrackedKeychain> = self
+            .tx_graph
+            .index
+            .keychains()
+            .filter(|((key, _), _)| self.monitored_keys.contains(key))
+            .map(|(keychain_id, _)| {
+                let next_index = self
+                    .tx_graph
+                    .index
+                    .last_revealed_index(keychain_id)
+                    .map_or(0, |lr| lr + 1);
+                (
+                    keychain_id,
+                    next_index,
+                    expected.remove(&keychain_id).unwrap_or_default(),
+                )
+            })
+            .collect();
+        self.chain_client.reset_tracked(remaining, self.chain.tip());
+    }
+
+    /// Tell the chain source where every monitored keychain now ends.
     ///
     /// We actually have a larger lookahead locally than we give to the electrum
     /// client. This saves server bandwidth but if we find something further out
@@ -304,6 +352,9 @@ impl CoordSuperWallet {
         mut expected_spk_txids: HashMap<KeychainId, Vec<(ScriptBuf, Txid)>>,
     ) {
         for (keychain_id, _) in self.tx_graph.index.keychains() {
+            if !self.monitored_keys.contains(&keychain_id.0) {
+                continue;
+            }
             let next_index = self
                 .tx_graph
                 .index
@@ -625,11 +676,7 @@ impl CoordSuperWallet {
     }
 
     pub(super) fn master_appkeys(&self) -> BTreeSet<MasterAppkey> {
-        self.tx_graph
-            .index
-            .keychains()
-            .map(|((master_appkey, _), _)| master_appkey)
-            .collect()
+        self.monitored_keys.clone()
     }
 
     pub fn list_transactions(&mut self, master_appkey: MasterAppkey) -> Vec<Transaction> {
@@ -1244,6 +1291,33 @@ mod test {
             })
             .max();
         assert_eq!(asked, Some(far + 1));
+    }
+
+    #[test]
+    fn resync_monitoring_skips_stopped_wallets() {
+        use bdk_electrum_streaming::ClientAction;
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let (client, mut handler) = chain_client(&db);
+        let key_a = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let key_b = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let mut wallet =
+            CoordSuperWallet::load_or_init(db, bitcoin::Network::Bitcoin, client).unwrap();
+        wallet.list_transactions(key_a);
+        wallet.list_transactions(key_b);
+        wallet.stop_monitoring(key_b);
+        assert_eq!(wallet.master_appkeys(), BTreeSet::from([key_a]));
+
+        handler.drain_tracked();
+        wallet.resync_monitoring(HashMap::new());
+        let tracked: BTreeSet<MasterAppkey> = handler
+            .drain_tracked()
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::AddDescriptor { keychain, .. } => Some(keychain.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tracked, BTreeSet::from([key_a]));
     }
 }
 

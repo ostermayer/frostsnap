@@ -88,13 +88,24 @@ impl SuperWallet {
         master_appkey: MasterAppkey,
         stream: StreamSink<TxState>,
     ) -> Result<()> {
-        stream.add(self.tx_state(master_appkey)).unwrap();
-        self.wallet_streams
-            .lock()
-            .unwrap()
-            .insert(master_appkey, stream);
+        let mut inner = self.inner.lock().unwrap();
+        let state: TxState = inner.list_transactions(master_appkey).into();
+        if stream.add(state).is_ok() {
+            self.wallet_streams
+                .lock()
+                .unwrap()
+                .insert(master_appkey, stream);
+        }
 
         Ok(())
+    }
+
+    /// Drops the transaction stream for `master_appkey` and stops monitoring that
+    /// wallet on the chain source.
+    pub fn unsub_tx_state(&self, master_appkey: MasterAppkey) {
+        let mut inner = self.inner.lock().unwrap();
+        self.wallet_streams.lock().unwrap().remove(&master_appkey);
+        inner.stop_monitoring(master_appkey);
     }
 
     #[frb(sync)]
@@ -515,5 +526,25 @@ mod test {
             import(&w).is_ok(),
             "and it is taken once the coin is unfrozen"
         );
+    }
+
+    #[test]
+    fn unsub_tx_state_stops_monitoring_the_wallet() {
+        let w = TestWallet::new();
+        let _ = w.super_wallet.tx_state(w.master_appkey);
+        assert!(w
+            .super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .is_monitoring(w.master_appkey));
+
+        w.super_wallet.unsub_tx_state(w.master_appkey);
+        assert!(!w
+            .super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .is_monitoring(w.master_appkey));
     }
 }
