@@ -309,7 +309,7 @@ impl Settings {
     /// Whether those notifications say how much came in. Off by default.
     #[frb(sync)]
     pub fn notification_amounts(&self) -> bool {
-        self.settings.notification_amounts
+        self.settings.desktop_notifications && self.settings.notification_amounts
     }
 
     pub fn set_notification_amounts(&mut self, value: bool) -> Result<()> {
@@ -487,7 +487,7 @@ impl DesktopNotificationSettings {
     fn from_settings(settings: &RSettings) -> Self {
         DesktopNotificationSettings {
             desktop_notifications: settings.desktop_notifications,
-            notification_amounts: settings.notification_amounts,
+            notification_amounts: settings.desktop_notifications && settings.notification_amounts,
         }
     }
 }

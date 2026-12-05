@@ -121,14 +121,17 @@ impl Settings {
 
     pub fn set_desktop_notifications(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
         self.mutate(Mutation::SetDesktopNotifications { value }, mutations);
-        // Clearing notifications clears amounts too, so turning notifications
-        // back on never shows amounts without a fresh choice.
-        if !value && self.notification_amounts {
+        // Clearing notifications clears amounts too, and enabling them while amounts
+        // stay disabled also writes false so a stale row from an older database never
+        // turns amounts back on after a restart.
+        if !value || !self.notification_amounts {
             self.mutate(Mutation::SetNotificationAmounts { value: false }, mutations);
         }
     }
 
     pub fn set_notification_amounts(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
+        // Amounts stay disabled while notifications are disabled.
+        let value = value && self.desktop_notifications;
         self.mutate(Mutation::SetNotificationAmounts { value }, mutations);
     }
 
@@ -511,19 +514,26 @@ impl Persist<rusqlite::Connection> for Settings {
             }
         }
 
+        // Older databases could store amounts enabled while notifications were disabled.
+        if !settings.desktop_notifications {
+            settings.notification_amounts = false;
+        }
+
         Ok(settings)
     }
 
+    /// Saves all of `update` inside one savepoint, so a failed write leaves nothing half-saved.
     fn persist_update(
         &self,
         conn: &mut rusqlite::Connection,
         update: Self::Update,
     ) -> anyhow::Result<()> {
+        let db_tx = conn.savepoint()?;
         for mutation in update {
             match mutation {
                 Mutation::SetDeveloperMode { value } => {
                     event!(Level::DEBUG, value = value, "changed developer mode");
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["developer_mode", value.to_string()],
                     )?;
@@ -535,7 +545,7 @@ impl Persist<rusqlite::Connection> for Settings {
                         url,
                         "set electrum server for network"
                     );
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![format!("electrum_server_{}", network), url.to_string()],
                     )?;
@@ -547,14 +557,14 @@ impl Persist<rusqlite::Connection> for Settings {
                         url,
                         "set backup electrum server for network"
                     );
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![format!("backup_electrum_server_{}", network), url.to_string()],
                     )?;
                 }
                 Mutation::SetHideBalance { value } => {
                     event!(Level::DEBUG, value = value, "changed hide balance");
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["hide_balance", value.to_string()],
                     )?;
@@ -566,7 +576,7 @@ impl Persist<rusqlite::Connection> for Settings {
                         enabled = enabled.to_string(),
                         "set electrum enabled for network"
                     );
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![format!("electrum_enabled_{}", network), enabled.to_string()],
                     )?;
@@ -577,7 +587,7 @@ impl Persist<rusqlite::Connection> for Settings {
                         value = value.to_string(),
                         "changed appearance"
                     );
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["appearance", value.to_string()],
                     )?;
@@ -587,37 +597,37 @@ impl Persist<rusqlite::Connection> for Settings {
                     table,
                     layout,
                 } => {
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![table_layout_key(wallet, table), layout.encode()],
                     )?;
                 }
                 Mutation::ForgetTableLayout { wallet, table } => {
-                    conn.execute(
+                    db_tx.execute(
                         "DELETE FROM fs_app_global_settings WHERE key = ?1",
                         params![table_layout_key(wallet, table)],
                     )?;
                 }
                 Mutation::SetDesktopNotifications { value } => {
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["desktop_notifications", value.to_string()],
                     )?;
                 }
                 Mutation::SetNotificationAmounts { value } => {
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["notification_amounts", value.to_string()],
                     )?;
                 }
                 Mutation::DropUnreadableTableLayouts { kept } => {
-                    let stored = conn
+                    let stored = db_tx
                         .prepare("SELECT key FROM fs_app_global_settings")?
                         .query_map([], |row| row.get::<_, String>(0))?
                         .collect::<Result<Vec<_>, _>>()?;
                     for key in stored {
                         if key.starts_with(TABLE_LAYOUT_PREFIX) && !kept.contains(&key) {
-                            conn.execute(
+                            db_tx.execute(
                                 "DELETE FROM fs_app_global_settings WHERE key = ?1",
                                 params![key],
                             )?;
@@ -626,6 +636,7 @@ impl Persist<rusqlite::Connection> for Settings {
                 }
             }
         }
+        db_tx.commit()?;
 
         Ok(())
     }
@@ -848,6 +859,82 @@ mod test {
             .is_err());
         assert!(settings.desktop_notifications);
         assert!(settings.notification_amounts);
+    }
+
+    #[test]
+    fn clearing_notifications_rolls_back_both_flags_on_disk_when_the_second_write_fails() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, true)
+            .unwrap();
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Amounts, true)
+            .unwrap();
+
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_clear_amounts \
+             BEFORE INSERT ON fs_app_global_settings \
+             WHEN NEW.key = 'notification_amounts' AND NEW.value = 'false' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+        assert!(settings
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, false)
+            .is_err());
+        assert!(settings.desktop_notifications);
+        assert!(settings.notification_amounts);
+
+        conn.execute_batch("DROP TRIGGER refuse_clear_amounts")
+            .unwrap();
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(reloaded.desktop_notifications);
+        assert!(reloaded.notification_amounts);
+    }
+
+    #[test]
+    fn loading_repairs_stored_amounts_left_on_while_notifications_are_off() {
+        for stored_notify in ["false", "True"] {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            Settings::migrate(&mut conn).unwrap();
+            conn.execute(
+                "INSERT INTO fs_app_global_settings (key, value) VALUES \
+                 ('desktop_notifications', ?1), \
+                 ('notification_amounts', 'true')",
+                params![stored_notify],
+            )
+            .unwrap();
+
+            let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+            assert!(!settings.desktop_notifications);
+            assert!(!settings.notification_amounts);
+
+            settings
+                .set_notification_setting(&mut conn, NotificationSetting::Notify, true)
+                .unwrap();
+            assert!(settings.desktop_notifications);
+            assert!(!settings.notification_amounts);
+
+            let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+            assert!(reloaded.desktop_notifications);
+            assert!(!reloaded.notification_amounts);
+        }
+    }
+
+    #[test]
+    fn amounts_cannot_be_turned_on_while_notifications_are_off() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Amounts, true)
+            .unwrap();
+        assert!(!settings.desktop_notifications);
+        assert!(!settings.notification_amounts);
+
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(!reloaded.desktop_notifications);
+        assert!(!reloaded.notification_amounts);
     }
 
     #[test]
