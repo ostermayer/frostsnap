@@ -55,13 +55,19 @@ class SettingsContext extends InheritedWidget {
   /// Holds the latest value, so a row built later can start from it.
   late final BehaviorSubject<DeveloperSettings> developerSettings;
   late final BehaviorSubject<ElectrumSettings> electrumSettings;
-  late final Stream<DisplaySettings> displaySettings;
+
+  /// Holds the latest value, so a widget built later can start from it
+  /// rather than show a frame without it.
+  late final BehaviorSubject<DisplaySettings> displaySettings;
   late final List<(BitcoinNetwork, Stream<ChainStatus>)> chainStatuses;
 
   SettingsContext({super.key, required this.settings, required super.child}) {
     developerSettings = settings.subDeveloperSettings().toBehaviorSubject();
     electrumSettings = settings.subElectrumSettings().toBehaviorSubject();
-    displaySettings = settings.subDisplaySettings().toBehaviorSubject();
+    displaySettings = settings
+        .subDisplaySettings()
+        .map(_withRequestedHide)
+        .toBehaviorSubject();
     chainStatuses = [];
   }
 
@@ -72,6 +78,53 @@ class SettingsContext extends InheritedWidget {
       .distinct();
 
   final _appearanceWrites = _InOrder();
+
+  final _hideWrites = _InOrder();
+  final _hideRequest = _Requested<bool>();
+
+  /// Rust sends the stored settings after every display write. While a
+  /// newer hide or show is on the way, an older write's settings mustn't
+  /// undo the newer choice, which could show amounts the user just hid.
+  DisplaySettings _withRequestedHide(DisplaySettings stored) =>
+      switch (_hideRequest.value) {
+        final hide? when hide != stored.hideBalance => DisplaySettings(
+          hideBalance: hide,
+          appearance: stored.appearance,
+        ),
+        _ => stored,
+      };
+
+  /// Whether amounts are hidden now: the latest choice, or the stored
+  /// setting before the first value arrives.
+  bool get amountsHidden =>
+      _hideRequest.value ??
+      displaySettings.valueOrNull?.hideBalance ??
+      settings.hideBalance();
+
+  /// Hides or shows amounts. The new value shows at once, so an amount drawn
+  /// before the write lands already follows it, and writes land in the order
+  /// they were made.
+  ///
+  /// A write that fails leaves the new value showing. Rust keeps the new
+  /// value in memory even then, and every other reader in the app sees the
+  /// value Rust keeps.
+  Future<void> setHideBalance(bool value) {
+    final write = _hideRequest.track(
+      value,
+      () => _hideWrites.run(() => settings.setHideBalance(value: value)),
+    );
+    if (!displaySettings.isClosed) {
+      // Before Rust's first value, the stored settings stand in for it.
+      final current =
+          displaySettings.valueOrNull ??
+          DisplaySettings(
+            hideBalance: settings.hideBalance(),
+            appearance: settings.appearance(),
+          );
+      displaySettings.add(_withRequestedHide(current));
+    }
+    return write;
+  }
 
   /// Tests servers and reads their certificate trust without holding up the
   /// other settings while a test waits on the network.
@@ -359,8 +412,8 @@ Future<void> openSettings(BuildContext context) {
   );
 }
 
-Future<void> toggleHideBalance(Settings settings) =>
-    settings.setHideBalance(value: !settings.hideBalance());
+Future<void> toggleHideBalance(SettingsContext settings) =>
+    settings.setHideBalance(!settings.amountsHidden);
 
 class FsAppBar extends StatelessWidget implements PreferredSizeWidget {
   final Widget title;
@@ -609,6 +662,23 @@ class _InOrder {
     final next = _last.catchError((_) {}).then((_) => call());
     _last = next;
     return next;
+  }
+}
+
+/// The value last asked of a setting, kept until every write started for
+/// the setting has landed.
+class _Requested<T> {
+  T? value;
+  int _writes = 0;
+
+  Future<void> track(T requested, Future<void> Function() write) async {
+    value = requested;
+    _writes++;
+    try {
+      await write();
+    } finally {
+      if (--_writes == 0) value = null;
+    }
   }
 }
 

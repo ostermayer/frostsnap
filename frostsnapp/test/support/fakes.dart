@@ -33,6 +33,9 @@ class FakeSettings implements Settings {
   bool hideBalance() => false;
 
   @override
+  Appearance? appearance() => null;
+
+  @override
   ElectrumServerCheck electrumServerCheck() => FakeServerCheck();
 
   @override

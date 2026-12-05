@@ -594,7 +594,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     int? amount;
     Widget amountDisplay(int sats) {
       return switch (amountController.unit) {
-        AmountUnit.satoshi => Text('$sats sat'),
+        AmountUnit.satoshi => SatsText(sats),
         AmountUnit.bitcoin => SatoshiText(
           value: sats,
           hideLeadingWhitespace: true,

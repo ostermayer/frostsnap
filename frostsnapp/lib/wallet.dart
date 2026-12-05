@@ -1137,7 +1137,7 @@ class _UpdatingBalanceState extends State<UpdatingBalance> {
                           : theme.textTheme.headlineSmall,
                       showSign: false,
                     ),
-                    onTap: () => toggleHideBalance(settings!.settings),
+                    onTap: () => toggleHideBalance(settings!),
                   ),
                   if (pendingIncomingBalance > 0)
                     Row(
@@ -1172,6 +1172,32 @@ class _UpdatingBalanceState extends State<UpdatingBalance> {
     );
 
     return SizedBox(height: widget.expandedHeight, child: stack);
+  }
+}
+
+/// [value] in satoshis, such as "12345 sat". While amounts are hidden, the
+/// digits show as asterisks, always the same number of them, so the length
+/// gives nothing away either.
+class SatsText extends StatelessWidget {
+  final int value;
+
+  const SatsText(this.value, {super.key});
+
+  static const hidden = '*****';
+
+  @override
+  Widget build(BuildContext context) {
+    final display = SettingsContext.of(context)!.displaySettings;
+    return StreamBuilder<DisplaySettings>(
+      stream: display,
+      initialData: display.valueOrNull,
+      builder: (context, snapshot) {
+        final hide =
+            snapshot.data?.hideBalance ??
+            SettingsContext.of(context)!.settings.hideBalance();
+        return Text('${hide ? hidden : value} sat');
+      },
+    );
   }
 }
 
@@ -1229,16 +1255,24 @@ class SatoshiText extends StatelessWidget {
 
     return StreamBuilder<DisplaySettings>(
       stream: settings.displaySettings,
+      // Without it the first frame would show the digits even while amounts
+      // are hidden.
+      initialData: settings.displaySettings.valueOrNull,
       builder: (context, snapshot) {
-        final hideBalance = snapshot.data?.hideBalance ?? false;
+        // Before the first value arrives, the stored setting decides.
+        final hideBalance =
+            snapshot.data?.hideBalance ?? settings.settings.hideBalance();
 
-        final value = this.value ?? 0;
+        final real = this.value ?? 0;
+        // While hidden, the digits come from zero, so neither the number of
+        // asterisks nor their colours give the amount's size away.
+        final value = hideBalance ? 0 : real;
 
         // Convert to BTC string with 8 decimal places
         String btcString = (value / 100000000.0).toStringAsFixed(8);
         // Split the string into two parts, removing - sign: before and after the decimal
         final parts = btcString.replaceFirst(r'-', '').split('.');
-        final sign = value.isNegative ? '-' : (showSign ? '+' : '\u00A0');
+        final sign = real.isNegative ? '-' : (showSign ? '+' : '\u00A0');
 
         final unformatedWithoutSign =
             "${parts[0]}.${parts[1].substring(0, 2)} ${parts[1].substring(2, 5)} ${parts[1].substring(5)} \u20BF";

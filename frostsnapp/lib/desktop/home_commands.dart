@@ -16,7 +16,7 @@ AppCommands homeCommands(
   WalletListController wallets, {
   required bool balanceHidden,
 }) {
-  final settings = SettingsContext.of(context)!.settings;
+  final settings = SettingsContext.of(context)!;
   final views = HomeContext.of(context)!.walletViews;
   final walletCtx = switch (wallets.selected) {
     WalletItemKey item => SuperWalletContext.of(

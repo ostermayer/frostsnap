@@ -126,9 +126,10 @@ void main() {
       Future<String> balanceItem() async {
         await tester.tap(find.text('View'));
         await tester.pumpAndSettle();
-        final label = find.text('Show Balance').evaluate().isEmpty
-            ? 'Hide Balance'
-            : 'Show Balance';
+        final hide = find.text('Hide Amounts').evaluate().length;
+        final show = find.text('Show Amounts').evaluate().length;
+        expect(hide + show, 1, reason: 'one amounts item');
+        final label = hide == 1 ? 'Hide Amounts' : 'Show Amounts';
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         return label;
@@ -136,10 +137,10 @@ void main() {
 
       display.add(const DisplaySettings(hideBalance: false));
       await tester.pump();
-      expect(await balanceItem(), 'Hide Balance');
+      expect(await balanceItem(), 'Hide Amounts');
       display.add(const DisplaySettings(hideBalance: true));
       await tester.pump();
-      expect(await balanceItem(), 'Show Balance');
+      expect(await balanceItem(), 'Show Amounts');
     },
     variant: TargetPlatformVariant.only(TargetPlatform.linux),
   );

@@ -15,6 +15,7 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/psbt.dart';
+import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/signing_driver.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -22,6 +23,7 @@ import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -1078,7 +1080,7 @@ Widget buildDetailsColumn(
                   textAlign: TextAlign.end,
                 ),
               ),
-              CopyListTile(
+              AmountCopyTile(
                 data: '${info.amount}',
                 dense: dense,
                 contentPadding: contentPadding,
@@ -1119,7 +1121,7 @@ Widget buildDetailsColumn(
                   }
                 },
               ),
-              CopyListTile(
+              AmountCopyTile(
                 data: '${info.amount}',
                 dense: dense,
                 contentPadding: contentPadding,
@@ -1130,7 +1132,7 @@ Widget buildDetailsColumn(
           );
         }),
       if (txDetails.isSend)
-        CopyListTile(
+        AmountCopyTile(
           data: '$fee',
           dense: dense,
           contentPadding: contentPadding,
@@ -1359,4 +1361,43 @@ void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
       ),
     ),
   );
+}
+
+/// A row that copies an amount, except while amounts are hidden, when it
+/// copies nothing. A tap would otherwise put the real amount on the
+/// clipboard.
+class AmountCopyTile extends StatelessWidget {
+  final String? data;
+  final bool dense;
+  final EdgeInsetsGeometry? contentPadding;
+  final Widget leading;
+  final Widget title;
+
+  const AmountCopyTile({
+    super.key,
+    required this.data,
+    required this.dense,
+    required this.contentPadding,
+    required this.leading,
+    required this.title,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = SettingsContext.of(context)!;
+    return StreamBuilder<DisplaySettings>(
+      stream: settings.displaySettings,
+      initialData: settings.displaySettings.valueOrNull,
+      builder: (context, snap) {
+        final hidden = snap.data?.hideBalance ?? settings.amountsHidden;
+        return CopyListTile(
+          data: hidden ? null : data,
+          dense: dense,
+          contentPadding: contentPadding,
+          leading: leading,
+          title: title,
+        );
+      },
+    );
+  }
 }

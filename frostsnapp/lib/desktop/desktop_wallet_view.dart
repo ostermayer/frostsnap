@@ -420,7 +420,7 @@ class DesktopBalance extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final settings = SettingsContext.of(context)!.settings;
+    final settings = SettingsContext.of(context)!;
     final pendingStyle = theme.textTheme.bodyMedium?.copyWith(
       color: theme.disabledColor,
     );
@@ -441,7 +441,7 @@ class DesktopBalance extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Tooltip(
-                message: 'Hide or show the balance',
+                message: 'Hide or show amounts',
                 child: InkWell(
                   borderRadius: const BorderRadius.all(Radius.circular(8)),
                   onTap: () => toggleHideBalance(settings),

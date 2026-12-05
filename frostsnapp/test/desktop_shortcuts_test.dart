@@ -244,7 +244,7 @@ void main() {
 
     showDialog<void>(context: home, builder: (_) => const Text('dialog'));
     await tester.pumpAndSettle();
-    for (final label in ['Send…', 'Receive…', 'Settings…', 'Hide Balance']) {
+    for (final label in ['Send…', 'Receive…', 'Settings…', 'Hide Amounts']) {
       expect(menu.item(label)!['enabled'], isFalse, reason: label);
     }
 
@@ -407,7 +407,7 @@ void main() {
     }
   }, variant: macOS);
 
-  testWidgets('the balance item says Show Balance while it is hidden', (
+  testWidgets('the amounts item says Show Amounts while they are hidden', (
     tester,
   ) async {
     await setWindow(tester, const Size(1280, 800));
@@ -415,17 +415,17 @@ void main() {
     final log = CommandLog();
 
     await tester.pumpWidget(harness(log.commands()));
-    expect(menu.item('Hide Balance'), isNotNull);
-    expect(menu.item('Show Balance'), isNull);
+    expect(menu.item('Hide Amounts'), isNotNull);
+    expect(menu.item('Show Amounts'), isNull);
 
     await tester.pumpWidget(harness(log.commands(balanceHidden: true)));
-    expect(menu.item('Show Balance'), isNotNull);
-    expect(menu.item('Hide Balance'), isNull);
-    await menu.select(tester, 'Show Balance');
+    expect(menu.item('Show Amounts'), isNotNull);
+    expect(menu.item('Hide Amounts'), isNull);
+    await menu.select(tester, 'Show Amounts');
     expect(log['toggleHideBalance'], 1);
   }, variant: macOS);
 
-  testWidgets('the Material View menu names the balance item the same way', (
+  testWidgets('the Material View menu names the amounts item the same way', (
     tester,
   ) async {
     await setWindow(tester, const Size(1280, 800));
@@ -434,8 +434,8 @@ void main() {
     );
     await tester.tap(find.text('View'));
     await tester.pumpAndSettle();
-    expect(find.text('Show Balance'), findsOneWidget);
-    expect(find.text('Hide Balance'), findsNothing);
+    expect(find.text('Show Amounts'), findsOneWidget);
+    expect(find.text('Hide Amounts'), findsNothing);
   }, variant: linux);
 
   testWidgets(
@@ -469,12 +469,12 @@ void main() {
       // The arrow keys move on to the next menu.
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pumpAndSettle();
-      expect(find.text('Hide Balance'), findsOneWidget);
+      expect(find.text('Hide Amounts'), findsOneWidget);
 
       // Esc closes it and hands the keyboard back.
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.text('Hide Balance'), findsNothing);
+      expect(find.text('Hide Amounts'), findsNothing);
       expect(onContent(), isTrue);
 
       // So does F10 a second time.

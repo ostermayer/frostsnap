@@ -178,8 +178,7 @@ class _PrivacyPreferences extends StatelessWidget {
                 value:
                     snap.data?.hideBalance ??
                     settingsCtx.settings.hideBalance(),
-                onChanged: (value) =>
-                    settingsCtx.settings.setHideBalance(value: value),
+                onChanged: settingsCtx.setHideBalance,
               ),
             ),
           ],

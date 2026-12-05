@@ -20,8 +20,8 @@ class AppMenu {
 /// The app's own menus, shared by every platform. macOS adds its standard
 /// application and window menus around these.
 ///
-/// The balance item names what it will do, so it reads Show Balance while
-/// the balance is hidden.
+/// The amounts item names what it will do, so it reads Show Amounts while
+/// amounts are hidden.
 List<AppMenu> appMenus(
   TargetPlatform platform, {
   required bool balanceHidden,
@@ -40,7 +40,7 @@ List<AppMenu> appMenus(
     const AppMenuItem('Coins', ShowCoinsIntent()),
     const AppMenuItem('Addresses', ShowAddressesIntent()),
     AppMenuItem(
-      balanceHidden ? 'Show Balance' : 'Hide Balance',
+      balanceHidden ? 'Show Amounts' : 'Hide Amounts',
       const ToggleHideBalanceIntent(),
     ),
   ]),

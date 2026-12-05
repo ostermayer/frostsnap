@@ -149,6 +149,10 @@ class _FakeSettings extends _Stub implements Settings {
   @override
   Stream<DisplaySettings> subDisplaySettings() => const Stream.empty();
 
+  // No display settings ever arrive, so amounts go by the stored setting.
+  @override
+  bool hideBalance() => false;
+
   @override
   ExplorerSettings explorerSettings() => mempoolExplorers;
 
