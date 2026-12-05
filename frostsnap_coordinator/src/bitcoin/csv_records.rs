@@ -17,37 +17,79 @@ pub struct UnclosedQuote {
     pub line: u32,
 }
 
-/// The separator a table of payments uses, read from its first record as the reader splits it,
-/// so a separator inside quotes or on a later line can't decide it: a tab when that splits the
-/// record into three columns or more, as text copied out of a spreadsheet does, then a semicolon,
-/// as spreadsheets that write decimals with a comma export, and a comma otherwise.
+/// The separator a table of payments uses, read from its first non-blank record in one
+/// quote-aware pass, so a separator inside quotes, in a later column or on a later line can't
+/// decide the separator: a tab when the first unquoted separator is a tab and the record holds at
+/// least three columns, a semicolon on the same terms, and a comma otherwise.
 pub fn separator(text: &str) -> char {
-    let columns = |separator| {
-        records(text, separator)
-            .ok()
-            .and_then(|records| records.into_iter().find(|r| !only_separators(r)))
-            .map_or(0, |first| first.fields.len())
-    };
-    ['\t', ';']
-        .into_iter()
-        .find(|&separator| columns(separator) >= 3)
-        .unwrap_or(',')
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    let mut at_field_start = true;
+    let mut has_content = false;
+    let mut first_sep: Option<char> = None;
+    let mut tabs = 0usize;
+    let mut semis = 0usize;
+
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                chars.next();
+                has_content = true;
+            }
+            (true, '"') => quoted = false,
+            (false, '"') if at_field_start => {
+                quoted = true;
+                at_field_start = false;
+            }
+            (false, '\r' | '\n') => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if has_content {
+                    break;
+                }
+                at_field_start = true;
+                first_sep = None;
+                tabs = 0;
+                semis = 0;
+            }
+            (true, '\r' | '\n') => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            (false, '\t' | ';' | ',') => {
+                first_sep.get_or_insert(c);
+                if c == '\t' {
+                    tabs += 1;
+                } else if c == ';' {
+                    semis += 1;
+                }
+                at_field_start = true;
+            }
+            (false, c) if c.is_whitespace() => {}
+            (_, c) => {
+                if !c.is_whitespace() && c != ',' && c != ';' {
+                    has_content = true;
+                }
+                if !quoted {
+                    at_field_start = false;
+                }
+            }
+        }
+    }
+
+    match first_sep {
+        Some('\t') if tabs >= 2 => '\t',
+        Some(';') if semis >= 2 => ';',
+        _ => ',',
+    }
 }
 
 /// Whether `record` holds nothing but spaces, as a blank line does, or a line of bare separators
 /// read with the separator it uses.
 pub fn is_blank(record: &Record) -> bool {
     record.fields.iter().all(|field| field.trim().is_empty())
-}
-
-/// Whether `record` holds nothing but spaces and separators, whichever separator it was read
-/// with: a line no separator can be read from.
-fn only_separators(record: &Record) -> bool {
-    record
-        .fields
-        .iter()
-        .flat_map(|field| field.chars())
-        .all(|c| c.is_whitespace() || c == ',' || c == ';')
 }
 
 /// Every record in `text`, separated by `separator`, blank lines included as records of one
@@ -202,12 +244,18 @@ mod test {
         // A semicolon export writes decimals with a comma.
         assert_eq!(separator("a;0,5;x"), ';');
         assert_eq!(separator("a,1,x"), ',');
-        // Separators inside quotes, or in a label, don't decide.
-        assert_eq!(separator("a,1,\"Rent\tMarch\""), ',');
-        assert_eq!(separator("a;1;\"Rent, March\""), ';');
-        assert_eq!(separator("a,1,Rent; March"), ',');
-        // Nor do later lines of a file that ends its lines with CR alone.
-        assert_eq!(separator("a;1;x\rb;2;Rent, March"), ';');
+        // Two or more separators inside quotes, or in a label, still don't override the first
+        // column's separator.
+        assert_eq!(separator("a,1,\"Rent\tMarch\t2026\""), ',');
+        assert_eq!(separator("a,1,\"Rent; utilities; parking\""), ',');
+        assert_eq!(separator("a,1,Rent; utilities; parking"), ',');
+        assert_eq!(separator("a;1;\"Rent, March, 2026\""), ';');
+        assert_eq!(separator("\"a,b\";1;x"), ';');
+        // Later lines don't decide the separator, even with CR line endings or an unclosed quote.
+        assert_eq!(separator("a,1,x\rb;2;y"), ',');
+        assert_eq!(separator("a,1,x\rb\t2\ty"), ',');
+        assert_eq!(separator("Address;Amount;Label\na;1;\"Unclosed"), ';');
+        assert_eq!(separator("Address\tAmount\tLabel\na\t1\t\"Unclosed"), '\t');
         assert_eq!(separator(",,\na;1;x"), ';');
     }
 }

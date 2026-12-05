@@ -89,8 +89,8 @@ pub fn read_payments(
     let lines: Vec<Record> = lines.collect();
     check_count(lines.len(), kept.max(paid.len()))?;
     let mut reader = TableReader::new(network, unit, paid);
-    // A semicolon table comes from a spreadsheet that writes decimals with a comma.
-    reader.decimal_comma = separator == ';';
+    // A semicolon table comes from a spreadsheet that writes bitcoin decimals with a comma.
+    reader.decimal_comma = separator == ';' && unit == Denomination::Bitcoin;
     let payments: Vec<_> = lines.iter().filter_map(|r| reader.read(r)).collect();
     if reader.problems.is_empty() {
         Ok(payments)
@@ -191,8 +191,11 @@ fn check_count(lines: usize, paid: usize) -> Result<(), Vec<TableProblem>> {
 struct TableReader {
     network: bitcoin::Network,
     unit: Denomination,
-    /// Whether an amount may write its decimals with a comma.
+    /// Whether a bitcoin amount may write its decimals with a comma.
     decimal_comma: bool,
+    /// The decimal mark first seen in a semicolon bitcoin table, so mixing dots and commas in one
+    /// table is refused rather than guessed.
+    decimal_mark: Option<char>,
     /// Each address paid so far, by the line that pays it, or `None` for one the send paid
     /// before the table.
     paid: HashMap<Address, Option<u32>>,
@@ -205,6 +208,7 @@ impl TableReader {
             network,
             unit,
             decimal_comma: false,
+            decimal_mark: None,
             paid: paid.iter().map(|address| (address.clone(), None)).collect(),
             problems: Vec::new(),
         }
@@ -228,6 +232,7 @@ impl TableReader {
             return Err(format!("Line {line} has more than three columns."));
         }
         let address = self.address(line, field(0))?;
+        let earlier = self.record_address(line, &address);
         let amount = self.amount(line, field(1))?;
         let minimum = address.script_pubkey().minimal_non_dust();
         if amount < minimum {
@@ -237,7 +242,12 @@ impl TableReader {
             ));
         }
         let label = label(line, field(2))?;
-        self.not_paid_yet(line, &address)?;
+        if let Some(first) = earlier {
+            return Err(match first {
+                Some(first) => format!("Line {line} pays the same address as line {first}."),
+                None => format!("Line {line} pays an address the send pays already."),
+            });
+        }
         Ok(TablePayment {
             line,
             address,
@@ -258,7 +268,7 @@ impl TableReader {
             .map_err(|_| format!("Line {line} has an address for another network."))
     }
 
-    fn amount(&self, line: u32, text: &str) -> Result<Amount, String> {
+    fn amount(&mut self, line: u32, text: &str) -> Result<Amount, String> {
         use bitcoin::amount::ParseAmountError as E;
         if text.is_empty() {
             return Err(format!("Line {line} has no amount."));
@@ -267,41 +277,94 @@ impl TableReader {
             return Err(format!("Line {line} has a negative amount."));
         }
         let too_large = || format!("Line {line} has an amount over 21 million bitcoin.");
-        let text = match self.decimal_comma && text.matches(',').count() == 1 && !text.contains('.')
-        {
-            true => text.replace(',', "."),
-            false => text.to_owned(),
+        if self.decimal_comma && looks_like_thousands_dot(text) {
+            return Err(format!(
+                "Line {line} has an amount that can be read two ways."
+            ));
+        }
+        let mark = if self.decimal_comma {
+            match (text.contains(','), text.contains('.')) {
+                (true, false) => Some(','),
+                (false, true) => Some('.'),
+                _ => None,
+            }
+        } else {
+            None
         };
-        let amount = Amount::from_str_in(&text, self.unit).map_err(|e| match e {
+        let normalized =
+            match self.decimal_comma && text.matches(',').count() == 1 && !text.contains('.') {
+                true => text.replace(',', "."),
+                false => text.to_owned(),
+            };
+        let amount = Amount::from_str_in(&normalized, self.unit).map_err(|e| match e {
             E::OutOfRange(_) | E::InputTooLarge(_) => too_large(),
             E::TooPrecise(_) if self.unit == Denomination::Satoshi => {
                 format!("Line {line} has a fraction of a sat.")
             }
             E::TooPrecise(_) => format!("Line {line} has more than 8 decimal places."),
+            _ if self.unit == Denomination::Satoshi && is_grouped_digits(text) => {
+                format!("Line {line} has a dot or comma in a sat amount.")
+            }
             _ => format!("Line {line} has an amount that isn't a number."),
         })?;
+        // bitcoin::Amount accepts trailing zeros or a trailing dot for satoshis (such as
+        // "500.000" or "500."), which would silently read thousands-grouped sats 1,000x too small.
+        if self.unit == Denomination::Satoshi && text.contains('.') {
+            return Err(format!("Line {line} has a dot or comma in a sat amount."));
+        }
+        if let Some(mark) = mark {
+            if let Some(first) = self.decimal_mark {
+                if first != mark {
+                    return Err(format!(
+                        "Line {line} has an amount that can be read two ways."
+                    ));
+                }
+            } else {
+                self.decimal_mark = Some(mark);
+            }
+        }
         if amount > Amount::MAX_MONEY {
             return Err(too_large());
         }
         Ok(amount)
     }
 
-    /// Note `address` as paid by `line`, unless something pays it already. The first payment of
-    /// an address stays the one named, however many lines repeat it.
-    fn not_paid_yet(&mut self, line: u32, address: &Address) -> Result<(), String> {
-        match self.paid.get(address) {
+    /// Record `line` as the first payment of `address` unless another payment already claimed that
+    /// address. Returns the earlier payment when one exists: `Some(line)` for an earlier table
+    /// line, or `None` for the send form. Recording the address before checking amount and label
+    /// ensures a later repeat still names the first line even when that line has other errors.
+    fn record_address(&mut self, line: u32, address: &Address) -> Option<Option<u32>> {
+        match self.paid.get(address).copied() {
+            Some(first) => Some(first),
             None => {
                 self.paid.insert(address.clone(), Some(line));
-                Ok(())
+                None
             }
-            Some(Some(first)) => Err(format!(
-                "Line {line} pays the same address as line {first}."
-            )),
-            Some(None) => Err(format!(
-                "Line {line} pays an address the send pays already."
-            )),
         }
     }
+}
+
+/// Whether `text` is digits with at least one dot or comma, such as thousands grouping (`500,000`)
+/// or a decimal comma (`12,5`).
+fn is_grouped_digits(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+        && (text.contains('.') || text.contains(','))
+}
+
+/// Whether `text` matches thousands grouping with a dot, such as `1.000` or `500.000`. In a
+/// semicolon bitcoin table, where decimals may use a comma, such an amount can be read two ways.
+fn looks_like_thousands_dot(text: &str) -> bool {
+    let Some((whole, rest)) = text.split_once('.') else {
+        return false;
+    };
+    (1..=3).contains(&whole.len())
+        && !whole.starts_with('0')
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && rest.len() == 3
+        && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn label(line: u32, text: &str) -> Result<String, String> {

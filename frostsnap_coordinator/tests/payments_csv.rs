@@ -360,3 +360,148 @@ fn every_repeat_names_the_first_payment_of_the_address() {
         ]
     );
 }
+
+/// Satoshi amounts must be plain digits, never guessed as decimals or thousands grouping.
+/// Semicolon bitcoin tables also refuse dot-grouped values that can be read two ways.
+#[test]
+fn ambiguous_grouped_and_dotted_amounts_are_refused() {
+    for (name, table) in [
+        ("comma csv dot thousands", format!("{RENT},500.000,Rent")),
+        (
+            "comma csv small dot thousands",
+            format!("{RENT},1.000,Rent"),
+        ),
+        ("comma csv trailing dot", format!("{RENT},500.,Rent")),
+        ("comma csv zero decimal", format!("{RENT},500.0,Rent")),
+        ("tab tsv dot thousands", format!("{RENT}\t500.000\tRent")),
+        (
+            "semicolon csv comma thousands",
+            format!("{RENT};500,000;Rent"),
+        ),
+        (
+            "semicolon csv small comma thousands",
+            format!("{RENT};1,000;Rent"),
+        ),
+        (
+            "semicolon csv dot thousands",
+            format!("{RENT};500.000;Rent"),
+        ),
+        (
+            "semicolon csv with sats header",
+            format!("Address;Amount (sats);Label\n{RENT};500,000;Rent"),
+        ),
+    ] {
+        let errs = read(&table).unwrap_err();
+        let expected_line = if table.starts_with("Address") { 2 } else { 1 };
+        assert_eq!(
+            errs,
+            vec![TableProblem {
+                line: Some(expected_line),
+                message: format!("Line {expected_line} has a dot or comma in a sat amount."),
+            }],
+            "{name}"
+        );
+    }
+    // Even if the caller defaults to BTC, a sats header refuses comma-grouped satoshi amounts.
+    let sats_header = format!("Address;Amount (sats);Label\n{RENT};500,000;Rent");
+    assert_eq!(
+        read_in(&sats_header, Denomination::Bitcoin).unwrap_err(),
+        vec![TableProblem {
+            line: Some(2),
+            message: "Line 2 has a dot or comma in a sat amount.".to_string(),
+        }]
+    );
+    // In a semicolon bitcoin table, a dot with three trailing digits can mean thousands grouping.
+    for amount in ["1.000", "500.000", "12.500"] {
+        let table = format!("{RENT};{amount};Rent");
+        assert_eq!(
+            read_in(&table, Denomination::Bitcoin).unwrap_err(),
+            vec![TableProblem {
+                line: Some(1),
+                message: "Line 1 has an amount that can be read two ways.".to_string(),
+            }],
+            "{amount}"
+        );
+    }
+    // Mixing dots and commas across rows of a semicolon bitcoin table is refused too.
+    let mixed = format!("{RENT};0.0005;Rent\n{GYM};1,000;Gym");
+    assert_eq!(
+        read_in(&mixed, Denomination::Bitcoin).unwrap_err(),
+        vec![TableProblem {
+            line: Some(2),
+            message: "Line 2 has an amount that can be read two ways.".to_string(),
+        }]
+    );
+}
+
+/// Commas split a comma CSV even when a label holds several semicolons or tabs, and an unclosed
+/// quote in a semicolon or tab file reports that unclosed quote instead of falling back to commas.
+#[test]
+fn separator_detection_handles_label_separators_and_unclosed_quotes() {
+    let quoted_semis = format!("{RENT},50000,\"Rent; utilities; parking\"");
+    assert_eq!(
+        payments(&quoted_semis),
+        vec![(
+            1,
+            RENT.to_string(),
+            50_000,
+            "Rent; utilities; parking".to_string()
+        )]
+    );
+    let quoted_tabs = format!("{RENT},50000,\"Rent\tMarch\t2026\"");
+    assert_eq!(
+        payments(&quoted_tabs),
+        vec![(1, RENT.to_string(), 50_000, "Rent March 2026".to_string())]
+    );
+    let unquoted_semis = format!("{RENT},50000,Rent; utilities; parking");
+    assert_eq!(
+        payments(&unquoted_semis),
+        vec![(
+            1,
+            RENT.to_string(),
+            50_000,
+            "Rent; utilities; parking".to_string()
+        )]
+    );
+    let unclosed_semi = format!("Address;Amount;Label\n{RENT};50000;\"Unclosed");
+    assert_eq!(
+        problems(&unclosed_semi),
+        vec!["Line 2 has a quote that never closes."]
+    );
+    let unclosed_tab = format!("Address\tAmount\tLabel\n{RENT}\t50000\t\"Unclosed");
+    assert_eq!(
+        problems(&unclosed_tab),
+        vec!["Line 2 has a quote that never closes."]
+    );
+}
+
+/// A later line repeating an address is still reported against line 1 even when line 1 failed
+/// amount, dust or label validation.
+#[test]
+fn duplicate_after_malformed_first_line_still_names_first_line() {
+    let missing_label = format!("{RENT},50000,\n{RENT},50000,Rent\n{RENT},60000,Rent 2");
+    assert_eq!(
+        problems(&missing_label),
+        vec![
+            "Line 1 needs a label.",
+            "Line 2 pays the same address as line 1.",
+            "Line 3 pays the same address as line 1.",
+        ]
+    );
+    let bad_amount = format!("{RENT},-10,Rent\n{RENT},50000,Rent");
+    assert_eq!(
+        problems(&bad_amount),
+        vec![
+            "Line 1 has a negative amount.",
+            "Line 2 pays the same address as line 1.",
+        ]
+    );
+    let dust = format!("{RENT},100,Rent\n{RENT},50000,Rent");
+    assert_eq!(
+        problems(&dust),
+        vec![
+            "Line 1 pays less than the 294 sat minimum for its address.",
+            "Line 2 pays the same address as line 1.",
+        ]
+    );
+}
