@@ -731,6 +731,9 @@ fn sends_change(
     unbroadcast: &HashMap<Txid, &bitcoin::Transaction>,
     outpoint: OutPoint,
 ) -> bool {
+    if wallet.signed_send_change(key, outpoint) {
+        return true;
+    }
     let on_change = wallet
         .get_txout(outpoint)
         .and_then(|txout| wallet.spk_path(key, txout.script_pubkey))
@@ -738,16 +741,19 @@ fn sends_change(
     on_change && may_be_send(wallet, key, unbroadcast, outpoint.txid)
 }
 
-/// Whether `txid` may be a send of the wallet: one being signed, or one the wallet doesn't know
-/// to be paid from elsewhere, even one it knows only by an output a later spend brought along. A
-/// send never inherits a label, and an import never clears its label.
+/// Whether `txid` may be a send of the wallet: one being signed, one whose finished signing
+/// session was recorded, or one the wallet doesn't know to be paid from elsewhere, even one it
+/// knows only by an output a later spend brought along. A send never inherits a label, and an
+/// import never clears its label.
 fn may_be_send(
     wallet: &CoordSuperWallet,
     key: MasterAppkey,
     unbroadcast: &HashMap<Txid, &bitcoin::Transaction>,
     txid: Txid,
 ) -> bool {
-    unbroadcast.contains_key(&txid) || !paid_from_elsewhere(wallet, key, txid)
+    unbroadcast.contains_key(&txid)
+        || wallet.send_signed(key, txid)
+        || !paid_from_elsewhere(wallet, key, txid)
 }
 
 /// Whether the wallet knows `txid` spends no coin of its own: it's a coinbase, or the wallet
@@ -755,14 +761,9 @@ fn may_be_send(
 /// payment spends, so a payment from someone else shows as one. A send whose inputs the wallet
 /// hasn't synced yet doesn't.
 fn paid_from_elsewhere(wallet: &CoordSuperWallet, key: MasterAppkey, txid: Txid) -> bool {
-    wallet.get_tx(txid).is_some_and(|tx| {
-        tx.is_coinbase()
-            || tx.input.iter().all(|txin| {
-                wallet
-                    .get_txout(txin.previous_output)
-                    .is_some_and(|spent| wallet.spk_path(key, spent.script_pubkey).is_none())
-            })
-    })
+    wallet
+        .get_tx(txid)
+        .is_some_and(|tx| !wallet.is_send(key, &tx))
 }
 
 /// The label of the wallet's address `outpoint` pays, read through `label_of`. A coin inherits
@@ -1174,23 +1175,27 @@ fn is_ours(
 ) -> bool {
     let ours = |spk: &bitcoin::ScriptBuf| wallet.spk_path(key, spk.clone()).is_some();
     match r {
-        LabelRef::Tx(txid) => match wallet.get_tx(*txid) {
-            Some(tx) => tx_is_ours(wallet, key, &tx),
-            None => unbroadcast
-                .get(txid)
-                .is_some_and(|tx| tx_is_ours(wallet, key, tx)),
-        },
+        LabelRef::Tx(txid) => {
+            unbroadcast.contains_key(txid)
+                || wallet.send_signed(key, *txid)
+                || wallet
+                    .get_tx(*txid)
+                    .is_some_and(|tx| tx_is_ours(wallet, key, &tx))
+        }
         LabelRef::Addr(address) => bitcoin::Address::from_str(address)
             .ok()
             .and_then(|address| address.require_network(wallet.network).ok())
             .is_some_and(|address| ours(&address.script_pubkey())),
-        LabelRef::Output(outpoint) => wallet
-            .get_txout(*outpoint)
-            .or_else(|| {
-                let tx = unbroadcast.get(&outpoint.txid)?;
-                tx.output.get(outpoint.vout as usize).cloned()
-            })
-            .is_some_and(|txout| ours(&txout.script_pubkey)),
+        LabelRef::Output(outpoint) => {
+            wallet.signed_send_change(key, *outpoint)
+                || wallet
+                    .get_txout(*outpoint)
+                    .or_else(|| {
+                        let tx = unbroadcast.get(&outpoint.txid)?;
+                        tx.output.get(outpoint.vout as usize).cloned()
+                    })
+                    .is_some_and(|txout| ours(&txout.script_pubkey))
+        }
     }
 }
 
@@ -3090,6 +3095,132 @@ mod test {
         )
         .unwrap();
         assert_eq!(summary.kept_send_labels, 1);
+        assert_eq!(label(&f, LabelRef::Tx(txid)).as_deref(), Some("Rent"));
+    }
+
+    /// Exporting a wallet that holds an unsynced-input send paying a labelled address and
+    /// importing the file back changes nothing: export and import agree on whether the
+    /// transaction may be a send.
+    #[test]
+    fn an_unsynced_input_send_export_reimports_without_changing_labels() {
+        let mut f = Fixture::new();
+        let coin = f.pay_from_unsynced_input(BitcoinAccountKeychain::external(), 0, 50_000, 100);
+        let addr = address_of(&f, coin);
+        set(&mut f, LabelRef::Addr(addr), "Bob");
+
+        let exported = export(&mut f);
+        let summary = import(&mut f, &exported).unwrap();
+        assert_eq!(summary, ImportSummary::default());
+        assert_eq!(label(&f, LabelRef::Tx(coin.txid)), None);
+    }
+
+    /// An unbroadcast sweep send whose spent inputs the wallet has not synced yet is still a
+    /// send of this wallet, so an import updates its label and refuses an empty label.
+    #[test]
+    fn an_unbroadcast_no_change_send_with_unsynced_inputs_imports() {
+        let mut f = Fixture::new();
+        let recipient = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let send = bitcoin::Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x43; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(9_000),
+                script_pubkey: recipient.script_pubkey(),
+            }],
+        };
+        let txid = send.compute_txid();
+        let set_text = lines(&[json!({"type": "tx", "ref": txid.to_string(), "label": "Sweep"})]);
+        let summary = import_labels(
+            &mut f.wallet,
+            f.master_appkey,
+            &set_text,
+            std::slice::from_ref(&send),
+        )
+        .unwrap();
+        assert_eq!(summary.skipped_not_in_wallet, 0);
+        assert_eq!(summary.labels_set, 1);
+        assert_eq!(label(&f, LabelRef::Tx(txid)).as_deref(), Some("Sweep"));
+
+        let clear_text = lines(&[json!({"type": "tx", "ref": txid.to_string(), "label": ""})]);
+        let clear = import_labels(
+            &mut f.wallet,
+            f.master_appkey,
+            &clear_text,
+            std::slice::from_ref(&send),
+        )
+        .unwrap();
+        assert_eq!(clear.skipped_not_in_wallet, 0);
+        assert_eq!(clear.kept_send_labels, 1);
+        assert_eq!(label(&f, LabelRef::Tx(txid)).as_deref(), Some("Sweep"));
+    }
+
+    /// A signed send whose signing session was forgotten keeps its transaction and change labels
+    /// in an export and accepts them on import before the transaction reaches the network.
+    #[test]
+    fn a_forgotten_signed_sends_labels_export_and_import_before_broadcast() {
+        let mut f = Fixture::on_disk();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        let key = f.master_appkey;
+        let txid = template.txid();
+        let change_vout = template
+            .outputs()
+            .iter()
+            .position(|output| output.local_owner().is_some())
+            .unwrap() as u32;
+        let foreign_vout = template
+            .outputs()
+            .iter()
+            .position(|output| output.local_owner().is_none())
+            .unwrap() as u32;
+        let change = OutPoint::new(txid, change_vout);
+        let foreign = OutPoint::new(txid, foreign_vout);
+
+        f.wallet.label_send(key, &template, "Rent").unwrap();
+        f.wallet.note_send_signed(key, &template).unwrap();
+        f.restart();
+        f.wallet.list_addresses(key);
+
+        let exported = export(&mut f);
+        let exported_refs = records(&exported)
+            .flatten()
+            .map(|record| (record.kind, record.reference, record.label))
+            .collect::<Vec<_>>();
+        assert!(exported_refs.contains(&("tx".into(), txid.to_string(), Some("Rent".into()))));
+        assert!(exported_refs.contains(&(
+            "output".into(),
+            change.to_string(),
+            Some("Rent".into())
+        )));
+
+        f.wallet.set_label(key, LabelRef::Tx(txid), "Old").unwrap();
+        f.wallet
+            .set_label(key, LabelRef::Output(change), "")
+            .unwrap();
+        let with_foreign = format!(
+            "{exported}{}\n",
+            json!({"type": "output", "ref": foreign.to_string(), "label": "Landlord"})
+        );
+        let summary = import(&mut f, &with_foreign).unwrap();
+        assert_eq!(summary.labels_set, 2);
+        assert_eq!(summary.skipped_not_in_wallet, 1);
+        assert_eq!(label(&f, LabelRef::Tx(txid)).as_deref(), Some("Rent"));
+        assert_eq!(label(&f, LabelRef::Output(change)).as_deref(), Some("Rent"));
+        assert_eq!(label(&f, LabelRef::Output(foreign)), None);
+
+        let clear = import(
+            &mut f,
+            &lines(&[json!({"type": "tx", "ref": txid.to_string(), "label": ""})]),
+        )
+        .unwrap();
+        assert_eq!(clear.kept_send_labels, 1);
         assert_eq!(label(&f, LabelRef::Tx(txid)).as_deref(), Some("Rent"));
     }
 }

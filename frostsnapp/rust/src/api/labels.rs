@@ -163,10 +163,11 @@ impl SuperWallet {
         tx: &Transaction,
         label: String,
     ) -> Result<()> {
-        if tx.spends_ours() && stored_label(&label)?.is_none() {
+        let mut inner = self.inner.lock().unwrap();
+        let is_send = tx.spends_ours() || inner.send_signed(master_appkey, tx.raw_txid());
+        if is_send && stored_label(&label)?.is_none() {
             return Err(anyhow!(NOTHING_VISIBLE));
         }
-        let mut inner = self.inner.lock().unwrap();
         inner.set_label(master_appkey, LabelRef::Tx(tx.raw_txid()), &label)?;
         self.push_tx_state(&mut inner, master_appkey);
         Ok(())
@@ -875,5 +876,42 @@ mod test {
         };
         assert_eq!(label_of(labelled).as_deref(), Some("Acme payroll"));
         assert_eq!(label_of(plain), None);
+    }
+
+    /// A broadcast PSBT whose spent input has not synced yet may be a send, so its label stays
+    /// replace-only and cannot be cleared.
+    #[test]
+    fn a_broadcast_psbt_with_unsynced_inputs_keeps_its_label() {
+        use bitcoin::hashes::Hash;
+        let w = TestWallet::new();
+        let unsynced_coin = OutPoint::new(Txid::from_byte_array([0x99; 32]), 0);
+        let psbt = w.psbt_spending(unsynced_coin, 3, 500_000);
+        let unsigned = w
+            .super_wallet
+            .psbt_to_unsigned_tx(&psbt, w.master_appkey, &mut TestWallet::no_signers())
+            .unwrap();
+        w.super_wallet
+            .label_unsigned_tx(w.master_appkey, &unsigned, "Rent".into())
+            .unwrap();
+        let raw = unsigned.template().to_rust_bitcoin_tx();
+        let txid = raw.compute_txid();
+        w.super_wallet.inner.lock().unwrap().broadcast_success(raw);
+
+        let tx = w
+            .super_wallet
+            .tx_state(w.master_appkey)
+            .txs
+            .into_iter()
+            .find(|tx| tx.raw_txid() == txid)
+            .unwrap();
+        assert!(tx.spends_ours());
+        assert!(w
+            .super_wallet
+            .set_tx_label(w.master_appkey, &tx, String::new())
+            .is_err());
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(txid.to_string())).as_deref(),
+            Some("Rent")
+        );
     }
 }

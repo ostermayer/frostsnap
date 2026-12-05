@@ -714,7 +714,7 @@ impl Coordinator {
                 .inner
                 .lock()
                 .unwrap()
-                .note_send_signed(master_appkey, template.txid())?;
+                .note_send_signed(master_appkey, &template)?;
         }
         drop(coord);
         self.0.forget_finished_sign_session(ssid)

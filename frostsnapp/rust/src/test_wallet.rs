@@ -82,10 +82,17 @@ impl TestWallet {
         (super_wallet, handler)
     }
 
-    /// Pay `value` to receive address `index`, held by the wallet as broadcast and unconfirmed.
-    /// Each funding spends its own made-up prevout, so two of them never conflict.
+    /// Pay `value` to receive address `index`, held by the wallet with its foreign previous
+    /// output, as a synced external payment arrives. Each funding spends its own made-up prevout,
+    /// so two of them never conflict.
     pub(crate) fn fund(&self, index: u32, value: u64) -> OutPoint {
-        let tx = Transaction {
+        use std::str::FromStr;
+        let foreign = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .require_network(NETWORK)
+            .unwrap()
+            .script_pubkey();
+        let source = Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: vec![TxIn {
@@ -93,15 +100,25 @@ impl TestWallet {
                 ..Default::default()
             }],
             output: vec![TxOut {
+                value: Amount::from_sat(value + 1_000),
+                script_pubkey: foreign,
+            }],
+        };
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(source.compute_txid(), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
                 value: Amount::from_sat(value),
                 script_pubkey: self.spk(index),
             }],
         };
-        self.super_wallet
-            .inner
-            .lock()
-            .unwrap()
-            .broadcast_success(tx.clone());
+        let mut inner = self.super_wallet.inner.lock().unwrap();
+        inner.broadcast_success(source);
+        inner.broadcast_success(tx.clone());
         OutPoint::new(tx.compute_txid(), 0)
     }
 
