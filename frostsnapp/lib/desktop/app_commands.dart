@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/app_menu.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
@@ -86,20 +87,24 @@ class DesktopCommandScope extends StatefulWidget {
   @override
   State<DesktopCommandScope> createState() => _DesktopCommandScopeState();
 
-  /// Commands open sheets and pages, so they only run from the screen the
-  /// user is looking at: never over a dialog or sheet, which would stack a
-  /// second one, and never while typing, where the keys mean something else.
-  static bool _isIdle(ModalRoute<Object?>? route) {
-    if (route != null && !route.isCurrent) return false;
-    final focused = FocusManager.instance.primaryFocus?.context;
-    return focused == null ||
-        focused.findAncestorWidgetOfExactType<EditableText>() == null;
+  static BuildContext? _focusedContext() {
+    final primary = FocusManager.instance.primaryFocus;
+    final context = primary?.context;
+    if (primary == null ||
+        primary.parent == null ||
+        context == null ||
+        !context.mounted) {
+      return null;
+    }
+    return context;
   }
 
-  static bool _inTableSearch() {
-    final focused = FocusManager.instance.primaryFocus?.context;
-    return focused?.findAncestorWidgetOfExactType<TableSearchField>() != null;
-  }
+  static bool _inEditableText() =>
+      _focusedContext()?.findAncestorWidgetOfExactType<EditableText>() != null;
+
+  static bool _inTableSearch() =>
+      _focusedContext()?.findAncestorWidgetOfExactType<TableSearchField>() !=
+      null;
 
   /// View and balance keys do not edit text, so they keep working inside the
   /// table search field while ordinary text fields still ignore app keys.
@@ -112,11 +117,54 @@ class DesktopCommandScope extends StatefulWidget {
 
 class _DesktopCommandScopeState extends State<DesktopCommandScope> {
   final _runs = _CommandRuns();
+  bool _inEditable = false;
+  bool _inSearch = false;
+  bool _rebuildScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    FocusManager.instance.addListener(_onFocusChange);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          defaultTargetPlatform == TargetPlatform.macOS &&
+          _syncFocusFlags()) {
+        setState(() {});
+      }
+    });
+  }
 
   @override
   void dispose() {
+    FocusManager.instance.removeListener(_onFocusChange);
     _runs.dispose();
     super.dispose();
+  }
+
+  bool _syncFocusFlags() {
+    final inEditable = DesktopCommandScope._inEditableText();
+    final inSearch = DesktopCommandScope._inTableSearch();
+    if (inEditable == _inEditable && inSearch == _inSearch) return false;
+    _inEditable = inEditable;
+    _inSearch = inSearch;
+    return true;
+  }
+
+  /// Updates macOS native menu key equivalents when focus enters or leaves a
+  /// text field or table search field.
+  void _onFocusChange() {
+    if (!mounted || defaultTargetPlatform != TargetPlatform.macOS) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      if (_rebuildScheduled) return;
+      _rebuildScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _rebuildScheduled = false;
+        if (mounted && _syncFocusFlags()) setState(() {});
+      });
+      return;
+    }
+    if (_syncFocusFlags()) setState(() {});
   }
 
   @override
@@ -130,6 +178,23 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
     // Greyed out over a dialog or sheet, where a command would do nothing.
     bool canRunNow(Intent intent) =>
         canRun(intent) && (route == null || route.isCurrent);
+    // Find and menu-only commands work from text fields too, and view/balance
+    // shortcuts keep working inside table search.
+    bool canRunByFocus(
+      Intent intent, {
+      required bool inEditable,
+      required bool inSearch,
+    }) {
+      if (intent is FindIntent ||
+          menuOnlyIntents.any(
+            (other) => other.runtimeType == intent.runtimeType,
+          )) {
+        return true;
+      }
+      if (!inEditable) return true;
+      return DesktopCommandScope._runsInSearch(intent) && inSearch;
+    }
+
     // Menu bar clicks are deliberate choices, not keystrokes inside a text
     // field, so they run whenever the command is enabled on this route.
     void invokeMenu(Intent intent) {
@@ -148,20 +213,13 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
           ])
             intent.runtimeType: _CommandAction(
               run: commands[intent],
-              // Find and menu-only commands work from the search field too.
-              // View and balance keys also keep working inside table search.
-              enabled: () {
-                if (!canRunNow(intent)) return false;
-                if (intent is FindIntent ||
-                    menuOnlyIntents.any(
-                      (other) => other.runtimeType == intent.runtimeType,
-                    )) {
-                  return true;
-                }
-                if (DesktopCommandScope._isIdle(route)) return true;
-                return DesktopCommandScope._runsInSearch(intent) &&
-                    DesktopCommandScope._inTableSearch();
-              },
+              enabled: () =>
+                  canRunNow(intent) &&
+                  canRunByFocus(
+                    intent,
+                    inEditable: DesktopCommandScope._inEditableText(),
+                    inSearch: DesktopCommandScope._inTableSearch(),
+                  ),
               onRun: _runs.ran,
             ),
         },
@@ -169,6 +227,11 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
           platform: platform,
           balanceHidden: commands.balanceHidden,
           isEnabled: canRunNow,
+          isShortcutEnabled: (intent) => canRunByFocus(
+            intent,
+            inEditable: _inEditable,
+            inSearch: _inSearch,
+          ),
           onInvoke: invokeMenu,
           // Holds focus at start and catches unfocus from inside the page,
           // so the keys and F10 keep working after leaving table search or

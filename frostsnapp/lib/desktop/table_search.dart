@@ -145,12 +145,17 @@ class _TableSearchFieldState extends State<TableSearchField> {
       _requests = widget.search.requests;
       final focused = FocusManager.instance.primaryFocus;
       if (focused != null && focused != _focus) {
-        _returnTo = [
-          focused,
-          for (final ancestor in focused.ancestors)
-            if (ancestor is! FocusScopeNode && ancestor.canRequestFocus)
-              ancestor,
-        ];
+        final returnTo = <FocusNode>[];
+        if (focused is! FocusScopeNode) {
+          if (focused.canRequestFocus) returnTo.add(focused);
+          for (final ancestor in focused.ancestors) {
+            // Stop at the enclosing FocusScope so Esc never walks above the
+            // page's Shortcuts and Actions into an outer scope.
+            if (ancestor is FocusScopeNode) break;
+            if (ancestor.canRequestFocus) returnTo.add(ancestor);
+          }
+        }
+        _returnTo = returnTo;
       }
       _focus.requestFocus();
       _text.selection = TextSelection(
@@ -168,7 +173,10 @@ class _TableSearchFieldState extends State<TableSearchField> {
     // A row the search hid has gone, so fall back to its table or unfocus into
     // the enclosing scope.
     for (final node in returnTo) {
-      if (node.context != null && node.canRequestFocus) {
+      if (node.parent != null &&
+          (node.context?.mounted ?? false) &&
+          node.canRequestFocus &&
+          node is! FocusScopeNode) {
         node.requestFocus();
         return;
       }

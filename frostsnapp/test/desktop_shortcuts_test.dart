@@ -156,20 +156,47 @@ void main() {
     tester,
   ) async {
     await setWindow(tester, const Size(1280, 800));
+    final menu = NativeMenu(tester);
     final log = CommandLog();
     final field = TextEditingController();
     addTearDown(field.dispose);
     await tester.pumpWidget(
       harness(log.commands(), body: TextField(controller: field)),
     );
+    expect(
+      menu.item('Send…')!['shortcutTrigger'],
+      LogicalKeyboardKey.keyS.keyId,
+    );
+
     await tester.tap(find.byType(TextField));
     await tester.pump();
+
+    for (final label in ['Send…', 'Receive…', 'Coins', 'Hide Balance']) {
+      expect(
+        menu.item(label)!['shortcutTrigger'],
+        isNull,
+        reason: '$label must not register a macOS key equivalent while typing',
+      );
+      expect(menu.item(label)!['enabled'], isTrue, reason: label);
+    }
 
     await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyS);
     await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyR);
     await tester.enterText(find.byType(TextField), 's');
     expect(log.counts, isEmpty);
     expect(field.text, 's');
+
+    // Mouse selection from the menu still works while typing.
+    await menu.select(tester, 'Send…');
+    expect(log['send'], 1);
+
+    // Unfocusing restores macOS key equivalents.
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pump();
+    expect(
+      menu.item('Send…')!['shortcutTrigger'],
+      LogicalKeyboardKey.keyS.keyId,
+    );
   }, variant: macOS);
 
   testWidgets('shortcuts do nothing while a modal route is open', (

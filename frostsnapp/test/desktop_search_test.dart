@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/table_keyboard.dart';
 import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -143,6 +144,7 @@ void main() {
     await tester.pump();
     expect(find.text('Received'), findsNWidgets(2));
     expect(tester.widget<EditableText>(editable).controller.text, isEmpty);
+    expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
   }, variant: macOS);
 
   testWidgets('Select All picks only the coins a search shows', (tester) async {
@@ -597,6 +599,18 @@ void main() {
                 frozen: false,
                 label: 'Rent',
               ),
+              Coin(
+                outpoint: FakeOutPoint('coin1'),
+                value: 2000,
+                address:
+                    'bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3',
+                isChange: false,
+                derivationIndex: 1,
+                confirmationHeight: 100,
+                confirmationTime: 1700000000,
+                frozen: false,
+                label: 'Food',
+              ),
             ],
           ),
         ], theme: appTheme(darkColorScheme())),
@@ -615,9 +629,16 @@ void main() {
         await tester.pump();
       }
 
-      // Click search directly (no _returnTo), then press Esc.
+      // Click search directly (no _returnTo), then press Esc, then Cmd+F -> Esc
+      // again so a saved enclosing FocusScopeNode cannot bounce focus back in.
       await tester.tap(editable);
       await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+
+      await cmd(LogicalKeyboardKey.keyF);
       expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pump();
@@ -637,24 +658,158 @@ void main() {
       expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
 
-      // Focus a coin row, press Cmd+F, filter the row away, then press Esc:
-      // Cmd+A and Cmd+1 must still work.
+      // Focus one of two coin rows, press Cmd+F, filter the row away, then press Esc:
+      // search must lose focus and Cmd+A must select both coins, not just coin0.
       await tester.tap(find.text('Rent'));
       await tester.pump();
+      final coinsState = tester.state<CoinsTableState>(find.byType(CoinsTable));
+      expect(coinsState.selection, {'coin0'});
       await cmd(LogicalKeyboardKey.keyF);
       await tester.enterText(editable, 'zzz');
       await tester.pump();
       expect(find.text('Nothing matches “zzz”'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
 
       await cmd(LogicalKeyboardKey.keyA);
-      final coinsState = tester.state<CoinsTableState>(find.byType(CoinsTable));
-      expect(coinsState.selection, {'coin0'});
+      expect(coinsState.selection, {'coin0', 'coin1'});
       await cmd(LogicalKeyboardKey.digit1);
       await tester.pump();
       expect(find.byType(TxTable), findsOneWidget);
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'leaving search on Coins keeps Select All, Edit > Select All, and arrow keys working',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final menu = NativeMenu(tester);
+      await tester.pumpWidget(
+        fakeHome([
+          FakeHomeWallet(
+            'Savings',
+            txState: TxState(
+              txs: [FakeTx('aaaa', delta: 1000)],
+              balance: 1000,
+              untrustedPendingBalance: 0,
+              synced: true,
+            ),
+            coins: [
+              Coin(
+                outpoint: FakeOutPoint('coin0'),
+                value: 1000,
+                address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+                isChange: false,
+                derivationIndex: 0,
+                confirmationHeight: 100,
+                confirmationTime: 1700000000,
+                frozen: false,
+                label: 'Rent',
+              ),
+              Coin(
+                outpoint: FakeOutPoint('coin1'),
+                value: 2000,
+                address:
+                    'bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3',
+                isChange: false,
+                derivationIndex: 1,
+                confirmationHeight: 100,
+                confirmationTime: 1700000000,
+                frozen: false,
+                label: 'Food',
+              ),
+            ],
+          ),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+      Future<void> cmd(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pump();
+      }
+
+      bool rowHasFocus() {
+        final ctx = FocusManager.instance.primaryFocus?.context;
+        return ctx != null &&
+            ctx.findAncestorWidgetOfExactType<TableRows>() != null;
+      }
+
+      // Switch to Coins.
+      await cmd(LogicalKeyboardKey.digit2);
+      await tester.pump();
+      expect(find.byType(CoinsTable), findsOneWidget);
+
+      // Trigger 1: click search on Coins, press Esc -> Cmd+A and ArrowDown work.
+      await tester.tap(editable);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+      await cmd(LogicalKeyboardKey.keyA);
+      expect(tester.state<CoinsTableState>(find.byType(CoinsTable)).selection, {
+        'coin0',
+        'coin1',
+      });
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowHasFocus(), isTrue);
+
+      // Trigger 2: filter Coins in search, click empty space outside -> Edit > Select All
+      // picks only the filtered coin, and ArrowDown moves onto its row.
+      await tester.tap(editable);
+      await tester.pump();
+      await tester.enterText(editable, 'rent');
+      await tester.pump();
+      await tester.tapAt(const Offset(500, 30));
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+      await menu.select(tester, 'Select All');
+      expect(tester.state<CoinsTableState>(find.byType(CoinsTable)).selection, {
+        'coin0',
+      });
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowHasFocus(), isTrue);
+
+      // Clear search and switch back to Transactions for Trigger 3.
+      await cmd(LogicalKeyboardKey.keyF);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await cmd(LogicalKeyboardKey.digit1);
+      await tester.pump();
+      expect(find.byType(TxTable), findsOneWidget);
+
+      // Trigger 3: Cmd+F on Transactions, Cmd+2 to Coins while searching, then Esc ->
+      // Cmd+A selects both coins and ArrowDown focuses the first row.
+      await cmd(LogicalKeyboardKey.keyF);
+      await cmd(LogicalKeyboardKey.digit2);
+      await tester.pump();
+      expect(find.byType(CoinsTable), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+      await cmd(LogicalKeyboardKey.keyA);
+      expect(tester.state<CoinsTableState>(find.byType(CoinsTable)).selection, {
+        'coin0',
+        'coin1',
+      });
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(rowHasFocus(), isTrue);
     },
     variant: macOS,
   );
@@ -687,8 +842,10 @@ void main() {
       );
       await tester.tap(editable);
       await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
 
       await tester.sendKeyEvent(LogicalKeyboardKey.f10);
       await tester.pumpAndSettle();
@@ -786,6 +943,41 @@ void main() {
       await tester.pump();
       expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
 
+      // Non-search macOS key equivalents are stripped while searching so AppKit
+      // cannot fire them, while the menu items remain clickable and view/balance
+      // shortcuts stay registered.
+      for (final label in [
+        'Send…',
+        'Receive…',
+        'New or Restore Wallet…',
+        'Open PSBT…',
+        'Settings…',
+      ]) {
+        expect(
+          menu.item(label)!['shortcutTrigger'],
+          isNull,
+          reason: '$label must not register a macOS key equivalent in search',
+        );
+        expect(
+          menu.item(label)!['enabled'],
+          isTrue,
+          reason: '$label must remain clickable from the menu bar',
+        );
+      }
+      for (final label in [
+        'Transactions',
+        'Coins',
+        'Addresses',
+        'Hide Balance',
+        'Find…',
+      ]) {
+        expect(
+          menu.item(label)!['shortcutTrigger'],
+          isNotNull,
+          reason: '$label keeps its macOS key equivalent in search',
+        );
+      }
+
       // Native menu selections run even while the search field keeps focus.
       await menu.select(tester, 'Coins');
       expect(find.byType(CoinsTable), findsOneWidget);
@@ -808,6 +1000,25 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
       await tester.pump();
       expect(settings.balanceHidden, isFalse);
+
+      // Leaving search restores the full macOS key equivalents.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+      for (final label in [
+        'Send…',
+        'Receive…',
+        'New or Restore Wallet…',
+        'Open PSBT…',
+        'Settings…',
+      ]) {
+        expect(
+          menu.item(label)!['shortcutTrigger'],
+          isNotNull,
+          reason:
+              '$label restores its macOS key equivalent after leaving search',
+        );
+      }
     },
     variant: macOS,
   );

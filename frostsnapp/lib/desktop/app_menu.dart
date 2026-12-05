@@ -66,6 +66,12 @@ class AppMenuBar extends StatelessWidget {
   /// Whether an intent can run now; a disabled item is greyed out.
   final bool Function(Intent intent) isEnabled;
 
+  /// Whether an intent's macOS native menu key equivalent should be active.
+  /// Defaults to [isEnabled]. Omitting a key equivalent while a text field has
+  /// focus keeps the menu item clickable without letting AppKit bypass the
+  /// text-field shortcut guard.
+  final bool Function(Intent intent)? isShortcutEnabled;
+
   /// Runs an enabled menu choice. Without one, the menu invokes the intent
   /// through [Actions].
   final void Function(Intent intent)? onInvoke;
@@ -76,6 +82,7 @@ class AppMenuBar extends StatelessWidget {
     required this.platform,
     required this.balanceHidden,
     required this.isEnabled,
+    this.isShortcutEnabled,
     this.onInvoke,
     required this.child,
   });
@@ -183,9 +190,10 @@ class AppMenuBar extends StatelessWidget {
     List<AppMenu> menus,
     VoidCallback? Function(Intent) onSelected,
   ) {
+    final shortcutEnabled = isShortcutEnabled ?? isEnabled;
     PlatformMenuItem item(String label, Intent intent) => PlatformMenuItem(
       label: label,
-      shortcut: shortcutFor(intent, platform),
+      shortcut: shortcutEnabled(intent) ? shortcutFor(intent, platform) : null,
       onSelected: onSelected(intent),
     );
     bool provided(PlatformProvidedMenuItemType type) =>

@@ -98,11 +98,14 @@ class CoinsTableState extends State<CoinsTable> {
   void initState() {
     super.initState();
     _layout.addListener(_relayout);
+    FocusManager.instance.addListener(_onFocusChange);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
       final focused = FocusManager.instance.primaryFocus?.context;
       // Never out of a text field the user is typing in.
-      if (focused?.findAncestorWidgetOfExactType<EditableText>() != null) {
+      if (focused != null &&
+          focused.mounted &&
+          focused.findAncestorWidgetOfExactType<EditableText>() != null) {
         return;
       }
       _tableFocus.requestFocus();
@@ -111,10 +114,22 @@ class CoinsTableState extends State<CoinsTable> {
 
   @override
   void dispose() {
+    FocusManager.instance.removeListener(_onFocusChange);
     _layout.removeListener(_relayout);
     _layout.dispose();
     _tableFocus.dispose();
     super.dispose();
+  }
+
+  /// Reclaims table focus when an unfocus (for example after leaving search or
+  /// clicking empty space) lands on the enclosing scope, so Select All and the
+  /// arrow keys keep reaching this table.
+  void _onFocusChange() {
+    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+    final scope = _tableFocus.enclosingScope;
+    if (scope != null && FocusManager.instance.primaryFocus == scope) {
+      _tableFocus.requestFocus();
+    }
   }
 
   void _relayout() => setState(() {});
