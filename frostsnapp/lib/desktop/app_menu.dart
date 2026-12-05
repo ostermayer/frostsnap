@@ -65,6 +65,10 @@ class AppMenuBar extends StatelessWidget {
 
   /// Whether an intent can run now; a disabled item is greyed out.
   final bool Function(Intent intent) isEnabled;
+
+  /// Runs an enabled menu choice. Without one, the menu invokes the intent
+  /// through [Actions].
+  final void Function(Intent intent)? onInvoke;
   final Widget child;
 
   const AppMenuBar({
@@ -72,6 +76,7 @@ class AppMenuBar extends StatelessWidget {
     required this.platform,
     required this.balanceHidden,
     required this.isEnabled,
+    this.onInvoke,
     required this.child,
   });
 
@@ -79,8 +84,15 @@ class AppMenuBar extends StatelessWidget {
   Widget build(BuildContext context) {
     // Invoked from this context so the lookup starts below the app's Actions,
     // wherever keyboard focus happens to be.
-    VoidCallback? onSelected(Intent intent) =>
-        isEnabled(intent) ? () => Actions.maybeInvoke(context, intent) : null;
+    VoidCallback? onSelected(Intent intent) => isEnabled(intent)
+        ? () {
+            if (onInvoke case final invoke?) {
+              invoke(intent);
+            } else {
+              Actions.maybeInvoke(context, intent);
+            }
+          }
+        : null;
     final menus = appMenus(platform, balanceHidden: balanceHidden);
 
     if (platform == TargetPlatform.macOS) {

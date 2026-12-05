@@ -36,6 +36,15 @@ class WalletViews extends ChangeNotifier {
     _views[wallet] = view;
     notifyListeners();
   }
+
+  @override
+  void dispose() {
+    for (final search in _searches.values) {
+      search.dispose();
+    }
+    _searches.clear();
+    super.dispose();
+  }
 }
 
 /// Picks the wallet view, each labelled with its key.

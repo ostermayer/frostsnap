@@ -103,22 +103,40 @@ class _TableSearchFieldState extends State<TableSearchField> {
   /// The requests already answered. Read as the field appears, so only a later one counts.
   int _requests = 0;
 
-  /// What had the keyboard when the user asked to search, which gets it back on Esc.
-  FocusNode? _returnTo;
+  /// What had the keyboard when the user asked to search, followed by its
+  /// focusable ancestors, so Esc returns focus to the row or its table.
+  List<FocusNode> _returnTo = const [];
 
   @override
   void initState() {
     super.initState();
     _requests = widget.search.requests;
     widget.search.addListener(_onSearch);
+    _focus.addListener(_onFocusChange);
+  }
+
+  @override
+  void didUpdateWidget(TableSearchField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.search == widget.search) return;
+    oldWidget.search.removeListener(_onSearch);
+    _requests = widget.search.requests;
+    _returnTo = const [];
+    if (widget.search.query != _text.text) _text.text = widget.search.query;
+    widget.search.addListener(_onSearch);
   }
 
   @override
   void dispose() {
     widget.search.removeListener(_onSearch);
+    _focus.removeListener(_onFocusChange);
     _text.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  void _onFocusChange() {
+    if (!_focus.hasFocus) _returnTo = const [];
   }
 
   void _onSearch() {
@@ -126,7 +144,14 @@ class _TableSearchFieldState extends State<TableSearchField> {
     if (widget.search.requests != _requests) {
       _requests = widget.search.requests;
       final focused = FocusManager.instance.primaryFocus;
-      if (focused != _focus) _returnTo = focused;
+      if (focused != null && focused != _focus) {
+        _returnTo = [
+          focused,
+          for (final ancestor in focused.ancestors)
+            if (ancestor is! FocusScopeNode && ancestor.canRequestFocus)
+              ancestor,
+        ];
+      }
       _focus.requestFocus();
       _text.selection = TextSelection(
         baseOffset: 0,
@@ -138,15 +163,17 @@ class _TableSearchFieldState extends State<TableSearchField> {
   void _clear() {
     widget.search.query = '';
     final returnTo = _returnTo;
-    _returnTo = null;
-    // A row the search hid has gone, and then the keyboard just leaves the field.
-    if (returnTo != null &&
-        returnTo.context != null &&
-        returnTo.canRequestFocus) {
-      returnTo.requestFocus();
-    } else {
-      _focus.unfocus();
+    _returnTo = const [];
+    if (!_focus.hasFocus) return;
+    // A row the search hid has gone, so fall back to its table or unfocus into
+    // the enclosing scope.
+    for (final node in returnTo) {
+      if (node.context != null && node.canRequestFocus) {
+        node.requestFocus();
+        return;
+      }
     }
+    _focus.unfocus();
   }
 
   @override

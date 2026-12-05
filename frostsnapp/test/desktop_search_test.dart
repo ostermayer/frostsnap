@@ -1,24 +1,31 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/table_search.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
+import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/theme.dart';
 
 import 'support/coin_fakes.dart' show FakeOutPoint;
 import 'support/fake_home.dart' hide FakeOutPoint;
 import 'support/fakes.dart';
+import 'support/native_menu.dart';
 import 'support/rust_lib.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
+final linux = TargetPlatformVariant.only(TargetPlatform.linux);
 
 void main() {
   setUpAll(initRustLibForTests);
@@ -252,13 +259,13 @@ void main() {
             body: TableSearchScope(
               search: search,
               child: TxTable(
-                rows: [
-                  TxTableRow.canonical(
-                    FakeTx('aaaa', delta: 100000),
-                    balance: 0,
-                    label: 'Rent',
-                  ),
-                ],
+                // Through TxRows, as the wallet table uses it.
+                rows: TxRows(
+                  unbroadcast: const [],
+                  history: [FakeTx('aaaa', delta: 100000)],
+                  balance: 100000,
+                  labelOf: (_) => 'Rent',
+                ),
                 onOpen: (_) {},
                 onCopyTxid: (_) {},
                 onEditLabel: (_) {},
@@ -403,6 +410,481 @@ void main() {
     await tester.pump();
     expect(FocusManager.instance.primaryFocus, row);
   }, variant: macOS);
+
+  testWidgets(
+    'the addresses table filters rows and hides the unused gap while searching',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final settings = FakeSettings();
+      final search = TableSearch();
+      const rows = [
+        AddressRow(
+          index: 0,
+          address: 'bc1qusedaddr',
+          isChange: false,
+          used: true,
+          txCount: 1,
+          balance: 100000,
+          isNext: false,
+          label: 'Rent',
+        ),
+        AddressRow(
+          index: 1,
+          address: 'bc1qnextaddr',
+          isChange: false,
+          used: false,
+          txCount: 0,
+          balance: 0,
+          isNext: true,
+          label: 'Savings',
+        ),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings,
+            child: Scaffold(
+              body: TableSearchScope(
+                search: search,
+                child: AddressesTable(
+                  rowsFor: (_) => rows,
+                  scanAhead: 50,
+                  onCopy: (_) {},
+                  onEditLabel: (_) {},
+                  onVerify: (_) {},
+                  onShowInReceive: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('address-gap')), findsOneWidget);
+
+      search.query = 'nextaddr';
+      await tester.pump();
+      expect(find.text('Savings'), findsOneWidget);
+      expect(find.text('Rent'), findsNothing);
+      expect(find.byKey(const Key('address-gap')), findsNothing);
+
+      search.query = '0.001';
+      await tester.pump();
+      expect(find.text('Rent'), findsOneWidget);
+      expect(find.text('Savings'), findsNothing);
+
+      settings.balanceHidden = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings,
+            child: Scaffold(
+              body: TableSearchScope(
+                search: search,
+                searchesAmounts: false,
+                child: AddressesTable(
+                  rowsFor: (_) => rows,
+                  scanAhead: 50,
+                  onCopy: (_) {},
+                  onEditLabel: (_) {},
+                  onVerify: (_) {},
+                  onShowInReceive: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Nothing matches “0.001”'), findsOneWidget);
+
+      search.query = '';
+      await tester.pump();
+      expect(find.byKey(const Key('address-gap')), findsOneWidget);
+    },
+  );
+
+  testWidgets('an open addresses row menu ignores a row that leaves the search', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final search = TableSearch()..query = 'rent';
+    final copied = <String>[];
+    Widget table(String label) => MaterialApp(
+      home: SettingsContext(
+        settings: FakeSettings(),
+        child: Scaffold(
+          body: TableSearchScope(
+            search: search,
+            child: AddressesTable(
+              rowsFor: (_) => [
+                AddressRow(
+                  index: 0,
+                  address: 'bc1qone',
+                  isChange: false,
+                  used: false,
+                  txCount: 0,
+                  balance: 0,
+                  isNext: true,
+                  label: label,
+                ),
+                const AddressRow(
+                  index: 1,
+                  address: 'bc1qtwo',
+                  isChange: false,
+                  used: false,
+                  txCount: 0,
+                  balance: 0,
+                  isNext: false,
+                  label: 'Rent backup',
+                ),
+              ],
+              scanAhead: 50,
+              onCopy: (row) => copied.add(row.address),
+              onEditLabel: (_) {},
+              onVerify: (_) {},
+              onShowInReceive: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(table('Rent'));
+    await tester.tap(find.text('Rent'), buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    expect(find.text('Copy address'), findsOneWidget);
+
+    // A wallet update renames the row out of the search while its menu is open.
+    await tester.pumpWidget(table('Food'));
+    await tester.pump();
+    await tester.tap(find.text('Copy address'));
+    await tester.pumpAndSettle();
+    expect(copied, isEmpty);
+  });
+
+  testWidgets(
+    'Esc after clicking search, clicking outside, or hiding a row keeps shortcuts working',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        fakeHome([
+          FakeHomeWallet(
+            'Savings',
+            txState: TxState(
+              txs: [FakeTx('aaaa', delta: 1000)],
+              balance: 1000,
+              untrustedPendingBalance: 0,
+            ),
+            coins: [
+              Coin(
+                outpoint: FakeOutPoint('coin0'),
+                value: 1000,
+                address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+                isChange: false,
+                derivationIndex: 0,
+                confirmationHeight: 100,
+                confirmationTime: 1700000000,
+                frozen: false,
+                label: 'Rent',
+              ),
+            ],
+          ),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+      Future<void> cmd(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pump();
+      }
+
+      // Click search directly (no _returnTo), then press Esc.
+      await tester.tap(editable);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+
+      // App shortcuts must still work.
+      await cmd(LogicalKeyboardKey.digit2);
+      expect(find.byType(CoinsTable), findsOneWidget);
+
+      // Click search, then click non-focusable space outside it.
+      await tester.tap(editable);
+      await tester.pump();
+      await tester.tapAt(const Offset(500, 30));
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isFalse);
+      await cmd(LogicalKeyboardKey.keyF);
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      // Focus a coin row, press Cmd+F, filter the row away, then press Esc:
+      // Cmd+A and Cmd+1 must still work.
+      await tester.tap(find.text('Rent'));
+      await tester.pump();
+      await cmd(LogicalKeyboardKey.keyF);
+      await tester.enterText(editable, 'zzz');
+      await tester.pump();
+      expect(find.text('Nothing matches “zzz”'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      await cmd(LogicalKeyboardKey.keyA);
+      final coinsState = tester.state<CoinsTableState>(find.byType(CoinsTable));
+      expect(coinsState.selection, {'coin0'});
+      await cmd(LogicalKeyboardKey.digit1);
+      await tester.pump();
+      expect(find.byType(TxTable), findsOneWidget);
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'F10 still opens the menu bar after Esc leaves a clicked search',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        fakeHome([
+          FakeHomeWallet(
+            'Savings',
+            txState: TxState(
+              txs: [FakeTx('aaaa', delta: 1000)],
+              balance: 1000,
+              untrustedPendingBalance: 0,
+            ),
+          ),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+      await tester.tap(editable);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.f10);
+      await tester.pumpAndSettle();
+      expect(find.text('New or Restore Wallet…'), findsOneWidget);
+    },
+    variant: linux,
+  );
+
+  testWidgets(
+    'clearing search from outside the field does not steal focus back to a stale row',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        fakeHome([
+          FakeHomeWallet(
+            'Savings',
+            txState: TxState(
+              txs: [FakeTx('aaaa', delta: 1000), FakeTx('bbbb', delta: 2000)],
+              balance: 3000,
+              untrustedPendingBalance: 0,
+            ),
+          ),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final rows = find.text('Received');
+      final firstRow = Focus.of(tester.element(rows.first));
+      final secondRow = Focus.of(tester.element(rows.last));
+      firstRow.requestFocus();
+      await tester.pump();
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pump();
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+      await tester.enterText(editable, '0.0000');
+      await tester.pump();
+
+      // Move focus elsewhere normally, then click the Clear search button.
+      secondRow.requestFocus();
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, secondRow);
+
+      await tester.tap(find.byTooltip('Clear search'));
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).controller.text, isEmpty);
+      expect(FocusManager.instance.primaryFocus, secondRow);
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'macOS menu items and view or balance shortcuts work while searching',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final menu = NativeMenu(tester);
+      await tester.pumpWidget(
+        fakeHome([
+          FakeHomeWallet(
+            'Savings',
+            txState: TxState(
+              txs: [FakeTx('aaaa', delta: 1000)],
+              balance: 1000,
+              untrustedPendingBalance: 0,
+            ),
+          ),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final settings =
+          SettingsContext.of(
+                tester.element(find.byType(TableSearchField)),
+              )!.settings
+              as FakeSettings;
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+
+      await tester.tap(editable);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+
+      // Native menu selections run even while the search field keeps focus.
+      await menu.select(tester, 'Coins');
+      expect(find.byType(CoinsTable), findsOneWidget);
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+
+      await menu.select(tester, 'Hide Balance');
+      expect(settings.balanceHidden, isTrue);
+
+      // View and balance keyboard shortcuts work while searching.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit3);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pump();
+      expect(find.byType(AddressesTable), findsOneWidget);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyH);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pump();
+      expect(settings.balanceHidden, isFalse);
+    },
+    variant: macOS,
+  );
+
+  testWidgets('Linux keyboard menu commands run while searching', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      fakeHome([
+        FakeHomeWallet(
+          'Savings',
+          txState: TxState(
+            txs: [FakeTx('aaaa', delta: 1000)],
+            balance: 1000,
+            untrustedPendingBalance: 0,
+          ),
+        ),
+      ], theme: appTheme(darkColorScheme())),
+    );
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(Duration.zero);
+    }
+    final editable = find.descendant(
+      of: find.byType(TableSearchField),
+      matching: find.byType(EditableText),
+    );
+    await tester.tap(editable);
+    await tester.pump();
+    expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+
+    // Open File, move to View, down to Coins, press Enter.
+    await tester.sendKeyEvent(LogicalKeyboardKey.f10);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byType(CoinsTable), findsOneWidget);
+  }, variant: linux);
+
+  testWidgets('swapping TableSearch rebinds the field without leaking', (
+    tester,
+  ) async {
+    final first = TableSearch()..query = 'one';
+    final second = TableSearch()..query = 'two';
+    addTearDown(first.dispose);
+    addTearDown(second.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: TableSearchField(search: first)),
+      ),
+    );
+    final editable = find.byType(EditableText);
+    expect(tester.widget<EditableText>(editable).controller.text, 'one');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: TableSearchField(search: second)),
+      ),
+    );
+    expect(tester.widget<EditableText>(editable).controller.text, 'two');
+
+    second.query = 'updated';
+    await tester.pump();
+    expect(tester.widget<EditableText>(editable).controller.text, 'updated');
+
+    first.query = 'stale';
+    await tester.pump();
+    expect(tester.widget<EditableText>(editable).controller.text, 'updated');
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    expect(() => first.query = 'after dispose', returnsNormally);
+  });
+
+  test('disposing WalletViews disposes its table searches', () {
+    final views = WalletViews();
+    final keyId = KeyId(field0: U8Array32(Uint8List(32)..[0] = 7));
+    final walletSearch = views.searchOf(keyId);
+    views.dispose();
+    expect(() => walletSearch.addListener(() {}), throwsFlutterError);
+  });
 }
 
 /// A transaction that counts the rows built for it: building one asks for its recipients.

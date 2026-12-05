@@ -53,6 +53,9 @@ class _AddressesTableState extends State<AddressesTable> {
   /// every rebuild: reading them walks the wallet in Rust.
   List<AddressRow>? _rows;
 
+  /// The rows in the order the table shows them, after sorting and search.
+  List<AddressRow> _shown = const [];
+
   late final _layout = TableLayoutController<AddressRow>(
     columns: addressColumns,
     naturalSort: addressesNaturalSort,
@@ -81,12 +84,12 @@ class _AddressesTableState extends State<AddressesTable> {
     super.dispose();
   }
 
-  /// A row's menu is keyed by its keychain and index, and acts on the row as the list has it
-  /// now. The rows already read are searched, since reading them again walks the wallet.
+  /// A row's menu is keyed by its keychain and index, and acts on the row as
+  /// the visible list has it now.
   AddressRow? _resolve(Object key) {
     final (change, index) = key as (bool, int);
     if (change != _change) return null;
-    return _rows?.where((row) => row.index == index).firstOrNull;
+    return _shown.where((row) => row.index == index).firstOrNull;
   }
 
   void _showMenu(AddressRow row, Offset globalPosition, bool fromKeyboard) =>
@@ -144,7 +147,7 @@ class _AddressesTableState extends State<AddressesTable> {
     final searching = query.trim().isNotEmpty;
     final amounts = searching && searchesAmounts(context);
     final sorted = _layout.sorted(natural);
-    final rows = !searching
+    final rows = _shown = !searching
         ? sorted
         : [
             for (final row in sorted)

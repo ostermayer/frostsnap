@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/app_menu.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 
 /// What each app command does right now. A `null` command is unavailable,
 /// e.g. Send with no wallet selected.
@@ -94,6 +95,19 @@ class DesktopCommandScope extends StatefulWidget {
     return focused == null ||
         focused.findAncestorWidgetOfExactType<EditableText>() == null;
   }
+
+  static bool _inTableSearch() {
+    final focused = FocusManager.instance.primaryFocus?.context;
+    return focused?.findAncestorWidgetOfExactType<TableSearchField>() != null;
+  }
+
+  /// View and balance keys do not edit text, so they keep working inside the
+  /// table search field while ordinary text fields still ignore app keys.
+  static bool _runsInSearch(Intent intent) =>
+      intent is ShowTransactionsIntent ||
+      intent is ShowCoinsIntent ||
+      intent is ShowAddressesIntent ||
+      intent is ToggleHideBalanceIntent;
 }
 
 class _DesktopCommandScopeState extends State<DesktopCommandScope> {
@@ -116,6 +130,13 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
     // Greyed out over a dialog or sheet, where a command would do nothing.
     bool canRunNow(Intent intent) =>
         canRun(intent) && (route == null || route.isCurrent);
+    // Menu bar clicks are deliberate choices, not keystrokes inside a text
+    // field, so they run whenever the command is enabled on this route.
+    void invokeMenu(Intent intent) {
+      if (!canRunNow(intent)) return;
+      _runs.ran();
+      commands[intent]!();
+    }
 
     return Shortcuts(
       shortcuts: appShortcuts(platform),
@@ -127,12 +148,20 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
           ])
             intent.runtimeType: _CommandAction(
               run: commands[intent],
-              // Find works from the search field too, to pick the words again.
-              enabled: () =>
-                  canRun(intent) &&
-                  (intent is FindIntent
-                      ? route == null || route.isCurrent
-                      : DesktopCommandScope._isIdle(route)),
+              // Find and menu-only commands work from the search field too.
+              // View and balance keys also keep working inside table search.
+              enabled: () {
+                if (!canRunNow(intent)) return false;
+                if (intent is FindIntent ||
+                    menuOnlyIntents.any(
+                      (other) => other.runtimeType == intent.runtimeType,
+                    )) {
+                  return true;
+                }
+                if (DesktopCommandScope._isIdle(route)) return true;
+                return DesktopCommandScope._runsInSearch(intent) &&
+                    DesktopCommandScope._inTableSearch();
+              },
               onRun: _runs.ran,
             ),
         },
@@ -140,12 +169,13 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
           platform: platform,
           balanceHidden: commands.balanceHidden,
           isEnabled: canRunNow,
-          // Holds focus at start so the keys work before anything is
-          // clicked, without becoming a tab stop of its own. It sits under
-          // the menu bar, so F10 reaches the bar from it too.
+          onInvoke: invokeMenu,
+          // Holds focus at start and catches unfocus from inside the page,
+          // so the keys and F10 keep working after leaving table search or
+          // clicking empty space, without becoming a tab stop of its own.
           child: _CommandRunsScope(
             runs: _runs,
-            child: Focus(autofocus: true, skipTraversal: true, child: child),
+            child: FocusScope(autofocus: true, child: child),
           ),
         ),
       ),

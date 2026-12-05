@@ -31,6 +31,10 @@ class FakeSettings implements Settings {
   @override
   bool hideBalance() => balanceHidden;
 
+  @override
+  Future<void> setHideBalance({required bool value}) async =>
+      balanceHidden = value;
+
   bool balanceHidden = false;
 
   /// The notification settings, off as the app starts them.
