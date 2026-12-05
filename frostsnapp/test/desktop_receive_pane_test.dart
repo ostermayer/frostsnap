@@ -8,8 +8,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/desktop/receive_parts.dart';
 import 'package:frostsnap/desktop/send_pane.dart';
-import 'package:frostsnap/src/rust/api/bitcoin.dart'
-    show ConfirmationTime, ScriptBuf, Transaction;
+import 'package:frostsnap/src/rust/api/bitcoin.dart' show ScriptBuf;
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -19,6 +18,7 @@ import 'package:frostsnap/wallet_receive.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 
 import 'support/fake_home.dart';
+import 'support/fakes.dart';
 import 'support/fonts.dart';
 import 'support/native_menu.dart';
 import 'support/rust_lib.dart';
@@ -34,22 +34,15 @@ final desktops = TargetPlatformVariant({
 /// The bridge's test address, #24, which Receive opens on.
 final _address24 = SuperWallet.testAddressInfo().address.toString();
 
-/// A payment to the address, first seen at 1000 and seen again at 2000.
-class _Payment implements Transaction {
-  @override
-  int sumOutputsToSpk({required ScriptBuf spk}) => 5000;
+/// A fake transaction paying `sats` to the checked script at `seconds`.
+class _Payment extends FakeTx {
+  final int sats;
+
+  _Payment(super.txid, {required this.sats, required super.seconds})
+    : super(delta: sats);
 
   @override
-  int? timestamp() => 1000;
-
-  @override
-  int? get lastSeen => 2000;
-
-  @override
-  ConfirmationTime? get confirmationTime => null;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+  int sumOutputsToSpk({required ScriptBuf spk}) => sats;
 }
 
 /// The clipboard, as the app last wrote it.
@@ -73,6 +66,11 @@ Future<FakeHomeWallet> _pumpHome(
   WidgetTester tester, {
   Size window = const Size(1280, 800),
   bool backupsUnfinished = false,
+  TxState txState = const TxState(
+    txs: [],
+    balance: 0,
+    untrustedPendingBalance: 0,
+  ),
   void Function(FakeHomeWallet wallet)? setUp,
 }) async {
   tester.view.physicalSize = window;
@@ -81,7 +79,7 @@ Future<FakeHomeWallet> _pumpHome(
   final wallet = FakeHomeWallet(
     'Savings',
     backupsUnfinished: backupsUnfinished,
-    txState: const TxState(txs: [], balance: 0, untrustedPendingBalance: 0),
+    txState: txState,
   );
   setUp?.call(wallet);
   await tester.pumpWidget(
@@ -424,6 +422,32 @@ void main() {
     expect(find.textContaining('Next address gives'), findsOneWidget);
   }, variant: macOS);
 
+  testWidgets('a used address with a payment shows when it was paid', (
+    tester,
+  ) async {
+    final twoHoursAgo =
+        DateTime.now()
+            .subtract(const Duration(hours: 2))
+            .millisecondsSinceEpoch ~/
+        1000;
+    await _pumpHome(
+      tester,
+      txState: TxState(
+        txs: [_Payment('paid', sats: 5000, seconds: twoHoursAgo)],
+        balance: 5000,
+        untrustedPendingBalance: 0,
+      ),
+      setUp: (wallet) => wallet.receiveInfos[24] = FakeReceiveAddress(
+        24,
+        fakeSendAddress,
+        used: true,
+      ),
+    );
+    await _openReceive(tester);
+    expect(find.text('This address was paid 2 hours ago.'), findsOneWidget);
+    expect(find.text('This address was paid already.'), findsNothing);
+  }, variant: macOS);
+
   testWidgets('nothing moves the pane while a copy is written, and the '
       'check is of the address copied', (tester) async {
     final copied = Completer<void>();
@@ -438,6 +462,87 @@ void main() {
         return null;
       },
     );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final wallet = await _pumpHome(
+      tester,
+      setUp: (wallet) => wallet
+        ..sharing = Completer()
+        ..receiveInfos[25] = FakeReceiveAddress(25, fakeOtherAddress),
+    );
+    await _openReceive(tester);
+    await tester.enterText(_label, 'Rent');
+    await tester.pump();
+    await tester.tap(find.text('Copy'));
+    await tester.pump();
+    // Next address stays off both while marking shared and while writing the
+    // clipboard.
+    expect(_button(tester, 'Next address').enabled, isFalse);
+    wallet.sharing!.complete();
+    await tester.pump();
+    expect(_button(tester, 'Next address').enabled, isFalse);
+    copied.complete();
+    await _settlePrompt(tester);
+    expect(clipboard, _address24);
+    expect(wallet.shared, [24]);
+    expect(wallet.verified, [24]);
+  }, variant: macOS);
+
+  testWidgets('closing the pane mid-copy skips the device check', (
+    tester,
+  ) async {
+    final copied = Completer<void>();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') await copied.future;
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final wallet = await _pumpHome(tester);
+    await _openReceive(tester);
+    await tester.enterText(_label, 'Rent');
+    await tester.pump();
+    await tester.tap(find.text('Copy'));
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byType(DesktopReceivePane), findsNothing);
+
+    copied.complete();
+    await tester.pumpAndSettle();
+    expect(wallet.verified, isEmpty);
+    expect(tester.takeException(), isNull);
+  }, variant: macOS);
+
+  testWidgets('replacing the Receive task mid-copy skips the device check', (
+    tester,
+  ) async {
+    final copied = Completer<void>();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') await copied.future;
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
     final wallet = await _pumpHome(
       tester,
       setUp: (wallet) =>
@@ -448,12 +553,17 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('Copy'));
     await tester.pump();
-    expect(_button(tester, 'Next address').enabled, isFalse);
+
+    HomeContext.of(
+      tester.element(find.byType(DesktopReceivePane)),
+    )!.walletViews.open(wallet.keyId, const ReceiveTask(index: 25));
+    await tester.pumpAndSettle();
+    expect(find.text('Receive address #25'), findsOneWidget);
+
     copied.complete();
-    await _settlePrompt(tester);
-    expect(clipboard, _address24);
-    expect(wallet.shared, [24]);
-    expect(wallet.verified, [24]);
+    await tester.pumpAndSettle();
+    expect(wallet.verified, isEmpty);
+    expect(tester.takeException(), isNull);
   }, variant: macOS);
 
   testWidgets('two quick taps on Verify start one check', (tester) async {
@@ -491,12 +601,21 @@ void main() {
     expect(wallet.protocolCancels, 1);
   }, variant: macOS);
 
-  testWidgets('the last time an address was paid is when the payment came', (
+  testWidgets('lastPaidAt picks the latest payment to the address', (
     tester,
   ) async {
     final address = FakeReceiveAddress(24, fakeSendAddress, used: true);
-    final paid = lastPaidAt([_Payment()], address);
-    expect(paid, DateTime.fromMillisecondsSinceEpoch(1000 * 1000));
+    expect(
+      lastPaidAt([_Payment('other', sats: 0, seconds: 9000)], address),
+      isNull,
+    );
+    final paid = lastPaidAt([
+      _Payment('other', sats: 0, seconds: 9000),
+      _Payment('latest', sats: 5000, seconds: 3000),
+      _Payment('earlier', sats: 5000, seconds: 1000),
+      _Payment('unseen', sats: 5000, seconds: null),
+    ], address);
+    expect(paid, DateTime.fromMillisecondsSinceEpoch(3000 * 1000));
   });
 
   testWidgets('nothing is copied until the address is marked shared', (

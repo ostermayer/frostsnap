@@ -1095,6 +1095,18 @@ mod test {
         assert_eq!(legacy.timestamp(), Some(2_000));
     }
 
+    #[test]
+    fn a_confirmed_transaction_uses_its_confirmation_time() {
+        let mut confirmed = pending(Some(1_000), Some(2_000));
+        confirmed.confirmation_time = Some(ConfirmationTime {
+            height: 850_000,
+            time: 3_000,
+        });
+
+        assert_eq!(Transaction::from(confirmed).timestamp(), Some(3_000));
+        assert_eq!(Transaction::from(pending(None, None)).timestamp(), None);
+    }
+
     /// The old `details()` looked prevouts up in the wallet's graph, which does not contain a
     /// PSBT's foreign inputs. `fee_from` returns `None` if any is missing, so fee and
     /// feerate disappeared from the review screen for exactly those transactions.
