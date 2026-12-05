@@ -23,9 +23,9 @@ bool get canNotify =>
     defaultTargetPlatform == TargetPlatform.linux;
 
 /// The payments in [state] the wallet hadn't [seen]: transactions that add to its balance,
-/// and are in the mempool or the latest block, or confirmed since [notBefore] (Unix seconds),
-/// as when the app was offline for a few blocks. An older one is history the wallet is still
-/// finding, as a restored wallet does, and no news.
+/// carry a block or mempool timestamp, and are in the mempool or the latest block, or confirmed
+/// since [notBefore] (Unix seconds), as when the app was offline for a few blocks. Confirmed
+/// transactions without a block anchor yet wait for their timestamp before counting as news.
 List<Transaction> newPayments(
   Set<String> seen,
   TxState state, {
@@ -33,8 +33,9 @@ List<Transaction> newPayments(
 }) => [
   for (final tx in state.txs)
     if (!seen.contains(tx.txid) &&
+        tx.timestamp() != null &&
         (tx.confirmations <= 1 ||
-            (notBefore != null && (tx.timestamp() ?? 0) >= notBefore)) &&
+            (notBefore != null && tx.timestamp()! >= notBefore)) &&
         (tx.balanceDelta() ?? 0) > 0)
       tx,
 ];
@@ -44,10 +45,10 @@ List<Transaction> newPayments(
 const _blockTimeSlack = Duration(hours: 2);
 
 /// The txids in [state] a later state can't bring news of. A transaction whose effect on the
-/// balance isn't known yet stays out, so it can still be news once the effect is known.
+/// balance or timestamp isn't known yet stays out, so it can still be news once both arrive.
 Iterable<String> settledTxids(TxState state) => [
   for (final tx in state.txs)
-    if (tx.balanceDelta() != null) tx.txid,
+    if (tx.balanceDelta() != null && tx.timestamp() != null) tx.txid,
 ];
 
 typedef PaymentNotification = ({String title, String body});
@@ -66,9 +67,9 @@ String bitcoinText(int sats) =>
     '${sats ~/ 100000000}.${(sats % 100000000).toString().padLeft(8, '0')}';
 
 /// Tells the system about each payment that arrives in any wallet while the
-/// app runs, once the user turns notifications on. Payments already present
-/// when watching starts, and older history synced during a restore, say
-/// nothing.
+/// app runs, once the user turns notifications on. Each wallet waits for its
+/// initial sync to finish before establishing a baseline, so restored history
+/// stays quiet.
 class PaymentNotifier extends StatefulWidget {
   final WalletListController wallets;
   final Widget child;
@@ -253,21 +254,22 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
       if (_watching.containsKey(id)) continue;
       final stream = superWallets.txStateStream(key.keyId())?.$2;
       if (stream == null) continue;
-      _watchedFrom[id] =
-          PaymentNotifier.clock()
-              .subtract(_blockTimeSlack)
-              .millisecondsSinceEpoch ~/
-          1000;
       _watching[id] = stream.listen((state) => _onState(id, state));
     }
   }
 
   void _onState(String id, TxState state) {
     if (!mounted) return;
+    if (!state.synced) return;
     final seen = _seen[id];
-    // The first state is the wallet as it was: nothing in it is news.
+    // The first synced state is the wallet as it was, so nothing in it is news.
     if (seen == null) {
       _seen[id] = {for (final tx in state.txs) tx.txid};
+      _watchedFrom[id] =
+          PaymentNotifier.clock()
+              .subtract(_blockTimeSlack)
+              .millisecondsSinceEpoch ~/
+          1000;
       return;
     }
     // A payment that comes while notifications are off stays quiet, whatever

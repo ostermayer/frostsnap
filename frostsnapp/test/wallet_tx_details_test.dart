@@ -302,6 +302,7 @@ void main() {
           txs: [_FakeTx(confirmations: 1, timestampSecs: nowSecs)],
           balance: 0,
           untrustedPendingBalance: 0,
+          synced: true,
         ),
       );
       await tester.pumpAndSettle();

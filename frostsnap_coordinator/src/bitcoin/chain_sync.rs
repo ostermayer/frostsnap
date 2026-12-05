@@ -7,25 +7,25 @@ use bdk_chain::{
     CheckPoint, ConfirmationBlockTime,
 };
 use bdk_electrum_streaming::{
-    electrum_streaming_client::request, run_async, AsyncReceiver, AsyncState, Cache,
-    DerivedSpkTracker, ReqCoord, Update,
+    electrum_streaming_client::{self, request, RawNotificationOrResponse, RawRequest},
+    AsyncReceiver, AsyncState, Cache, DerivedSpkTracker, ReqCoord, ReqQueue, Update,
 };
-use frostsnap_core::MasterAppkey;
+use frostsnap_core::{tweak::BitcoinAccountKeychain, MasterAppkey};
 use futures::{
     channel::{mpsc, oneshot},
     executor::{block_on, block_on_stream},
     select,
     stream::FuturesUnordered,
-    FutureExt, StreamExt,
+    FutureExt, SinkExt, StreamExt, TryFutureExt,
 };
 use futures::{pin_mut, select_biased};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     ops::Deref,
     sync::{
         self,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -107,6 +107,7 @@ pub enum Message {
     ResetTracked {
         keychains: Vec<TrackedKeychain>,
         chain_tip: CheckPoint,
+        discard_until: u64,
     },
     Reconnect,
     TrustCertificate {
@@ -163,6 +164,7 @@ pub struct ChainClient {
     req_sender: mpsc::UnboundedSender<Message>,
     client: KeychainClient,
     connection_requested: Arc<AtomicBool>,
+    add_descriptor_count: Arc<AtomicU64>,
     config_tx: watch::Sender<ElectrumConfig>,
 }
 
@@ -183,6 +185,7 @@ impl ChainClient {
                 req_sender,
                 client: client.clone(),
                 connection_requested: Arc::new(AtomicBool::new(false)),
+                add_descriptor_count: Arc::new(AtomicU64::new(0)),
                 config_tx,
             },
             ConnectionHandler {
@@ -233,6 +236,7 @@ impl ChainClient {
         self.client
             .track_descriptor(keychain, descriptor, next_index, expected_spk_txids)
             .expect("must track keychain");
+        self.add_descriptor_count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Replace the monitored keychains on this client. When `keychains` is empty,
@@ -242,9 +246,11 @@ impl ChainClient {
         if keychains.is_empty() {
             self.connection_requested.store(false, Ordering::Relaxed);
         }
+        let discard_until = self.add_descriptor_count.load(Ordering::SeqCst);
         let _ = self.req_sender.unbounded_send(Message::ResetTracked {
             keychains,
             chain_tip,
+            discard_until,
         });
     }
 
@@ -404,7 +410,7 @@ impl ConnectionHandler {
     pub fn run<SW, F>(mut self, super_wallet: SW, update_action: F)
     where
         SW: Deref<Target = sync::Mutex<CoordSuperWallet>> + Clone + Send + 'static,
-        F: FnMut(MasterAppkey, Vec<crate::bitcoin::wallet::Transaction>) + Send + 'static,
+        F: FnMut(MasterAppkey, Vec<crate::bitcoin::wallet::Transaction>, bool) + Send + 'static,
     {
         let chain_tip: CheckPoint;
         let network: bitcoin::Network;
@@ -426,11 +432,11 @@ impl ConnectionHandler {
             .build()
             .expect("cannot build tokio runtime");
 
-        let (update_sender, update_recv) = mpsc::unbounded::<Update<KeychainId>>();
+        let (sync_sender, sync_recv) = mpsc::unbounded::<SyncEvent>();
 
         let _wallet_updates_jh = rt.spawn_blocking({
             let super_wallet = super_wallet.clone();
-            move || Self::handle_wallet_updates(super_wallet, update_recv, update_action)
+            move || Self::handle_wallet_updates(super_wallet, sync_recv, update_action)
         });
 
         let handler = HandlerState::new(
@@ -453,8 +459,11 @@ impl ConnectionHandler {
             client_tx: self.client_tx,
             req_recv: self.req_recv,
             client_recv: self.client_recv,
-            update_sender,
+            sync_sender,
             electrum_state,
+            tracked_keychains: BTreeSet::new(),
+            synced_keys: BTreeSet::new(),
+            seen_add_descriptors: 0,
             config_rx: self.config_rx,
         };
 
@@ -463,32 +472,61 @@ impl ConnectionHandler {
 
     fn handle_wallet_updates<SW, F>(
         super_wallet: SW,
-        update_recv: mpsc::UnboundedReceiver<Update<KeychainId>>,
+        sync_recv: mpsc::UnboundedReceiver<SyncEvent>,
         mut action: F,
     ) where
         SW: Deref<Target = sync::Mutex<CoordSuperWallet>> + Clone + Send + 'static,
-        F: FnMut(MasterAppkey, Vec<crate::bitcoin::wallet::Transaction>) + Send,
+        F: FnMut(MasterAppkey, Vec<crate::bitcoin::wallet::Transaction>, bool) + Send,
     {
-        for update in block_on_stream(update_recv) {
-            let mut wallet = super_wallet.lock().unwrap();
-            let changed = match wallet.apply_update(update) {
-                Ok(changed) => changed,
-                Err(err) => {
-                    tracing::error!("Failed to apply wallet update: {}", err);
-                    continue;
+        for event in block_on_stream(sync_recv) {
+            match event {
+                SyncEvent::Update(update) => {
+                    let mut wallet = super_wallet.lock().unwrap();
+                    let changed = match wallet.apply_update(update) {
+                        Ok(changed) => changed,
+                        Err(err) => {
+                            tracing::error!("Failed to apply wallet update: {}", err);
+                            continue;
+                        }
+                    };
+                    if changed {
+                        // The update can't tell us whose txs changed: the chain source reports a
+                        // spk's activity and its txs in separate updates. bdk's changeset should
+                        // say which keychains it affected; until it does, we notify every wallet.
+                        for master_appkey in wallet.master_appkeys() {
+                            let txs = wallet.list_transactions(master_appkey);
+                            let synced = wallet.is_synced(master_appkey);
+                            action(master_appkey, txs, synced);
+                        }
+                    }
                 }
-            };
-            if changed {
-                // The update can't tell us whose txs changed: the chain source reports a spk's
-                // activity and its txs in separate updates. bdk's changeset should say which
-                // keychains it affected; until it does, we notify every wallet.
-                for master_appkey in wallet.master_appkeys() {
-                    let txs = wallet.list_transactions(master_appkey);
-                    action(master_appkey, txs);
+                SyncEvent::Synced(keys) => {
+                    let mut wallet = super_wallet.lock().unwrap();
+                    for master_appkey in wallet.mark_synced(keys) {
+                        let txs = wallet.list_transactions(master_appkey);
+                        action(master_appkey, txs, true);
+                    }
                 }
             }
         }
     }
+}
+
+enum SyncEvent {
+    Update(Update<KeychainId>),
+    Synced(BTreeSet<MasterAppkey>),
+}
+
+fn is_sync_method(method: &str) -> bool {
+    matches!(
+        method,
+        "blockchain.block.headers"
+            | "blockchain.headers.subscribe"
+            | "blockchain.scripthash.get_history"
+            | "blockchain.scripthash.subscribe"
+            | "blockchain.transaction.get"
+            | "blockchain.transaction.get_merkle"
+    )
 }
 
 /// The next state for the connection driver. Each variant is handled by one method that
@@ -517,8 +555,11 @@ struct ConnLoop {
     client_tx: mpsc::UnboundedSender<bdk_electrum_streaming::AsyncClientAction<KeychainId>>,
     req_recv: mpsc::UnboundedReceiver<Message>,
     client_recv: KeychainClientReceiver,
-    update_sender: mpsc::UnboundedSender<Update<KeychainId>>,
+    sync_sender: mpsc::UnboundedSender<SyncEvent>,
     electrum_state: AsyncState<KeychainId>,
+    tracked_keychains: BTreeSet<KeychainId>,
+    synced_keys: BTreeSet<MasterAppkey>,
+    seen_add_descriptors: u64,
     config_rx: watch::Receiver<ElectrumConfig>,
 }
 
@@ -526,19 +567,27 @@ impl ConnLoop {
     const PING_DELAY: Duration = Duration::from_secs(21);
     const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
-    fn apply_reset_tracked(&mut self, keychains: Vec<TrackedKeychain>, chain_tip: CheckPoint) {
-        // Drain any stale AddDescriptor actions queued before this reset while
-        // preserving pending user requests such as broadcasts or fee estimates.
-        let mut preserved_requests = Vec::new();
+    fn apply_reset_tracked(
+        &mut self,
+        keychains: Vec<TrackedKeychain>,
+        chain_tip: CheckPoint,
+        discard_until: u64,
+    ) {
+        // Drain stale AddDescriptor actions queued before this reset while
+        // preserving later descriptors and pending user requests.
+        let mut preserved = Vec::new();
         while let Ok(action) = self.client_recv.try_recv() {
-            if let bdk_electrum_streaming::ClientAction::Request(batch) = action {
-                preserved_requests.push(batch);
+            match action {
+                bdk_electrum_streaming::ClientAction::AddDescriptor { .. }
+                    if self.seen_add_descriptors < discard_until =>
+                {
+                    self.seen_add_descriptors += 1;
+                }
+                other => preserved.push(other),
             }
         }
-        for batch in preserved_requests {
-            let _ = self
-                .client_tx
-                .unbounded_send(bdk_electrum_streaming::ClientAction::Request(batch));
+        for action in preserved {
+            let _ = self.client_tx.unbounded_send(action);
         }
 
         let mut tracker = DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD);
@@ -552,6 +601,15 @@ impl ConnLoop {
             );
         }
 
+        self.tracked_keychains = keychains.iter().map(|(k, _, _)| *k).collect();
+        self.synced_keys.retain(|key| {
+            self.tracked_keychains
+                .contains(&(*key, BitcoinAccountKeychain::external()))
+                && self
+                    .tracked_keychains
+                    .contains(&(*key, BitcoinAccountKeychain::internal()))
+        });
+
         let mut cache = Cache::default();
         cache.tx_cache = self.electrum_state.cache().tx_cache.clone();
         cache.headers = self.electrum_state.cache().headers.clone();
@@ -564,6 +622,29 @@ impl ConnLoop {
         if keychains.is_empty() {
             self.handler.started = false;
         }
+    }
+
+    fn mark_newly_synced(
+        tracked_keychains: &BTreeSet<KeychainId>,
+        synced_keys: &mut BTreeSet<MasterAppkey>,
+        sync_sender: &mpsc::UnboundedSender<SyncEvent>,
+    ) -> Result<()> {
+        let newly_synced: BTreeSet<MasterAppkey> = tracked_keychains
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| {
+                !synced_keys.contains(key)
+                    && tracked_keychains.contains(&(*key, BitcoinAccountKeychain::external()))
+                    && tracked_keychains.contains(&(*key, BitcoinAccountKeychain::internal()))
+            })
+            .collect();
+        if newly_synced.is_empty() {
+            return Ok(());
+        }
+        synced_keys.extend(newly_synced.iter().copied());
+        sync_sender
+            .unbounded_send(SyncEvent::Synced(newly_synced))
+            .map_err(|err| anyhow!(err.to_string()))
     }
 
     async fn drive(&mut self) {
@@ -595,8 +676,8 @@ impl ConnLoop {
         while !self.handler.should_connect() {
             select_biased! {
                 msg_opt = self.req_recv.next() => match msg_opt {
-                    Some(Message::ResetTracked { keychains, chain_tip }) => {
-                        self.apply_reset_tracked(keychains, chain_tip);
+                    Some(Message::ResetTracked { keychains, chain_tip, discard_until }) => {
+                        self.apply_reset_tracked(keychains, chain_tip, discard_until);
                     }
                     Some(msg) => { self.handler.handle_msg(msg).await; }
                     None => return Next::Stop,
@@ -639,21 +720,32 @@ impl ConnLoop {
     /// stop or deliberate reconnect → `Connect`; a session failure (sync error / ping timeout)
     /// → `Backoff` with failover; a disable → `Idle`.
     async fn service(&mut self, mut conn: Conn, info: ConnectedTo) -> Next {
-        let mut pending_reset: Option<(Vec<TrackedKeychain>, CheckPoint)> = None;
+        let mut pending_reset: Option<(Vec<TrackedKeychain>, CheckPoint, u64)> = None;
         let next = {
             let Self {
                 handler,
                 client,
                 req_recv,
                 client_recv,
-                update_sender,
+                sync_sender,
                 electrum_state,
+                tracked_keychains,
+                synced_keys,
+                seen_add_descriptors,
                 config_rx,
                 ..
             } = self;
 
-            let conn_fut =
-                Self::run_connection(&mut conn, electrum_state, client_recv, update_sender).fuse();
+            let conn_fut = Self::run_connection(
+                &mut conn,
+                electrum_state,
+                client_recv,
+                sync_sender,
+                tracked_keychains,
+                synced_keys,
+                seen_add_descriptors,
+            )
+            .fuse();
             let ping_fut = async {
                 loop {
                     tokio::time::sleep(Self::PING_DELAY).await;
@@ -687,9 +779,14 @@ impl ConnLoop {
                             None => break Next::Stop,
                         };
                         tracing::info!(msg = msg.to_string(), "Handling message");
-                        if let Message::ResetTracked { keychains, chain_tip } = msg {
+                        if let Message::ResetTracked {
+                            keychains,
+                            chain_tip,
+                            discard_until,
+                        } = msg
+                        {
                             let go_idle = keychains.is_empty();
-                            pending_reset = Some((keychains, chain_tip));
+                            pending_reset = Some((keychains, chain_tip, discard_until));
                             break if go_idle { Next::Idle } else { Next::Connect };
                         }
                         let should_reconnect = handler.handle_msg(msg).await;
@@ -739,8 +836,8 @@ impl ConnLoop {
             }
         };
 
-        if let Some((keychains, chain_tip)) = pending_reset {
-            self.apply_reset_tracked(keychains, chain_tip);
+        if let Some((keychains, chain_tip, discard_until)) = pending_reset {
+            self.apply_reset_tracked(keychains, chain_tip, discard_until);
         }
 
         // The control channel closed: stop without touching status (the app is going away).
@@ -781,8 +878,8 @@ impl ConnLoop {
         loop {
             select_biased! {
                 msg_opt = self.req_recv.next() => match msg_opt {
-                    Some(Message::ResetTracked { keychains, chain_tip }) => {
-                        self.apply_reset_tracked(keychains, chain_tip);
+                    Some(Message::ResetTracked { keychains, chain_tip, discard_until }) => {
+                        self.apply_reset_tracked(keychains, chain_tip, discard_until);
                         if !self.handler.should_connect() {
                             return Next::Idle;
                         }
@@ -817,31 +914,209 @@ impl ConnLoop {
         conn: &mut Conn,
         state: &mut AsyncState<KeychainId>,
         client_recv: &mut AsyncReceiver<KeychainId>,
-        update_sender: &mut mpsc::UnboundedSender<Update<KeychainId>>,
+        sync_sender: &mut mpsc::UnboundedSender<SyncEvent>,
+        tracked_keychains: &mut BTreeSet<KeychainId>,
+        synced_keys: &mut BTreeSet<MasterAppkey>,
+        seen_add_descriptors: &mut u64,
     ) -> Result<()> {
-        let conn_result = match conn {
+        match conn {
             Conn::Tcp((read_half, write_half)) => {
-                run_async(
+                Self::run_async_stream(
                     state,
-                    update_sender,
+                    sync_sender,
                     client_recv,
+                    tracked_keychains,
+                    synced_keys,
+                    seen_add_descriptors,
                     read_half.compat(),
                     write_half.compat_write(),
                 )
                 .await
             }
             Conn::Ssl((read_half, write_half)) => {
-                run_async(
+                Self::run_async_stream(
                     state,
-                    update_sender,
+                    sync_sender,
                     client_recv,
+                    tracked_keychains,
+                    synced_keys,
+                    seen_add_descriptors,
                     read_half.compat(),
                     write_half.compat_write(),
                 )
                 .await
             }
-        };
-        conn_result.map(|_| ())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_async_stream<R, W>(
+        state: &mut AsyncState<KeychainId>,
+        sync_sender: &mut mpsc::UnboundedSender<SyncEvent>,
+        client_recv: &mut AsyncReceiver<KeychainId>,
+        tracked_keychains: &mut BTreeSet<KeychainId>,
+        synced_keys: &mut BTreeSet<MasterAppkey>,
+        seen_add_descriptors: &mut u64,
+        read: R,
+        mut write: W,
+    ) -> Result<()>
+    where
+        R: futures::io::AsyncRead + Unpin,
+        W: futures::io::AsyncWrite + Unpin,
+    {
+        let (mut write_tx, mut write_rx) = mpsc::unbounded::<RawRequest>();
+        let mut read_stream =
+            electrum_streaming_client::io::ReadStreamer::new(futures::io::BufReader::new(read));
+        let mut req_queue = ReqQueue::new();
+        let mut in_flight_sync = BTreeSet::<u32>::new();
+        state.start(&mut req_queue);
+
+        let read_fut = async move {
+            let apply_client_action =
+                |action: bdk_electrum_streaming::AsyncClientAction<KeychainId>,
+                 state: &mut AsyncState<KeychainId>,
+                 req_queue: &mut ReqQueue,
+                 tracked_keychains: &mut BTreeSet<KeychainId>,
+                 seen_add_descriptors: &mut u64|
+                 -> bool {
+                    match action {
+                        bdk_electrum_streaming::ClientAction::Request(batch) => {
+                            state.user_request(req_queue, batch);
+                            true
+                        }
+                        bdk_electrum_streaming::ClientAction::AddDescriptor {
+                            keychain,
+                            descriptor,
+                            next_index,
+                            expected_spk_txids,
+                        } => {
+                            *seen_add_descriptors += 1;
+                            tracked_keychains.insert(keychain);
+                            state.insert_descriptor(
+                                req_queue,
+                                keychain,
+                                *descriptor,
+                                next_index,
+                                expected_spk_txids,
+                            );
+                            true
+                        }
+                        bdk_electrum_streaming::ClientAction::Stop => {
+                            tracing::info!("Client sent stop signal");
+                            false
+                        }
+                    }
+                };
+
+            loop {
+                // Drain queued client actions first so newly tracked keychains join
+                // `in_flight_sync` before checking whether initial sync has settled.
+                let mut stopped = false;
+                while let Ok(action) = client_recv.try_recv() {
+                    if !apply_client_action(
+                        action,
+                        state,
+                        &mut req_queue,
+                        tracked_keychains,
+                        seen_add_descriptors,
+                    ) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+
+                while let Some(req) = req_queue.pop_front() {
+                    if is_sync_method(&req.method) {
+                        in_flight_sync.insert(req.id);
+                    }
+                    write_tx.feed(req).await?;
+                }
+                write_tx.flush().await?;
+
+                if in_flight_sync.is_empty() {
+                    Self::mark_newly_synced(tracked_keychains, synced_keys, sync_sender)?;
+                }
+
+                select! {
+                    opt = read_stream.next().fuse() => {
+                        let raw = match opt {
+                            Some(r) => r?,
+                            None => break,
+                        };
+                        match &raw {
+                            RawNotificationOrResponse::Notification(raw_notification) => {
+                                tracing::trace!(
+                                    method = &*raw_notification.method,
+                                    params = raw_notification.params.to_string(),
+                                    "Read raw notification",
+                                );
+                            }
+                            RawNotificationOrResponse::Response(raw_response) => {
+                                in_flight_sync.remove(&raw_response.id);
+                                tracing::trace!(
+                                    id = raw_response.id,
+                                    is_ok = raw_response.result.is_ok(),
+                                    "Read raw response",
+                                );
+                            }
+                        }
+                        if let Some(update) = state.poll(&mut req_queue, raw)? {
+                            sync_sender
+                                .unbounded_send(SyncEvent::Update(update))
+                                .map_err(|err| anyhow!(err.to_string()))?;
+                        }
+                    }
+                    opt = client_recv.next().fuse() => {
+                        let action = match opt {
+                            Some(action) => action,
+                            None => break,
+                        };
+                        if !apply_client_action(
+                            action,
+                            state,
+                            &mut req_queue,
+                            tracked_keychains,
+                            seen_add_descriptors,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            tracing::debug!("Finished read future");
+            write_tx.close_channel();
+            anyhow::Ok(())
+        }
+        .inspect_err(|e| tracing::error!(err = e.to_string(), "Finished read future with error"))
+        .inspect_ok(|_| tracing::debug!("Finished read future cleanly"));
+
+        let write_fut = async move {
+            while let Some(req) = write_rx.next().await {
+                tracing::debug!(
+                    method = &*req.method,
+                    id = req.id,
+                    params = ?req.params,
+                    "Writing",
+                );
+                electrum_streaming_client::io::async_write(&mut write, req).await?;
+            }
+            anyhow::Ok(())
+        }
+        .inspect_err(|e| tracing::error!(err = e.to_string(), "Finished write future with error"))
+        .inspect_ok(|_| tracing::debug!("Finished write future cleanly"));
+
+        pin_mut!(read_fut);
+        pin_mut!(write_fut);
+
+        select! {
+            result = read_fut => result?,
+            result = write_fut => result?,
+        }
+        Ok(())
     }
 }
 
@@ -1088,7 +1363,7 @@ mod test {
         ));
         let run_wallet = wallet.clone();
         std::thread::spawn(move || {
-            handler.run(run_wallet, |_, _| {});
+            handler.run(run_wallet, |_, _, _| {});
         });
 
         let key_a = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
@@ -1149,5 +1424,291 @@ mod test {
             let guard = server_state.0.lock().unwrap();
             assert!(!guard.conns[2].contains(&hash_a));
         }
+    }
+
+    #[test]
+    fn initial_sync_reports_synced_only_after_crawl_finishes() {
+        use bdk_chain::bitcoin::{
+            absolute::LockTime, consensus, constants::genesis_block, params::Params,
+            transaction::Version, Amount, Network, OutPoint, ScriptBuf, Sequence, TxIn, TxOut,
+            Txid, Witness,
+        };
+        use bdk_electrum_streaming::electrum_streaming_client::{response, ElectrumScriptStatus};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Condvar, Mutex};
+
+        let network = Network::Signet;
+        let genesis = genesis_block(Params::new(network));
+        let header_hex = consensus::encode::serialize_hex(&genesis.header);
+
+        let key = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let spk_0 = crate::bitcoin::peek_spk(
+            key,
+            BitcoinBip32Path {
+                account_keychain: BitcoinAccountKeychain::external(),
+                index: NormalIndex::new(0).unwrap(),
+            },
+        );
+        let spk_1 = crate::bitcoin::peek_spk(
+            key,
+            BitcoinBip32Path {
+                account_keychain: BitcoinAccountKeychain::external(),
+                index: NormalIndex::new(1).unwrap(),
+            },
+        );
+        let hash_0 = ElectrumScriptHash::new(&spk_0).to_string();
+        let hash_1 = ElectrumScriptHash::new(&spk_1).to_string();
+
+        let tx_prev = bitcoin::Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: ScriptBuf::new(),
+                },
+                TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: ScriptBuf::new(),
+                },
+            ],
+        };
+        let tx_prev_id = tx_prev.compute_txid();
+        let tx_prev_hex = consensus::encode::serialize_hex(&tx_prev);
+
+        let make_tx = |spk: ScriptBuf, sat: u64, prev_vout: u32| bitcoin::Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: tx_prev_id,
+                    vout: prev_vout,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(sat),
+                script_pubkey: spk,
+            }],
+        };
+
+        let tx_history = make_tx(spk_0, 50_000, 0);
+        let tx_history_id = tx_history.compute_txid();
+        let tx_history_hex = consensus::encode::serialize_hex(&tx_history);
+        let status_history =
+            ElectrumScriptStatus::from_history(&[response::Tx::Mempool(response::MempoolTx {
+                txid: tx_history_id,
+                fee: Amount::from_sat(1000),
+                confirmed_inputs: true,
+            })])
+            .unwrap()
+            .to_string();
+
+        let tx_live = make_tx(spk_1, 75_000, 1);
+        let tx_live_id = tx_live.compute_txid();
+        let tx_live_hex = consensus::encode::serialize_hex(&tx_live);
+        let status_live =
+            ElectrumScriptStatus::from_history(&[response::Tx::Mempool(response::MempoolTx {
+                txid: tx_live_id,
+                fee: Amount::from_sat(1000),
+                confirmed_inputs: true,
+            })])
+            .unwrap()
+            .to_string();
+
+        let live_writer: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::new(Mutex::new(None));
+        let live_active = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_writer = live_writer.clone();
+        let srv_live = live_active.clone();
+        let srv_header = header_hex.clone();
+        let srv_hash_0 = hash_0.clone();
+        let srv_hash_1 = hash_1.clone();
+        let srv_status_0 = status_history.clone();
+        let srv_status_1 = status_live.clone();
+        let srv_tx_prev_id = tx_prev_id.to_string();
+        let srv_tx_prev_hex = tx_prev_hex.clone();
+        let srv_tx_0_id = tx_history_id.to_string();
+        let srv_tx_0_hex = tx_history_hex.clone();
+        let srv_tx_1_id = tx_live_id.to_string();
+        let srv_tx_1_hex = tx_live_hex.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let writer = stream.try_clone().unwrap();
+                *srv_writer.lock().unwrap() = Some(writer.try_clone().unwrap());
+                let mut writer = writer;
+                let reader = BufReader::new(stream);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        break;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(0));
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let param0 = req
+                        .get("params")
+                        .and_then(|p| p.get(0))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let result = match method {
+                        "blockchain.block.header" => serde_json::json!(srv_header),
+                        "blockchain.headers.subscribe" => {
+                            serde_json::json!({ "height": 0, "hex": srv_header })
+                        }
+                        "blockchain.scripthash.subscribe" => {
+                            if param0 == srv_hash_0 {
+                                serde_json::json!(srv_status_0)
+                            } else if param0 == srv_hash_1 && srv_live.load(Ordering::SeqCst) {
+                                serde_json::json!(srv_status_1)
+                            } else {
+                                serde_json::Value::Null
+                            }
+                        }
+                        "blockchain.scripthash.get_history" => {
+                            if param0 == srv_hash_0 {
+                                serde_json::json!([{
+                                    "tx_hash": srv_tx_0_id,
+                                    "height": 0,
+                                    "fee": 1000,
+                                }])
+                            } else if param0 == srv_hash_1 && srv_live.load(Ordering::SeqCst) {
+                                serde_json::json!([{
+                                    "tx_hash": srv_tx_1_id,
+                                    "height": 0,
+                                    "fee": 1000,
+                                }])
+                            } else {
+                                serde_json::json!([])
+                            }
+                        }
+                        "blockchain.transaction.get" => {
+                            if param0 == srv_tx_prev_id {
+                                serde_json::json!(srv_tx_prev_hex)
+                            } else if param0 == srv_tx_0_id {
+                                serde_json::json!(srv_tx_0_hex)
+                            } else if param0 == srv_tx_1_id {
+                                serde_json::json!(srv_tx_1_hex)
+                            } else {
+                                serde_json::Value::Null
+                            }
+                        }
+                        _ => serde_json::Value::Null,
+                    };
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    });
+                    if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        type Emission = (Vec<Txid>, bool);
+        let emissions = Arc::new((Mutex::new(Vec::<Emission>::new()), Condvar::new()));
+        let wait_emissions = |pred: &dyn Fn(&[Emission]) -> bool| {
+            let (lock, cv) = &*emissions;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut guard = lock.lock().unwrap();
+            while !pred(&guard) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for wallet emissions, saw {:?}",
+                    *guard
+                );
+                let (g, _) = cv.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+        };
+
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let trusted = {
+            let mut conn = db.lock().unwrap();
+            Persisted::<TrustedCertificates>::new(&mut *conn, network).unwrap()
+        };
+        let (client, handler) = ChainClient::new(
+            genesis.block_hash(),
+            ElectrumConfig {
+                enabled: ElectrumEnabled::PrimaryOnly,
+                primary: format!("tcp://{addr}"),
+                backup: String::new(),
+            },
+            trusted,
+            db.clone(),
+        );
+        let wallet = Arc::new(Mutex::new(
+            CoordSuperWallet::load_or_init(db, network, client).unwrap(),
+        ));
+        let run_wallet = wallet.clone();
+        let cb_emissions = emissions.clone();
+        std::thread::spawn(move || {
+            handler.run(run_wallet, move |emitted_key, txs, synced| {
+                if emitted_key == key {
+                    let ids = txs.into_iter().map(|tx| tx.txid).collect::<Vec<_>>();
+                    let (lock, cv) = &*cb_emissions;
+                    lock.lock().unwrap().push((ids, synced));
+                    cv.notify_all();
+                }
+            });
+        });
+
+        // Start monitoring the restored wallet.
+        wallet.lock().unwrap().list_transactions(key);
+        assert!(!wallet.lock().unwrap().is_synced(key));
+
+        // Initial crawl delivers the pre-existing mempool transaction unsynced,
+        // then reports synced once the crawl completes.
+        wait_emissions(&|es| {
+            es.iter()
+                .any(|(ids, synced)| *synced && ids.contains(&tx_history_id))
+        });
+        {
+            let guard = emissions.0.lock().unwrap();
+            assert!(
+                guard
+                    .iter()
+                    .any(|(ids, synced)| !*synced && ids.contains(&tx_history_id)),
+                "pre-existing tx during initial crawl must arrive with synced=false, saw {:?}",
+                *guard
+            );
+            assert!(wallet.lock().unwrap().is_synced(key));
+        }
+
+        // A live payment arriving after initial sync reports synced=true.
+        live_active.store(true, Ordering::SeqCst);
+        {
+            let mut guard = live_writer.lock().unwrap();
+            let writer = guard.as_mut().expect("server connection must exist");
+            let note = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "blockchain.scripthash.subscribe",
+                "params": [hash_1, status_live],
+            });
+            writeln!(writer, "{note}").unwrap();
+            writer.flush().unwrap();
+        }
+        wait_emissions(&|es| {
+            es.iter()
+                .any(|(ids, synced)| *synced && ids.contains(&tx_live_id))
+        });
+
+        // Stopping monitoring resets the synced flag.
+        wallet.lock().unwrap().stop_monitoring(key);
+        assert!(!wallet.lock().unwrap().is_synced(key));
     }
 }

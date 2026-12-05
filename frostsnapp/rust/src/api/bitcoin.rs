@@ -429,8 +429,8 @@ pub struct _ConfirmationTime {
     pub time: u64,
 }
 
-impl From<Vec<WalletTransaction>> for TxState {
-    fn from(txs: Vec<WalletTransaction>) -> Self {
+impl TxState {
+    pub(crate) fn from_txs(txs: Vec<WalletTransaction>, synced: bool) -> Self {
         let txs = txs
             .into_iter()
             .map(From::from)
@@ -468,6 +468,7 @@ impl From<Vec<WalletTransaction>> for TxState {
             balance,
             untrusted_pending_balance,
             txs,
+            synced,
         }
     }
 }

@@ -298,7 +298,11 @@ impl SuperWallet {
     fn push_tx_state(&self, inner: &mut CoordSuperWallet, master_appkey: MasterAppkey) {
         let wallet_streams = self.wallet_streams.lock().unwrap();
         if let Some(stream) = wallet_streams.get(&master_appkey) {
-            if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
+            let txs = inner.list_transactions(master_appkey);
+            if let Err(err) = stream.add(super::super_wallet::TxState::from_txs(
+                txs,
+                inner.is_synced(master_appkey),
+            )) {
                 tracing::error!(err = err.to_string(), "failed to push label change");
             }
         }

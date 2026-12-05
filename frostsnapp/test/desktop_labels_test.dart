@@ -93,6 +93,7 @@ FakeHomeWallet labelsWallet({bool backupsUnfinished = false}) => FakeHomeWallet(
     ],
     balance: btc,
     untrustedPendingBalance: 0,
+    synced: true,
   ),
 );
 
@@ -242,7 +243,12 @@ void main() {
     const file = '{"type":"addr","ref":"bc1q","label":"Rent"}\n';
     final spending = FakeHomeWallet(
       'Spending',
-      txState: TxState(txs: const [], balance: 0, untrustedPendingBalance: 0),
+      txState: TxState(
+        txs: const [],
+        balance: 0,
+        untrustedPendingBalance: 0,
+        synced: true,
+      ),
     );
 
     testWidgets('exports the selected wallet\'s labels', (tester) async {
@@ -468,7 +474,12 @@ void main() {
         ..sharing = Completer();
       final spending = FakeHomeWallet(
         'Spending',
-        txState: TxState(txs: const [], balance: 0, untrustedPendingBalance: 0),
+        txState: TxState(
+          txs: const [],
+          balance: 0,
+          untrustedPendingBalance: 0,
+          synced: true,
+        ),
       );
       await pumpWallet(tester, wallet, others: [spending]);
       await press(tester, LogicalKeyboardKey.digit3);

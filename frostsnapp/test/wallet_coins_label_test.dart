@@ -80,7 +80,12 @@ class _FakeSuperWallet extends _Stub implements SuperWallet {
       own[coin] = label.trim();
     }
     txStates.add(
-      const TxState(txs: [], balance: 0, untrustedPendingBalance: 0),
+      const TxState(
+        txs: [],
+        balance: 0,
+        untrustedPendingBalance: 0,
+        synced: true,
+      ),
     );
   }
 }
@@ -234,7 +239,12 @@ void main() {
     final wallet = await _openCoinsPage(tester, [fakeCoin('a')]);
     wallet.own['a'] = 'Acme payroll';
     wallet.txStates.add(
-      const TxState(txs: [], balance: 0, untrustedPendingBalance: 0),
+      const TxState(
+        txs: [],
+        balance: 0,
+        untrustedPendingBalance: 0,
+        synced: true,
+      ),
     );
     await tester.pumpAndSettle();
 

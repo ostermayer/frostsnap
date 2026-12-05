@@ -38,6 +38,8 @@ pub struct TxState {
     pub txs: Vec<Transaction>,
     pub balance: i64,
     pub untrusted_pending_balance: i64,
+    /// Whether this wallet has finished its initial chain sync since monitoring began.
+    pub synced: bool,
 }
 
 #[frb(external)]
@@ -89,7 +91,8 @@ impl SuperWallet {
         stream: StreamSink<TxState>,
     ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let state: TxState = inner.list_transactions(master_appkey).into();
+        let txs = inner.list_transactions(master_appkey);
+        let state = TxState::from_txs(txs, inner.is_synced(master_appkey));
         if stream.add(state).is_ok() {
             self.wallet_streams
                 .lock()
@@ -115,8 +118,9 @@ impl SuperWallet {
 
     #[frb(sync)]
     pub fn tx_state(&self, master_appkey: MasterAppkey) -> TxState {
-        let txs = self.inner.lock().unwrap().list_transactions(master_appkey);
-        txs.into()
+        let mut inner = self.inner.lock().unwrap();
+        let txs = inner.list_transactions(master_appkey);
+        TxState::from_txs(txs, inner.is_synced(master_appkey))
     }
 
     pub fn reconnect(&self) {
@@ -258,7 +262,9 @@ impl SuperWallet {
         if !already_shared || !receive {
             let wallet_streams = self.wallet_streams.lock().unwrap();
             if let Some(stream) = wallet_streams.get(&master_appkey) {
-                if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
+                let txs = inner.list_transactions(master_appkey);
+                if let Err(err) = stream.add(TxState::from_txs(txs, inner.is_synced(master_appkey)))
+                {
                     tracing::error!(
                         err = err.to_string(),
                         "failed to push shared-address change"
@@ -336,7 +342,9 @@ impl SuperWallet {
                 let wallet_streams = self.wallet_streams.lock().unwrap();
                 if let Some(stream) = wallet_streams.get(&master_appkey) {
                     let txs = inner.list_transactions(master_appkey);
-                    stream.add(txs.into()).unwrap();
+                    stream
+                        .add(TxState::from_txs(txs, inner.is_synced(master_appkey)))
+                        .unwrap();
                 }
                 Ok(())
             }

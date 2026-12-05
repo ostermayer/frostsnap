@@ -66,6 +66,9 @@ pub struct CoordSuperWallet {
     /// Keys currently watched on `chain_client`. Dropping a key removes its
     /// script subscriptions and lets an idle network disconnect.
     pub(super) monitored_keys: BTreeSet<MasterAppkey>,
+    /// Monitored keys that have finished their initial chain sync. Cleared only
+    /// when monitoring stops, so reconnects stay marked synced.
+    pub(super) synced_keys: BTreeSet<MasterAppkey>,
     pub(super) chain_client: ChainClient,
     pub network: bitcoin::Network,
     pub(super) db: Arc<Mutex<rusqlite::Connection>>,
@@ -122,6 +125,7 @@ impl CoordSuperWallet {
             pending_deletions,
             handed_out_change,
             monitored_keys: BTreeSet::new(),
+            synced_keys: BTreeSet::new(),
             chain_client,
             db,
             network,
@@ -305,9 +309,27 @@ impl CoordSuperWallet {
         self.monitored_keys.contains(&master_appkey)
     }
 
+    /// Whether `master_appkey` has completed its initial sync since monitoring began.
+    pub fn is_synced(&self, master_appkey: MasterAppkey) -> bool {
+        self.synced_keys.contains(&master_appkey)
+    }
+
+    /// Record keys that completed their initial chain sync, returning whichever
+    /// are still monitored and newly synced.
+    pub(super) fn mark_synced(&mut self, keys: BTreeSet<MasterAppkey>) -> Vec<MasterAppkey> {
+        let mut newly_synced = Vec::new();
+        for key in keys {
+            if self.monitored_keys.contains(&key) && self.synced_keys.insert(key) {
+                newly_synced.push(key);
+            }
+        }
+        newly_synced
+    }
+
     /// Stop monitoring `master_appkey` on the chain source and rebuild tracked
     /// keychains from whichever monitored wallets remain.
     pub fn stop_monitoring(&mut self, master_appkey: MasterAppkey) {
+        self.synced_keys.remove(&master_appkey);
         if !self.monitored_keys.remove(&master_appkey) {
             return;
         }

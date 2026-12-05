@@ -825,6 +825,7 @@ void main() {
           txs: [_FakeReceivedTx()],
           balance: 0,
           untrustedPendingBalance: 0,
+          synced: true,
         ),
       ),
     );

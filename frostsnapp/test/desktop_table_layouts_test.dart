@@ -24,6 +24,7 @@ TxState history(String prefix) => TxState(
   ],
   balance: 6000,
   untrustedPendingBalance: 0,
+  synced: true,
 );
 
 final savings = FakeHomeWallet(

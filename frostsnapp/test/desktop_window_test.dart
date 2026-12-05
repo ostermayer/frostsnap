@@ -96,6 +96,7 @@ FakeHomeWallet busiestWallet({
     ],
     balance: 99 * btc + 99999999,
     untrustedPendingBalance: 1 * btc + 23456789,
+    synced: true,
   ),
 );
 
@@ -110,7 +111,12 @@ Future<void> pumpHome(
   addTearDown(tester.view.reset);
   // A fresh app each time: a dialog left open would swallow the keys.
   await tester.pumpWidget(const SizedBox());
-  final quiet = TxState(txs: const [], balance: 0, untrustedPendingBalance: 0);
+  final quiet = TxState(
+    txs: const [],
+    balance: 0,
+    untrustedPendingBalance: 0,
+    synced: true,
+  );
   await tester.pumpWidget(
     fakeHome([
       wallet ?? busiestWallet(),

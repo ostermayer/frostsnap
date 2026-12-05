@@ -54,6 +54,7 @@ Future<void> pumpHome(
             ],
             balance: 80000,
             untrustedPendingBalance: 150000,
+            synced: true,
           ),
         ),
         FakeHomeWallet(
@@ -62,6 +63,7 @@ Future<void> pumpHome(
             txs: [],
             balance: 0,
             untrustedPendingBalance: 0,
+            synced: true,
           ),
         ),
       ],

@@ -20,8 +20,8 @@ final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 final linux = TargetPlatformVariant.only(TargetPlatform.linux);
 final windows = TargetPlatformVariant.only(TargetPlatform.windows);
 
-TxState state(List<FakeTx> txs) =>
-    TxState(txs: txs, balance: 0, untrustedPendingBalance: 0);
+TxState state(List<FakeTx> txs, {bool synced = true}) =>
+    TxState(txs: txs, balance: 0, untrustedPendingBalance: 0, synced: synced);
 
 void main() {
   setUpAll(initRustLibForTests);
@@ -448,6 +448,233 @@ void main() {
           await tester.pump(Duration.zero);
         }
         expect(shown, ['Restored received a payment.']);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'a restored wallet stays quiet through initial sync, including mempool and recent history',
+      (tester) async {
+        var now = DateTime.utc(2026, 1, 4, 12);
+        final realClock = PaymentNotifier.clock;
+        PaymentNotifier.clock = () => now;
+        addTearDown(() => PaymentNotifier.clock = realClock);
+
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final first = FakeHomeWallet('Savings', txState: state([]));
+        final restored = FakeHomeWallet(
+          'Restored',
+          txState: state([], synced: false),
+        );
+        final keys = StreamController<KeyState>.broadcast();
+        addTearDown(keys.close);
+        await tester.pumpWidget(
+          fakeHome(
+            [first, restored],
+            theme: appTheme(darkColorScheme()),
+            keyStream: keys.stream,
+            notifications: true,
+          ),
+        );
+        keys.add(KeyState(keys: [first.frostKey], restoring: const []));
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+
+        keys.add(
+          KeyState(
+            keys: [first.frostKey, restored.frostKey],
+            restoring: const [],
+          ),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+
+        final justNow = now.millisecondsSinceEpoch ~/ 1000;
+        final tenMinsAgo =
+            now.subtract(const Duration(minutes: 10)).millisecondsSinceEpoch ~/
+            1000;
+        final thirtyMinsAgo =
+            now.subtract(const Duration(minutes: 30)).millisecondsSinceEpoch ~/
+            1000;
+        final oneDayAgo =
+            now.subtract(const Duration(days: 1)).millisecondsSinceEpoch ~/
+            1000;
+
+        // Pre-existing mempool, 1-conf, recent, and unanchored history arriving
+        // before initial sync finishes must all stay quiet.
+        restored.push(
+          state([
+            FakeTx(
+              'mempool-old',
+              delta: 5000,
+              confirmations: 0,
+              seconds: justNow,
+            ),
+            FakeTx(
+              'one-conf-old',
+              delta: 5000,
+              confirmations: 1,
+              seconds: tenMinsAgo,
+            ),
+            FakeTx(
+              'recent-old',
+              delta: 5000,
+              confirmations: 3,
+              seconds: thirtyMinsAgo,
+            ),
+            FakeTx(
+              'unanchored-old',
+              delta: 5000,
+              confirmations: 0,
+              seconds: null,
+            ),
+          ], synced: false),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+
+        // Completing initial sync establishes the baseline without notifying.
+        restored.push(
+          state([
+            FakeTx(
+              'mempool-old',
+              delta: 5000,
+              confirmations: 0,
+              seconds: justNow,
+            ),
+            FakeTx(
+              'one-conf-old',
+              delta: 5000,
+              confirmations: 1,
+              seconds: tenMinsAgo,
+            ),
+            FakeTx(
+              'recent-old',
+              delta: 5000,
+              confirmations: 3,
+              seconds: thirtyMinsAgo,
+            ),
+            FakeTx(
+              'unanchored-old',
+              delta: 5000,
+              confirmations: 144,
+              seconds: oneDayAgo,
+            ),
+          ], synced: true),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+
+        // A genuinely new payment arriving after sync completes still notifies.
+        restored.push(
+          state([
+            FakeTx(
+              'live-payment',
+              delta: 9000,
+              confirmations: 0,
+              seconds: justNow,
+            ),
+            FakeTx(
+              'mempool-old',
+              delta: 5000,
+              confirmations: 0,
+              seconds: justNow,
+            ),
+            FakeTx(
+              'one-conf-old',
+              delta: 5000,
+              confirmations: 1,
+              seconds: tenMinsAgo,
+            ),
+            FakeTx(
+              'recent-old',
+              delta: 5000,
+              confirmations: 3,
+              seconds: thirtyMinsAgo,
+            ),
+            FakeTx(
+              'unanchored-old',
+              delta: 5000,
+              confirmations: 144,
+              seconds: oneDayAgo,
+            ),
+          ], synced: true),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, ['Restored received a payment.']);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'an unanchored confirmed transaction waits for its block time before settling',
+      (tester) async {
+        var now = DateTime.utc(2026, 1, 4, 12);
+        final realClock = PaymentNotifier.clock;
+        PaymentNotifier.clock = () => now;
+        addTearDown(() => PaymentNotifier.clock = realClock);
+
+        final (wallet, _) = await pumpHome(tester, notifications: true);
+        final oneDayAgo =
+            now.subtract(const Duration(days: 1)).millisecondsSinceEpoch ~/
+            1000;
+        final justNow = now.millisecondsSinceEpoch ~/ 1000;
+
+        // Arrives before ConfirmationJob supplies a block anchor: timestamp is null.
+        wallet.push(
+          state([
+            FakeTx(
+              'old-unanchored',
+              delta: 5000,
+              confirmations: 0,
+              seconds: null,
+            ),
+            FakeTx(
+              'fresh-unanchored',
+              delta: 7000,
+              confirmations: 0,
+              seconds: null,
+            ),
+            FakeTx('old', delta: 1000),
+          ]),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+
+        // Once anchored, old history stays quiet while a recent payment notifies.
+        wallet.push(
+          state([
+            FakeTx(
+              'old-unanchored',
+              delta: 5000,
+              confirmations: 144,
+              seconds: oneDayAgo,
+            ),
+            FakeTx(
+              'fresh-unanchored',
+              delta: 7000,
+              confirmations: 1,
+              seconds: justNow,
+            ),
+            FakeTx('old', delta: 1000),
+          ]),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, ['Savings received a payment.']);
       },
       variant: macOS,
     );

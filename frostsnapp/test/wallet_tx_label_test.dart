@@ -516,7 +516,12 @@ void main() {
       masterAppkey: MasterAppkey(field0: U8Array65(Uint8List(65))),
     );
     final txStates = BehaviorSubject.seeded(
-      TxState(txs: [seen, received], balance: 0, untrustedPendingBalance: 0),
+      TxState(
+        txs: [seen, received],
+        balance: 0,
+        untrustedPendingBalance: 0,
+        synced: true,
+      ),
     );
     addTearDown(txStates.close);
     final settings = _FakeSettings();

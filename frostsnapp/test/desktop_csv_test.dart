@@ -96,6 +96,7 @@ void main() {
           ],
           balance: 1200,
           untrustedPendingBalance: 0,
+          synced: true,
         ),
         (tx) => switch (tx.txid) {
           'c' => 'Rent, "May"\nand June',
@@ -171,6 +172,7 @@ void main() {
               txs: [],
               balance: 0,
               untrustedPendingBalance: 0,
+              synced: true,
             ),
             coins: [
               Coin(
@@ -236,7 +238,12 @@ void main() {
       addTearDown(() => dir.deleteSync(recursive: true));
       final picker = _Picker('${dir.path}/out.csv');
       FilePicker.platform = picker;
-      const quiet = TxState(txs: [], balance: 0, untrustedPendingBalance: 0);
+      const quiet = TxState(
+        txs: [],
+        balance: 0,
+        untrustedPendingBalance: 0,
+        synced: true,
+      );
       await tester.pumpWidget(
         home.fakeHome([
           home.FakeHomeWallet('Savings', txState: quiet),
@@ -292,6 +299,7 @@ void main() {
                 txs: [],
                 balance: 0,
                 untrustedPendingBalance: 0,
+                synced: true,
               ),
               deriveReceiveInfo: true,
               receiveRows: const [
@@ -362,7 +370,12 @@ void main() {
       addTearDown(() => dir.deleteSync(recursive: true));
       final switchedPath = '${dir.path}/switched.csv';
       final returnedPath = '${dir.path}/returned.csv';
-      const quiet = TxState(txs: [], balance: 0, untrustedPendingBalance: 0);
+      const quiet = TxState(
+        txs: [],
+        balance: 0,
+        untrustedPendingBalance: 0,
+        synced: true,
+      );
       await tester.pumpWidget(
         home.fakeHome([
           home.FakeHomeWallet('Savings', txState: quiet),
@@ -452,6 +465,7 @@ void main() {
               txs: [],
               balance: 0,
               untrustedPendingBalance: 0,
+              synced: true,
             ),
             coins: [
               Coin(

@@ -33,6 +33,7 @@ final wallet = FakeHomeWallet(
     txs: [FakeTx('a', delta: 1000)],
     balance: 1000,
     untrustedPendingBalance: 0,
+    synced: true,
   ),
 );
 
