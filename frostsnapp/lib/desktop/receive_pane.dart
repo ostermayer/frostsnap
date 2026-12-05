@@ -118,6 +118,21 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Subscribe on mount so pushing another route over the pane notifies this
+    // state. A check waiting for a device holds the coordinator protocol open
+    // without a modal route of its own, so another dialog would collide with
+    // the protocol or cancel the coordinator behind this pane's back.
+    final isCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    final check = _check;
+    if (!isCurrent && check != null && !check.isPromptShowing) {
+      check.cancel();
+      _check = null;
+    }
+  }
+
+  @override
   void dispose() {
     // The pane goes without Cancel when the user picks another wallet, or
     // the wallet is deleted, and the task goes with it.
@@ -224,6 +239,8 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
   });
 
   void _startCheck(AddressInfo address) {
+    // Another modal route can open while a hand-out or clipboard write runs.
+    if (ModalRoute.of(context)?.isCurrent == false) return;
     late final DeviceAddressCheck check;
     check = DeviceAddressCheck(
       context,

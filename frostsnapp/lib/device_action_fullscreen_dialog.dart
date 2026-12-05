@@ -126,6 +126,9 @@ class FullscreenActionDialogController<T> extends ChangeNotifier {
   bool get shouldShow =>
       _enabled && _actionNeeded.any(_connectedDevices.contains);
 
+  /// Whether this controller currently holds a prompt route on screen.
+  bool get isShowing => _isShowing;
+
   void _reconcile() {
     if (_isDisposed) return;
     if (shouldShow && !_isShowing) _show();

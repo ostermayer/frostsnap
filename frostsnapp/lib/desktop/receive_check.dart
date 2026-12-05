@@ -60,6 +60,9 @@ class DeviceAddressCheck {
         .listen((_) {});
   }
 
+  /// Whether the device prompt route is open on screen.
+  bool get isPromptShowing => _prompt.isShowing;
+
   /// Stops the check, as when the pane closes under it or the user skips it.
   void cancel() => _end();
 

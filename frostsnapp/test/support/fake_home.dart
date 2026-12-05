@@ -486,9 +486,7 @@ class _FakeCoordinator implements Coordinator {
   );
 
   @override
-  Stream<DeviceListUpdate> subDeviceEvents() => Stream.value(
-    DeviceListUpdate(changes: const [], state: deviceListState()),
-  );
+  Stream<DeviceListUpdate> subDeviceEvents() => _deviceEvents.stream;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -566,6 +564,24 @@ final plugged = ConnectedDevice(
   genuine: const GenuineStatus.unverified(firmwareSupportsCheck: true),
 );
 
+final _deviceEvents = StreamController<DeviceListUpdate>.broadcast(sync: true);
+var _deviceStateId = 0;
+
+/// Plugs or unplugs the fake device and notifies every active device prompt.
+void setFakeDevicePlugged(FakeHomeWallet wallet, bool isPlugged) {
+  wallet.devicePlugged = isPlugged;
+  _deviceEvents.add(
+    DeviceListUpdate(
+      changes: const [],
+      state: DeviceListState(
+        devices: [if (isPlugged) plugged],
+        unlisted: const [],
+        stateId: ++_deviceStateId,
+      ),
+    ),
+  );
+}
+
 /// An outpoint the app keys by its `txid:vout` text, which is all it reads.
 class FakeOutPoint implements OutPoint {
   final String key;
@@ -628,6 +644,11 @@ Widget fakeHome(
   Stream<DisplaySettings>? displaySettings,
 }) {
   coord = _FakeCoordinator(wallets);
+  // GlobalStreams subscribes once per test file. Running that subscription in
+  // the root zone keeps it alive after the first test's FakeAsync zone ends,
+  // so later tests in the same file can plug and unplug devices.
+  Zone.root.run(() => GlobalStreams.deviceListSubject);
+  setFakeDevicePlugged(wallets.first, wallets.first.devicePlugged);
   final settings = _HomeSettings(wallets, displaySettings: displaySettings);
   final appCtx = AppCtx(settings: settings, psbtManager: _FakePsbtManager());
   final controller = WalletListController(
