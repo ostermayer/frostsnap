@@ -36,6 +36,7 @@ pub struct Settings {
     developer_settings_stream: Option<StreamSink<DeveloperSettings>>,
     display_settings_stream: Option<StreamSink<DisplaySettings>>,
     electrum_settings_stream: Option<StreamSink<ElectrumSettings>>,
+    notification_settings_stream: Option<StreamSink<DesktopNotificationSettings>>,
 }
 
 macro_rules! settings_impl {
@@ -129,6 +130,7 @@ impl Settings {
             developer_settings_stream: Default::default(),
             display_settings_stream: Default::default(),
             electrum_settings_stream: Default::default(),
+            notification_settings_stream: Default::default(),
             db,
         })
     }
@@ -152,6 +154,13 @@ impl Settings {
         emit_electrum_settings,
         sub_electrum_settings,
         ElectrumSettings
+    );
+
+    settings_impl!(
+        notification_settings_stream,
+        emit_notification_settings,
+        sub_notification_settings,
+        DesktopNotificationSettings
     );
 
     /// How the user left `table` for `wallet`, or `None` while it keeps the app's defaults.
@@ -288,9 +297,13 @@ impl Settings {
     }
 
     pub fn set_desktop_notifications(&mut self, value: bool) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        self.settings
-            .set_notification_setting(&mut db, NotificationSetting::Notify, value)
+        {
+            let mut db = self.db.lock().unwrap();
+            self.settings
+                .set_notification_setting(&mut db, NotificationSetting::Notify, value)?;
+        }
+        self.emit_notification_settings();
+        Ok(())
     }
 
     /// Whether those notifications say how much came in. Off by default.
@@ -300,9 +313,13 @@ impl Settings {
     }
 
     pub fn set_notification_amounts(&mut self, value: bool) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        self.settings
-            .set_notification_setting(&mut db, NotificationSetting::Amounts, value)
+        {
+            let mut db = self.db.lock().unwrap();
+            self.settings
+                .set_notification_setting(&mut db, NotificationSetting::Amounts, value)?;
+        }
+        self.emit_notification_settings();
+        Ok(())
     }
 
     pub fn check_and_set_electrum_server(
@@ -457,6 +474,20 @@ impl DisplaySettings {
         DisplaySettings {
             hide_balance: settings.hide_balance,
             appearance: settings.appearance,
+        }
+    }
+}
+
+pub struct DesktopNotificationSettings {
+    pub desktop_notifications: bool,
+    pub notification_amounts: bool,
+}
+
+impl DesktopNotificationSettings {
+    fn from_settings(settings: &RSettings) -> Self {
+        DesktopNotificationSettings {
+            desktop_notifications: settings.desktop_notifications,
+            notification_amounts: settings.notification_amounts,
         }
     }
 }

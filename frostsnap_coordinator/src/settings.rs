@@ -121,6 +121,11 @@ impl Settings {
 
     pub fn set_desktop_notifications(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
         self.mutate(Mutation::SetDesktopNotifications { value }, mutations);
+        // Clearing notifications clears amounts too, so turning notifications
+        // back on never shows amounts without a fresh choice.
+        if !value && self.notification_amounts {
+            self.mutate(Mutation::SetNotificationAmounts { value: false }, mutations);
+        }
     }
 
     pub fn set_notification_amounts(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
@@ -300,7 +305,7 @@ impl Persisted<Settings> {
         which: NotificationSetting,
         value: bool,
     ) -> anyhow::Result<()> {
-        let before = self.notification_setting(which);
+        let before = (self.desktop_notifications, self.notification_amounts);
         let saved = self.mutate2(conn, |settings, update| {
             match which {
                 NotificationSetting::Notify => settings.set_desktop_notifications(value, update),
@@ -310,10 +315,8 @@ impl Persisted<Settings> {
         });
         if saved.is_err() {
             let settings = self.MUTATE_NO_PERSIST();
-            match which {
-                NotificationSetting::Notify => settings.desktop_notifications = before,
-                NotificationSetting::Amounts => settings.notification_amounts = before,
-            }
+            settings.desktop_notifications = before.0;
+            settings.notification_amounts = before.1;
         }
         saved
     }
@@ -784,21 +787,36 @@ mod test {
     }
 
     #[test]
-    fn notifications_are_off_until_turned_on_and_stay_on() {
+    fn notifications_are_off_until_turned_on_and_clearing_them_clears_amounts() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
         assert!(!settings.desktop_notifications);
         assert!(!settings.notification_amounts);
+
         settings
-            .mutate2(&mut conn, |settings, update| {
-                settings.set_desktop_notifications(true, update);
-                settings.set_notification_amounts(true, update);
-                Ok(())
-            })
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, true)
+            .unwrap();
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Amounts, true)
             .unwrap();
         let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
         assert!(reloaded.desktop_notifications);
         assert!(reloaded.notification_amounts);
+
+        // Turning notifications off clears amounts too, so turning them back on stays quiet about amounts.
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, false)
+            .unwrap();
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(!reloaded.desktop_notifications);
+        assert!(!reloaded.notification_amounts);
+
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, true)
+            .unwrap();
+        let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert!(reloaded.desktop_notifications);
+        assert!(!reloaded.notification_amounts);
     }
 
     #[test]
@@ -813,6 +831,23 @@ mod test {
                 .is_err());
             assert!(!settings.notification_setting(which));
         }
+
+        // A failed turn-off restores both notify and amounts in memory.
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, true)
+            .unwrap();
+        settings
+            .set_notification_setting(&mut conn, NotificationSetting::Amounts, true)
+            .unwrap();
+        conn.execute("DROP TABLE fs_app_global_settings", [])
+            .unwrap();
+        assert!(settings
+            .set_notification_setting(&mut conn, NotificationSetting::Notify, false)
+            .is_err());
+        assert!(settings.desktop_notifications);
+        assert!(settings.notification_amounts);
     }
 
     #[test]
@@ -820,12 +855,16 @@ mod test {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         Settings::migrate(&mut conn).unwrap();
         conn.execute(
-            "INSERT INTO fs_app_global_settings (key, value) VALUES ('desktop_notifications', 'True'), ('hide_balance', 'true')",
+            "INSERT INTO fs_app_global_settings (key, value) VALUES \
+             ('desktop_notifications', 'True'), \
+             ('notification_amounts', 'YES'), \
+             ('hide_balance', 'true')",
             [],
         )
         .unwrap();
         let settings = Settings::load(&mut conn, ()).unwrap();
         assert!(!settings.desktop_notifications);
+        assert!(!settings.notification_amounts);
         assert!(settings.hide_balance);
     }
 
