@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
 import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet.dart';
@@ -51,5 +52,8 @@ AppCommands homeCommands(
     importLabels: walletCtx == null
         ? null
         : () => importLabels(context, walletCtx: walletCtx),
+    // Read without depending: locking mustn't rebuild the commands, which
+    // read the wallet.
+    lock: WindowLock.maybeOf(context, listen: false)?.lock,
   );
 }

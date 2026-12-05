@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/app_menu.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
 
 /// What each app command does right now. A `null` command is unavailable,
 /// e.g. Send with no wallet selected.
@@ -18,6 +19,7 @@ class AppCommands {
   final VoidCallback? toggleHideBalance;
   final VoidCallback? exportLabels;
   final VoidCallback? importLabels;
+  final VoidCallback? lock;
 
   /// Whether the balance is hidden now, which names the toggle in the menu.
   final bool balanceHidden;
@@ -34,6 +36,7 @@ class AppCommands {
     this.toggleHideBalance,
     this.exportLabels,
     this.importLabels,
+    this.lock,
     this.balanceHidden = false,
   });
 
@@ -49,6 +52,7 @@ class AppCommands {
     ToggleHideBalanceIntent() => toggleHideBalance,
     ExportLabelsIntent() => exportLabels,
     ImportLabelsIntent() => importLabels,
+    LockIntent() => lock,
     _ => null,
   };
 }
@@ -100,10 +104,18 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
     if (!isDesktopLayout()) return child;
     final platform = defaultTargetPlatform;
     final route = ModalRoute.of(context);
-    bool canRun(Intent intent) => commands[intent] != null;
+    final lock = WindowLock.maybeOf(context);
+    // Nothing runs while locked, not even a menu click the OS delivers
+    // before the menus change.
+    bool canRun(Intent intent) =>
+        commands[intent] != null && !(lock?.locked ?? false);
+    // Lock covers the window rather than open a page, so it works over a
+    // dialog and while typing too.
+    bool anywhere(Intent intent) => intent is LockIntent;
     // Greyed out over a dialog or sheet, where a command would do nothing.
     bool canRunNow(Intent intent) =>
-        canRun(intent) && (route == null || route.isCurrent);
+        canRun(intent) &&
+        (anywhere(intent) || route == null || route.isCurrent);
 
     return Shortcuts(
       shortcuts: appShortcuts(platform),
@@ -116,7 +128,8 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
             intent.runtimeType: _CommandAction(
               run: commands[intent],
               enabled: () =>
-                  canRun(intent) && DesktopCommandScope._isIdle(route),
+                  canRun(intent) &&
+                  (anywhere(intent) || DesktopCommandScope._isIdle(route)),
               onRun: _runs.ran,
             ),
         },
@@ -124,6 +137,7 @@ class _DesktopCommandScopeState extends State<DesktopCommandScope> {
           platform: platform,
           balanceHidden: commands.balanceHidden,
           isEnabled: canRunNow,
+          onUnlock: lock != null && lock.locked ? lock.unlock : null,
           // Holds focus at start so the keys work before anything is
           // clicked, without becoming a tab stop of its own. It sits under
           // the menu bar, so F10 reaches the bar from it too.

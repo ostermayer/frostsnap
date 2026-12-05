@@ -37,6 +37,10 @@ class ToggleHideBalanceIntent extends Intent {
   const ToggleHideBalanceIntent();
 }
 
+class LockIntent extends Intent {
+  const LockIntent();
+}
+
 class ExportLabelsIntent extends Intent {
   const ExportLabelsIntent();
 }
@@ -56,8 +60,17 @@ const menuOnlyIntents = <Intent>[ExportLabelsIntent(), ImportLabelsIntent()];
 List<(Intent, SingleActivator)> appKeyBindings(TargetPlatform platform) {
   final isApple =
       platform == TargetPlatform.macOS || platform == TargetPlatform.iOS;
-  SingleActivator key(LogicalKeyboardKey trigger, {bool shift = false}) =>
-      SingleActivator(trigger, meta: isApple, control: !isApple, shift: shift);
+  SingleActivator key(
+    LogicalKeyboardKey trigger, {
+    bool shift = false,
+    bool repeats = true,
+  }) => SingleActivator(
+    trigger,
+    meta: isApple,
+    control: !isApple,
+    shift: shift,
+    includeRepeats: repeats,
+  );
 
   return [
     (const NewWalletIntent(), key(LogicalKeyboardKey.keyN)),
@@ -68,10 +81,14 @@ List<(Intent, SingleActivator)> appKeyBindings(TargetPlatform platform) {
     (const ShowTransactionsIntent(), key(LogicalKeyboardKey.digit1)),
     (const ShowCoinsIntent(), key(LogicalKeyboardKey.digit2)),
     (const ShowAddressesIntent(), key(LogicalKeyboardKey.digit3)),
+    // A toggle ignores key repeat, or holding its key would flip it back
+    // and forth.
     (
       const ToggleHideBalanceIntent(),
-      key(LogicalKeyboardKey.keyH, shift: true),
+      key(LogicalKeyboardKey.keyH, shift: true, repeats: false),
     ),
+    // The same key unlocks.
+    (const LockIntent(), key(LogicalKeyboardKey.keyL, repeats: false)),
   ];
 }
 

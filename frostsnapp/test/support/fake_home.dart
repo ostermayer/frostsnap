@@ -5,6 +5,7 @@ import 'package:confetti/confetti.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/settings.dart';
@@ -576,6 +577,7 @@ Widget fakeHome(
         child: MaterialApp(
           navigatorKey: rootNavKey,
           theme: theme,
+          builder: (context, app) => WindowLockScope(child: app!),
           home: HomeContext(
             scaffoldKey: GlobalKey(),
             walletListController: controller,

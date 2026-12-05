@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/preferences_window.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
+import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/preferences_server.dart';
 import 'package:frostsnap/logs.dart';
 import 'package:frostsnap/settings.dart';
@@ -183,6 +185,27 @@ class _PrivacyPreferences extends StatelessWidget {
             ),
           ],
         ),
+        if (WindowLock.maybeOf(context) case final lock?)
+          PreferenceGroup(
+            title: 'Lock',
+            children: [
+              ListTile(
+                leading: const Icon(Icons.lock_outline_rounded),
+                title: Text(
+                  'Lock the window '
+                  '(${shortcutLabel(shortcutFor(const LockIntent(), defaultTargetPlatform)!, defaultTargetPlatform)})',
+                ),
+                subtitle: const Text(
+                  'The lock covers every wallet until you unlock the window. '
+                  'It\'s a privacy screen, not encryption.',
+                ),
+                trailing: OutlinedButton(
+                  onPressed: lock.lock,
+                  child: const Text('Lock now'),
+                ),
+              ),
+            ],
+          ),
       ],
     );
   }

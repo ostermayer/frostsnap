@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/keyboard_menu_bar.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
 
 class AppMenuItem {
   final String label;
@@ -34,6 +36,7 @@ List<AppMenu> appMenus(
     // macOS keeps Settings in the application menu.
     if (platform != TargetPlatform.macOS)
       const AppMenuItem('Settings…', OpenSettingsIntent()),
+    const AppMenuItem('Lock', LockIntent()),
   ]),
   AppMenu('View', [
     const AppMenuItem('Transactions', ShowTransactionsIntent()),
@@ -58,6 +61,10 @@ class AppMenuBar extends StatelessWidget {
 
   /// Whether an intent can run now; a disabled item is greyed out.
   final bool Function(Intent intent) isEnabled;
+
+  /// Set while the window is locked, when the macOS menus offer only
+  /// Unlock.
+  final VoidCallback? onUnlock;
   final Widget child;
 
   const AppMenuBar({
@@ -65,6 +72,7 @@ class AppMenuBar extends StatelessWidget {
     required this.platform,
     required this.balanceHidden,
     required this.isEnabled,
+    this.onUnlock,
     required this.child,
   });
 
@@ -75,9 +83,24 @@ class AppMenuBar extends StatelessWidget {
     VoidCallback? onSelected(Intent intent) =>
         isEnabled(intent) ? () => Actions.maybeInvoke(context, intent) : null;
     final menus = appMenus(platform, balanceHidden: balanceHidden);
+    final unlock = onUnlock;
 
+    // A locked window swaps the menus, never the bar: macOS allows one
+    // PlatformMenuBar at a time, and a new one would start before the old
+    // one ends. Elsewhere this bar sits under the lock's cover, which shows
+    // a bar of its own.
     if (platform == TargetPlatform.macOS) {
-      return PlatformMenuBar(menus: _macMenus(menus, onSelected), child: child);
+      return PlatformMenuBar(
+        menus: unlock != null
+            ? lockedMacMenus(unlock)
+            : _macMenus(
+                menus,
+                onSelected,
+                () =>
+                    WindowLock.maybeOf(context, listen: false)?.locked ?? false,
+              ),
+        child: child,
+      );
     }
     return KeyboardMenuBar(
       menus: [
@@ -101,12 +124,15 @@ class AppMenuBar extends StatelessWidget {
   /// The standard Edit menu, which a native menu bar replaces. Each item
   /// asks whatever has focus — a text field — to do the edit, so it does
   /// the same as the key it shows.
-  PlatformMenu _editMenu() {
+  PlatformMenu _editMenu(bool Function() locked) {
     PlatformMenuItem edit(String label, SingleActivator key, Intent intent) =>
         PlatformMenuItem(
           label: label,
           shortcut: key,
           onSelected: () {
+            // A click the OS delivers just after locking, before this menu
+            // goes, mustn't copy from or edit the field under the cover.
+            if (locked()) return;
             final focused = FocusManager.instance.primaryFocus?.context;
             if (focused != null) Actions.maybeInvoke(focused, intent);
           },
@@ -163,10 +189,17 @@ class AppMenuBar extends StatelessWidget {
   List<PlatformMenuItem> _macMenus(
     List<AppMenu> menus,
     VoidCallback? Function(Intent) onSelected,
+    bool Function() locked,
   ) {
+    // The native menu acts on every repeat of a held key, which would flip a
+    // toggle back and forth, so a key that ignores repeats stays with the
+    // app's own shortcuts and the item shows no key.
     PlatformMenuItem item(String label, Intent intent) => PlatformMenuItem(
       label: label,
-      shortcut: shortcutFor(intent, platform),
+      shortcut: switch (shortcutFor(intent, platform)) {
+        final key? when key.includeRepeats => key,
+        _ => null,
+      },
       onSelected: onSelected(intent),
     );
     bool provided(PlatformProvidedMenuItemType type) =>
@@ -216,7 +249,7 @@ class AppMenuBar extends StatelessWidget {
             for (final entry in menu.items) item(entry.label, entry.intent),
           ],
         ),
-        if (index == 0) _editMenu(),
+        if (index == 0) _editMenu(locked),
       ],
       PlatformMenu(
         label: 'Window',
@@ -232,3 +265,46 @@ class AppMenuBar extends StatelessWidget {
     ];
   }
 }
+
+/// The macOS menus of a locked window: Unlock and nothing else of the app's,
+/// so no menu shows what's underneath. The application menu keeps Hide and
+/// Quit.
+List<PlatformMenuItem> lockedMacMenus(VoidCallback onUnlock) {
+  bool provided(PlatformProvidedMenuItemType type) =>
+      PlatformProvidedMenuItem.hasMenu(type);
+  return [
+    PlatformMenu(
+      label: 'Frostsnap',
+      menus: [
+        PlatformMenuItemGroup(
+          members: [
+            // No key on the item: the cover takes the key, and ignores the
+            // repeats of the press that locked, which the menu can't.
+            PlatformMenuItem(label: 'Unlock', onSelected: onUnlock),
+          ],
+        ),
+        PlatformMenuItemGroup(
+          members: [
+            for (final type in const [
+              PlatformProvidedMenuItemType.hide,
+              PlatformProvidedMenuItemType.quit,
+            ])
+              if (provided(type)) PlatformProvidedMenuItem(type: type),
+          ],
+        ),
+      ],
+    ),
+  ];
+}
+
+/// The one menu of a locked window on Windows and Linux.
+KeyboardMenu lockedMenu(VoidCallback onUnlock) => (
+  label: 'File',
+  items: [
+    MenuItemButton(
+      shortcut: shortcutFor(const LockIntent(), defaultTargetPlatform),
+      onPressed: onUnlock,
+      child: const Text('Unlock'),
+    ),
+  ],
+);

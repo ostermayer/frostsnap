@@ -44,6 +44,7 @@ class CommandLog {
     receive: walletSelected ? _count('receive') : null,
     exportLabels: walletSelected ? _count('exportLabels') : null,
     importLabels: walletSelected ? _count('importLabels') : null,
+    lock: _count('lock'),
   );
 }
 
@@ -126,6 +127,7 @@ void main() {
     await chord(tester, meta, LogicalKeyboardKey.digit2);
     await chord(tester, meta, LogicalKeyboardKey.digit3);
     await chord(tester, meta, LogicalKeyboardKey.keyH, shift: true);
+    await chord(tester, meta, LogicalKeyboardKey.keyL);
 
     expect(log.counts, {
       'newWallet': 1,
@@ -136,6 +138,7 @@ void main() {
       'showCoins': 1,
       'showAddresses': 1,
       'toggleHideBalance': 1,
+      'lock': 1,
     });
   }, variant: macOS);
 

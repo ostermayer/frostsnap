@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/preferences_server.dart';
 import 'package:frostsnap/desktop/preferences_window.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/logs.dart';
@@ -157,6 +158,7 @@ Widget app(Settings settings) => FrostsnapContext(
     settings: settings,
     child: MaterialApp(
       theme: appTheme(darkColorScheme()),
+      builder: (context, app) => WindowLockScope(child: app!),
       home: Scaffold(
         body: Builder(
           builder: (context) => TextButton(
@@ -245,6 +247,8 @@ void main() {
       expect(screen.contains(surface(tester).topLeft), isTrue);
       expect(screen.contains(surface(tester).bottomRight), isTrue);
     }
+    await openSection(tester, 'Privacy');
+    expect(find.text('Lock now'), findsOneWidget);
     await openSection(tester, 'General');
     await tester.tap(find.text('Logs'));
     await tester.pumpAndSettle();

@@ -14,6 +14,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/window_lock.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/labels_file.dart';
@@ -246,6 +247,9 @@ class _MyAppState extends State<MyApp> {
             theme: appTheme(lightScheme),
             darkTheme: appTheme(darkScheme),
             themeMode: themeModeFor(appearance.data, isDesktop: isDesktop),
+            // Above the navigator, so a locked window covers every page and
+            // dialog too.
+            builder: (context, app) => WindowLockScope(child: app!),
             home: widget.startupError == null
                 ? const MyHomePage()
                 : StartupErrorWidget(error: widget.startupError!),
