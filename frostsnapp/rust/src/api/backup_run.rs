@@ -51,7 +51,7 @@ impl crate::api::coordinator::Coordinator {
             SinkWrap(sink),
         )?;
 
-        self.0.start_protocol(backup_protocol);
+        self.0.start_protocol_for_devices([id], backup_protocol);
 
         Ok(())
     }

@@ -189,7 +189,7 @@ impl Coordinator {
 
     pub fn send_cancel_all(&self) {
         event!(Level::WARN, "dart sent cancel all");
-        self.0.usb_sender.send_cancel_all();
+        self.0.send_cancel_all();
     }
 
     #[frb(sync)]

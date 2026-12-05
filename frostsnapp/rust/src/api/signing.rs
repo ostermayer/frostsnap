@@ -376,8 +376,9 @@ impl SigningSessionHandle {
             session_id: dispatcher.session_id,
             key_id: dispatcher.key_id,
         };
+        let targets = dispatcher.targets.clone();
         dispatcher.emit_state();
-        ffi.start_protocol(dispatcher);
+        ffi.start_protocol_for_devices(targets, dispatcher);
         handle
     }
 }

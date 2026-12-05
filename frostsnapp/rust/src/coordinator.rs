@@ -473,12 +473,22 @@ impl FfiCoordinator {
 
     pub fn update_name_preview(&self, id: DeviceId, name: &str) -> anyhow::Result<()> {
         let device_name: frostsnap_coordinator::frostsnap_comms::DeviceName = name.try_into()?;
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        end_backup_entries_for(&mut ui_stack, id);
         self.usb_sender.update_name_preview(id, device_name);
         Ok(())
     }
 
     pub fn send_cancel(&self, id: DeviceId) {
-        self.usb_sender.send_cancel(id)
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        end_backup_entries_for(&mut ui_stack, id);
+        self.usb_sender.send_cancel(id);
+    }
+
+    pub fn send_cancel_all(&self) {
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        end_all_backup_entries(&mut ui_stack);
+        self.usb_sender.send_cancel_all();
     }
 
     pub fn set_usb_enabled(&self, enabled: bool) {
@@ -544,8 +554,9 @@ impl FfiCoordinator {
         // Keygen that couldn't start has already said why, and has nothing on the devices for the
         // stack to clean up.
         if ui_protocol.is_complete().is_none() {
+            let keygen_devices = ui_protocol.devices().to_vec();
             ui_protocol.emit_state();
-            self.start_protocol(ui_protocol);
+            self.start_protocol_for_devices(keygen_devices, ui_protocol);
         }
 
         Ok(())
@@ -605,13 +616,13 @@ impl FfiCoordinator {
         sink: impl Sink<frostsnap_coordinator::nonce_replenish::NonceReplenishState>,
     ) -> anyhow::Result<()> {
         let ui_protocol = frostsnap_coordinator::nonce_replenish::NonceReplenishProtocol::new(
-            devices,
+            devices.clone(),
             nonce_request,
             sink,
         );
 
         ui_protocol.emit_state();
-        self.start_protocol(ui_protocol);
+        self.start_protocol_for_devices(devices, ui_protocol);
 
         Ok(())
     }
@@ -639,7 +650,7 @@ impl FfiCoordinator {
             "App wasn't compiled with BUNDLE_FIRMWARE so it can't do firmware upgrades"
         ))?;
 
-        let ui_protocol = {
+        let (target_devices, ui_protocol) = {
             let device_list = self.device_list.lock().unwrap();
 
             let devices: HashMap<DeviceId, FirmwareVersion> = device_list
@@ -648,7 +659,7 @@ impl FfiCoordinator {
                 .map(|device| (device.id, device.firmware))
                 .collect();
 
-            let need_upgrade = device_list
+            let need_upgrade: BTreeSet<DeviceId> = device_list
                 .devices()
                 .into_iter()
                 .filter(|device| device.needs_firmware_upgrade())
@@ -656,11 +667,11 @@ impl FfiCoordinator {
                 .collect();
 
             let ui_protocol =
-                FirmwareUpgradeProtocol::new(devices, need_upgrade, firmware_bin, sink);
+                FirmwareUpgradeProtocol::new(devices, need_upgrade.clone(), firmware_bin, sink);
             ui_protocol.emit_state();
-            ui_protocol
+            (need_upgrade, ui_protocol)
         };
-        self.start_protocol(ui_protocol);
+        self.start_protocol_for_devices(target_devices, ui_protocol);
 
         Ok(())
     }
@@ -674,12 +685,25 @@ impl FfiCoordinator {
             .map(|firmware_bin| firmware_bin.firmware_version().version_name())
     }
 
-    pub(crate) fn start_protocol<P: UiProtocol + Send + 'static>(&self, mut protocol: P) {
+    pub(crate) fn start_protocol<P: UiProtocol + Send + 'static>(&self, protocol: P) {
+        self.start_protocol_for_devices([], protocol);
+    }
+
+    /// Starts `protocol` and ends any leftover backup entry on `devices`, so a late save from a
+    /// closed flow cannot pass the entry check after a newer flow has taken over a device.
+    pub(crate) fn start_protocol_for_devices<P: UiProtocol + Send + 'static>(
+        &self,
+        devices: impl IntoIterator<Item = DeviceId>,
+        mut protocol: P,
+    ) {
         for device in self.device_list.lock().unwrap().devices() {
             protocol.connected(device.id, device.device_mode());
         }
 
         let mut stack = self.ui_stack.lock().unwrap();
+        for device_id in devices {
+            end_backup_entries_for(&mut stack, device_id);
+        }
         stack.push(protocol);
     }
 
@@ -772,8 +796,10 @@ impl FfiCoordinator {
             return pending;
         };
         keygen.abandon();
+        let devices = keygen.devices().to_vec();
         // Queued while `ui_stack` is held, so a protocol started next sends after these.
-        for &device in keygen.devices() {
+        for device in devices {
+            end_backup_entries_for(&mut ui_stack, device);
             self.usb_sender.send_cancel(device);
         }
         true
@@ -873,17 +899,22 @@ impl FfiCoordinator {
         address_index: u32,
         stream: impl Sink<VerifyAddressProtocolState>,
     ) -> anyhow::Result<()> {
-        let coordinator = self.coordinator.lock().unwrap();
+        let verify_address_messages = {
+            let coordinator = self.coordinator.lock().unwrap();
 
-        let address_index = frostsnap_core::tweak::NormalIndex::new(address_index)
-            .ok_or_else(|| anyhow!("address index {address_index} is not a normal bip32 child"))?;
+            let address_index =
+                frostsnap_core::tweak::NormalIndex::new(address_index).ok_or_else(|| {
+                    anyhow!("address index {address_index} is not a normal bip32 child")
+                })?;
 
-        let verify_address_messages = coordinator.verify_address(key_id, address_index)?;
+            coordinator.verify_address(key_id, address_index)?
+        };
 
-        let ui_protocol = VerifyAddressProtocol::new(verify_address_messages.clone(), stream);
+        let target_devices = verify_address_messages.target_devices.clone();
+        let ui_protocol = VerifyAddressProtocol::new(verify_address_messages, stream);
 
         ui_protocol.emit_state();
-        self.start_protocol(ui_protocol);
+        self.start_protocol_for_devices(target_devices, ui_protocol);
 
         Ok(())
     }
@@ -1099,10 +1130,12 @@ impl FfiCoordinator {
 
     pub fn erase_device(&self, id: DeviceId, sink: impl Sink<EraseDeviceState>) {
         let ui_protocol = EraseDevice::new(id, sink);
-        self.start_protocol(ui_protocol);
+        self.start_protocol_for_devices([id], ui_protocol);
     }
 
     pub fn erase_all_devices(&self) {
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        end_all_backup_entries(&mut ui_stack);
         self.usb_sender.erase_all()
     }
 
@@ -1229,7 +1262,7 @@ impl FfiCoordinator {
             }
         });
         let proto = EnterPhysicalBackup::new(sink, device_id, device_name);
-        self.start_protocol(proto);
+        self.start_protocol_for_devices([device_id], proto);
         Ok(())
     }
 
@@ -1296,7 +1329,7 @@ impl FfiCoordinator {
             firmware,
             sink,
         )?;
-        self.start_protocol(proto);
+        self.start_protocol_for_devices([device_id], proto);
         Ok(())
     }
 
@@ -1682,6 +1715,25 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
     let restoring = coordinator.restoring().collect();
 
     api::coordinator::KeyState { keys, restoring }
+}
+
+/// Ends every live backup entry on `ui_stack` for `device_id` without sending Cancel. A newer
+/// flow taking over `device_id` calls this so a late save from a closed flow fails the entry
+/// check and the old entry never sends Cancel to the newer flow's device.
+fn end_backup_entries_for(ui_stack: &mut UiStack, device_id: DeviceId) {
+    while let Some(entry) = ui_stack.find_mut(|entry: &EnterPhysicalBackup| {
+        entry.device_id() == device_id && entry.is_complete().is_none()
+    }) {
+        entry.finish();
+    }
+}
+
+fn end_all_backup_entries(ui_stack: &mut UiStack) {
+    while let Some(entry) =
+        ui_stack.find_mut(|entry: &EnterPhysicalBackup| entry.is_complete().is_none())
+    {
+        entry.finish();
+    }
 }
 
 /// Delivers `msg` to `ui_stack` and finishes the backup entry that a confirmed save or
@@ -3136,5 +3188,124 @@ mod test {
             .unwrap()
             .get_mut::<EnterPhysicalBackup>()
             .is_none());
+    }
+
+    /// A closed flow can leave its `EnterPhysicalBackup` alive until its async save runs. Once a
+    /// newer flow starts a backup entry on the same device, the closed flow's late save must fail
+    /// the entry check while an entry on another device stays alive.
+    #[test]
+    fn a_newer_backup_entry_on_the_same_device_rejects_an_earlier_flows_late_save() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        let other = DeviceId([9; 33]);
+        plug_in(&ffi, DEVICE);
+        plug_in(&ffi, other);
+
+        let stale_phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
+        let other_phase = entered_backup(&ffi, other, share_image(&key, 2));
+
+        // A newer flow starts on DEVICE while the closed flow's save hasn't run yet.
+        ffi.tell_device_to_enter_physical_backup(DEVICE, "Bravo", ())
+            .unwrap();
+
+        let (done, result) = std::sync::mpsc::channel();
+        let saver = ffi.clone();
+        std::thread::spawn(move || {
+            done.send(saver.tell_device_to_save_physical_backup(
+                stale_phase,
+                restoration_id,
+                "Alpha".into(),
+            ))
+            .unwrap();
+        });
+        let late_save = result
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the late save passed the entry check and waited for the device");
+        assert!(
+            late_save.is_err(),
+            "a late save from a closed flow passed the entry check after a newer entry started"
+        );
+        assert!(
+            backup_still_entered(&mut ffi.ui_stack.lock().unwrap(), &other_phase).is_ok(),
+            "starting an entry on one device must leave another device's entry alive"
+        );
+    }
+
+    /// Starting any newer work on a device (previewing a name, cancelling, replenishing nonces,
+    /// starting keygen, or erasing) ends any leftover backup entry on that device so a late save
+    /// from an earlier closed flow is refused.
+    #[test]
+    fn newer_flow_actions_on_a_device_end_a_leftover_backup_entry() {
+        let cases: Vec<(&str, Box<dyn Fn(&FfiCoordinator, DeviceId)>)> = vec![
+            (
+                "update_name_preview",
+                Box::new(|ffi, id| ffi.update_name_preview(id, "Bravo").unwrap()),
+            ),
+            ("send_cancel", Box::new(|ffi, id| ffi.send_cancel(id))),
+            (
+                "replenish_nonces",
+                Box::new(|ffi, id| {
+                    let req = ffi.nonce_replenish_request([id].into());
+                    ffi.replenish_nonces(req, [id].into(), ()).unwrap();
+                }),
+            ),
+            (
+                "generate_new_key",
+                Box::new(|ffi, id| {
+                    ffi.generate_new_key(
+                        vec![api::keygen::DeviceNameCommit {
+                            id,
+                            name: "Bravo".into(),
+                        }],
+                        1,
+                        "w".into(),
+                        KeyPurpose::Test,
+                        (),
+                    )
+                    .unwrap();
+                }),
+            ),
+            ("erase_device", Box::new(|ffi, id| ffi.erase_device(id, ()))),
+        ];
+
+        for (label, start_newer) in cases {
+            let ffi = ffi_coordinator();
+            let key = backed_up_key(&ffi);
+            let restoration_id = start_restoring(&ffi);
+            let device = DeviceId::new(Point::random(&mut rand::thread_rng()));
+            let other = DeviceId::new(Point::random(&mut rand::thread_rng()));
+            plug_in(&ffi, device);
+            plug_in(&ffi, other);
+
+            let stale_phase = entered_backup(&ffi, device, share_image(&key, 1));
+            let other_phase = entered_backup(&ffi, other, share_image(&key, 2));
+
+            start_newer(&ffi, device);
+
+            let (done, result) = std::sync::mpsc::channel();
+            let saver = ffi.clone();
+            std::thread::spawn(move || {
+                done.send(saver.tell_device_to_save_physical_backup(
+                    stale_phase,
+                    restoration_id,
+                    "Alpha".into(),
+                ))
+                .unwrap();
+            });
+            let late_save = result
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_else(|_| {
+                    panic!("{label} left the old entry alive and let a late save wait")
+                });
+            assert!(
+                late_save.is_err(),
+                "{label} left the old entry alive for a late save"
+            );
+            assert!(
+                backup_still_entered(&mut ffi.ui_stack.lock().unwrap(), &other_phase).is_ok(),
+                "{label} ended another device's entry"
+            );
+        }
     }
 }
