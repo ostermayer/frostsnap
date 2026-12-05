@@ -540,6 +540,33 @@ void main() {
     expect(find.text('Receive address #30'), findsOneWidget);
   }, variant: macOS);
 
+  testWidgets('Next address stops before the wallet gap limit', (tester) async {
+    final wallet = await _pumpHome(
+      tester,
+      setUp: (wallet) {
+        for (var i = 25; i <= 45; i++) {
+          wallet.receiveInfos[i] = FakeReceiveAddress(i, fakeOtherAddress);
+        }
+      },
+    );
+    await _openReceive(tester);
+    for (var i = 0; i < 19; i++) {
+      await tester.tap(find.text('Next address'));
+      await tester.pump();
+    }
+    expect(find.text('Receive address #43'), findsOneWidget);
+    expect(_button(tester, 'Next address').enabled, isFalse);
+
+    // Once the wallet advances nextAddress past #43, Next address enables again.
+    wallet.nextReceive = 44;
+    wallet.pushUpdate();
+    await tester.pump();
+    expect(_button(tester, 'Next address').enabled, isTrue);
+    await tester.tap(find.text('Next address'));
+    await tester.pumpAndSettle();
+    expect(find.text('Receive address #44'), findsOneWidget);
+  }, variant: macOS);
+
   testWidgets('an address the wallet can\'t derive opens no pane', (
     tester,
   ) async {

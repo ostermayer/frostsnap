@@ -353,6 +353,9 @@ class _FakeSuperWallet implements SuperWallet {
   int addressScanAhead() => 50;
 
   @override
+  int addressGapLimit() => 20;
+
+  @override
   BuildTxState? buildTx({
     required Coordinator coord,
     required MasterAppkey masterAppkey,

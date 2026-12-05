@@ -292,12 +292,16 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
   }
 
   /// The address Next address moves to: the next one the wallet hasn't handed
-  /// out, past the one showing, or null at the end of what it derives.
+  /// out, past the one showing, or one step further while still inside the
+  /// wallet's gap limit, or null beyond that limit or what the wallet derives.
   AddressInfo? get _nextAddress {
     final next = wallet.nextAddress();
-    return next.index > _address.index
-        ? next
-        : wallet.getAddressInfo(_address.index + 1);
+    if (next.index > _address.index) return next;
+    final candidate = _address.index + 1;
+    if (candidate - next.index >= wallet.superWallet.addressGapLimit()) {
+      return null;
+    }
+    return wallet.getAddressInfo(candidate);
   }
 
   /// Move to the next address the wallet hasn't handed out.

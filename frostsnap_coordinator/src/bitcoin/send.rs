@@ -32,7 +32,7 @@ use std::{
 /// wider window too (bdk's default 25 included) — whatever a 20-window crawl reaches, a wider
 /// one reaches a fortiori. It must stay below the wallet's own lookahead — a coin past a bigger
 /// gap never enters the UTXO set, so there is nothing to force.
-const RISKY_GAP: u32 = 20;
+pub const RISKY_GAP: u32 = 20;
 
 /// Which coins a send may spend.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

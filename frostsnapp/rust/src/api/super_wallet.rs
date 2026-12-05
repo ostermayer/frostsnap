@@ -13,7 +13,7 @@ pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::chain_sync::WATCHED_PAST_NEXT;
 use frostsnap_coordinator::bitcoin::labels::LabelRef;
-use frostsnap_coordinator::bitcoin::send::CoinChoice;
+use frostsnap_coordinator::bitcoin::send::{CoinChoice, RISKY_GAP};
 pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
@@ -177,6 +177,14 @@ impl SuperWallet {
     #[frb(sync)]
     pub fn address_scan_ahead(&self) -> u32 {
         WATCHED_PAST_NEXT
+    }
+
+    /// How many unused addresses past the last used one a standard restore scans. Stepping
+    /// further past the next address without handing out the addresses between would strand
+    /// a payment on restore.
+    #[frb(sync)]
+    pub fn address_gap_limit(&self) -> u32 {
+        RISKY_GAP
     }
 
     #[frb(sync)]
@@ -515,5 +523,13 @@ mod test {
             import(&w).is_ok(),
             "and it is taken once the coin is unfrozen"
         );
+    }
+
+    #[test]
+    fn address_gap_limit_stays_within_scan_ahead() {
+        let w = TestWallet::new();
+        let gap = w.super_wallet.address_gap_limit();
+        assert_eq!(gap, frostsnap_coordinator::bitcoin::send::RISKY_GAP);
+        assert!(gap <= w.super_wallet.address_scan_ahead());
     }
 }
