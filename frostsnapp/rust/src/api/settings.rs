@@ -14,7 +14,7 @@ use frostsnap_coordinator::bitcoin::tofu::trusted_certs::TrustedCertificates;
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::{Persist, Persisted};
 use frostsnap_coordinator::settings::Settings as RSettings;
-pub use frostsnap_coordinator::settings::{Appearance, ElectrumEnabled};
+pub use frostsnap_coordinator::settings::{Appearance, BlockExplorer, ElectrumEnabled};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,7 @@ pub struct Settings {
     developer_settings_stream: Option<StreamSink<DeveloperSettings>>,
     display_settings_stream: Option<StreamSink<DisplaySettings>>,
     electrum_settings_stream: Option<StreamSink<ElectrumSettings>>,
+    explorer_settings_stream: Option<StreamSink<ExplorerSettings>>,
 }
 
 macro_rules! settings_impl {
@@ -132,6 +133,7 @@ impl Settings {
             developer_settings_stream: Default::default(),
             display_settings_stream: Default::default(),
             electrum_settings_stream: Default::default(),
+            explorer_settings_stream: Default::default(),
             db,
         })
     }
@@ -155,6 +157,13 @@ impl Settings {
         emit_electrum_settings,
         sub_electrum_settings,
         ElectrumSettings
+    );
+
+    settings_impl!(
+        explorer_settings_stream,
+        emit_explorer_settings,
+        sub_explorer_settings,
+        ExplorerSettings
     );
 
     /// Finish the wallet deletions the app stopped partway through, in every network's wallet.
@@ -357,6 +366,33 @@ impl Settings {
         }
     }
 
+    #[frb(sync)]
+    pub fn explorer_settings(&self) -> ExplorerSettings {
+        ExplorerSettings::from_settings(&self.settings)
+    }
+
+    /// Send `network`'s "View in explorer" links to `explorer`, or hide them with
+    /// [`BlockExplorer::None`]. A custom explorer's url is checked first.
+    pub fn set_block_explorer(
+        &mut self,
+        network: BitcoinNetwork,
+        explorer: BlockExplorer,
+    ) -> Result<()> {
+        let explorer = match explorer {
+            BlockExplorer::Custom(url) => BlockExplorer::custom(&url)?,
+            explorer => explorer,
+        };
+        let mut db = self.db.lock().unwrap();
+        self.settings.mutate2(&mut *db, |settings, update| {
+            settings.set_block_explorer(network, explorer, update);
+            Ok(())
+        })?;
+        drop(db);
+
+        self.emit_explorer_settings();
+        Ok(())
+    }
+
     pub fn connect_to(&self, network: BitcoinNetwork, use_backup: bool) -> Result<()> {
         let chain_api = self
             .chain_clients
@@ -455,6 +491,41 @@ impl ElectrumServerCheck {
     }
 }
 
+/// Where each network's "View in explorer" links go.
+pub struct ExplorerSettings {
+    pub explorers: Vec<NetworkExplorer>,
+}
+
+pub struct NetworkExplorer {
+    pub network: BitcoinNetwork,
+    pub explorer: BlockExplorer,
+    /// What a transaction id goes on the end of, or `None` when the links stay hidden.
+    pub tx_url_base: Option<String>,
+}
+
+impl ExplorerSettings {
+    fn from_settings(settings: &RSettings) -> Self {
+        let explorers = SUPPORTED_NETWORKS
+            .into_iter()
+            .map(|network| {
+                let explorer = settings.get_block_explorer(network);
+                NetworkExplorer {
+                    network,
+                    tx_url_base: explorer.tx_url_base(network),
+                    explorer,
+                }
+            })
+            .collect();
+        ExplorerSettings { explorers }
+    }
+}
+
+/// The explorers the app knows for `network`, other than none or a custom one.
+#[frb(sync)]
+pub fn known_block_explorers(network: BitcoinNetwork) -> Vec<BlockExplorer> {
+    BlockExplorer::known(network)
+}
+
 pub struct PublicElectrumServer {
     /// Who runs the server, as the user would know them.
     pub name: String,
@@ -515,6 +586,14 @@ pub enum _ServerTrust {
         fingerprint: String,
         trusted_since: i64,
     },
+}
+
+#[frb(mirror(BlockExplorer))]
+pub enum _BlockExplorer {
+    MempoolSpace,
+    Blockstream,
+    None,
+    Custom(String),
 }
 
 #[frb(mirror(Appearance))]
