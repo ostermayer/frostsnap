@@ -758,6 +758,105 @@ void main() {
       variant: macOS,
     );
 
+    testWidgets(
+      'a payment arriving while off before the settings stream settles stays quiet, even with unknown amount',
+      (tester) async {
+        final (wallet, settings) = await pump(tester);
+        settings.notifications = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        // Notifications turn off before the async settings stream cancels the
+        // wallet subscription, so _onState still receives updates while off.
+        settings.setNotificationsWithoutStream(false);
+        wallet.push(
+          state([
+            FakeTx('known-while-off', delta: 5, confirmations: 0),
+            FakeTx('unknown-while-off', delta: null, confirmations: 0),
+          ]),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+
+        // Once notifications return on and prevouts arrive, neither payment notifies.
+        settings.setNotificationsWithoutStream(true);
+        wallet.push(
+          state([
+            FakeTx('known-while-off', delta: 5, confirmations: 1),
+            FakeTx('unknown-while-off', delta: 5, confirmations: 0),
+          ]),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'a payment queued behind a pending permission ask stays quiet if notifications turn off before the answer arrives',
+      (tester) async {
+        final answer = Completer<bool>();
+        final realRequest = requestNotifications;
+        requestNotifications = () => answer.future;
+        addTearDown(() => requestNotifications = realRequest);
+        final (wallet, settings) = await pump(tester);
+        settings.notifications = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        unawaited(askForNotifications());
+        await push(
+          tester,
+          wallet,
+          FakeTx('during-ask', delta: 5, confirmations: 0),
+        );
+        expect(shown, isEmpty);
+
+        // Notifications turn off before the permission prompt resolves and
+        // before the settings stream tears down the subscription.
+        settings.setNotificationsWithoutStream(false);
+        answer.complete(true);
+        await tester.pump();
+        expect(shown, isEmpty);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'a non-UI opt-out on the settings stream withdraws shown notifications',
+      (tester) async {
+        final cleared = <String>[];
+        final realClear = clearNotifications;
+        clearNotifications = () async => cleared.add('clear');
+        addTearDown(() => clearNotifications = realClear);
+
+        final (_, settings) = await pump(tester);
+        settings.notifications = true;
+        settings.notificationAmounts_ = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(cleared, isEmpty);
+
+        settings.notificationAmounts_ = false;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(cleared, ['clear']);
+
+        settings.notifications = false;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(cleared, ['clear', 'clear']);
+      },
+      variant: macOS,
+    );
+
     testWidgets('a payment that comes while the system is asking shows once '
         'allowed', (tester) async {
       final answer = Completer<bool>();
@@ -1015,6 +1114,10 @@ void main() {
       final realRequest = requestNotifications;
       requestNotifications = () async => true;
       addTearDown(() => requestNotifications = realRequest);
+      final cleared = <String>[];
+      final realClear = clearNotifications;
+      clearNotifications = () async => cleared.add('clear');
+      addTearDown(() => clearNotifications = realClear);
       final settings = FakeSettings()
         ..notifications = true
         ..notificationAmounts_ = true;
@@ -1036,12 +1139,274 @@ void main() {
       expect(settings.notifications, isFalse);
       expect(settings.notificationAmounts_, isFalse);
       expect(tester.widget<Switch>(switches.at(1)).value, isFalse);
+      expect(cleared, ['clear']);
 
       await tester.tap(switches.at(0));
       await tester.pumpAndSettle();
       expect(settings.notifications, isTrue);
       expect(settings.notificationAmounts_, isFalse);
       expect(tester.widget<Switch>(switches.at(1)).value, isFalse);
+    },
+  );
+
+  testWidgets('a superseded off toggle still withdraws shown notifications', (
+    tester,
+  ) async {
+    final realRequest = requestNotifications;
+    requestNotifications = () async => true;
+    addTearDown(() => requestNotifications = realRequest);
+    final cleared = <String>[];
+    final realClear = clearNotifications;
+    clearNotifications = () async => cleared.add('clear');
+    addTearDown(() => clearNotifications = realClear);
+
+    final settings = _SlowSettings()
+      ..notifications = true
+      ..notificationAmounts_ = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SettingsContext(
+          settings: settings,
+          child: const Scaffold(body: NotificationSettings()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final notify = find.byType(Switch).first;
+
+    // Flip OFF, then immediately back ON before the OFF write completes.
+    await tester.tap(notify);
+    await tester.pump();
+    await tester.tap(notify);
+    await tester.pump();
+
+    settings.finish();
+    await tester.pump();
+    expect(cleared, ['clear']);
+
+    settings.finish();
+    await tester.pumpAndSettle();
+    expect(settings.notifications, isTrue);
+    expect(settings.notificationAmounts_, isFalse);
+  });
+
+  testWidgets(
+    'closing settings mid-write still withdraws notifications on opt-out',
+    (tester) async {
+      final realRequest = requestNotifications;
+      requestNotifications = () async => true;
+      addTearDown(() => requestNotifications = realRequest);
+      final cleared = <String>[];
+      final realClear = clearNotifications;
+      clearNotifications = () async => cleared.add('clear');
+      addTearDown(() => clearNotifications = realClear);
+
+      // Case 1: turning notifications off, then closing Settings mid-write.
+      final settings1 = _SlowSettings()
+        ..notifications = true
+        ..notificationAmounts_ = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings1,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(Switch).first);
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      settings1.finish();
+      await tester.pump();
+      expect(cleared, ['clear']);
+
+      // Case 2: turning amounts off, then closing Settings mid-write.
+      cleared.clear();
+      final settings2 = _SlowSettings()
+        ..notifications = true
+        ..notificationAmounts_ = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings2,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(Switch).at(1));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      settings2.finishAmounts();
+      await tester.pump();
+      expect(cleared, ['clear']);
+    },
+  );
+
+  testWidgets(
+    'closing settings mid-write still asks the system for permission on opt-in',
+    (tester) async {
+      final asked = <String>[];
+      final realRequest = requestNotifications;
+      requestNotifications = () async {
+        asked.add('request');
+        return true;
+      };
+      addTearDown(() => requestNotifications = realRequest);
+
+      final settings = _SlowSettings();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.tap(find.byType(Switch).first);
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      settings.finish();
+      await tester.pump();
+      expect(settings.notifications, isTrue);
+      expect(asked, ['request']);
+    },
+  );
+
+  testWidgets(
+    'a reopened settings page serializes writes after an unmounted page',
+    (tester) async {
+      final realRequest = requestNotifications;
+      requestNotifications = () async => true;
+      addTearDown(() => requestNotifications = realRequest);
+      final cleared = <String>[];
+      final realClear = clearNotifications;
+      clearNotifications = () async => cleared.add('clear');
+      addTearDown(() => clearNotifications = realClear);
+
+      final settings = _SlowSettings();
+      final showPage = ValueNotifier<bool>(true);
+      addTearDown(showPage.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: showPage,
+              builder: (_, visible, _) => visible
+                  ? const Scaffold(body: NotificationSettings())
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      );
+
+      // Start an ON write, close the page, reopen it, and queue an OFF write.
+      await tester.tap(find.byType(Switch).first);
+      await tester.pump();
+      showPage.value = false;
+      await tester.pump();
+      showPage.value = true;
+      await tester.pump();
+      // First write is still in flight; start a second write on the new page.
+      await tester.tap(find.byType(Switch).first);
+      await tester.pump();
+      expect(settings.writes, [true]);
+
+      settings.finish();
+      await tester.pump();
+      expect(settings.writes, [true, true]);
+      settings.finish();
+      await tester.pump();
+      expect(settings.notifications, isTrue);
+    },
+  );
+
+  testWidgets(
+    'a failed off then on clears amounts, or reveals amounts when clearing fails',
+    (tester) async {
+      final realRequest = requestNotifications;
+      requestNotifications = () async => true;
+      addTearDown(() => requestNotifications = realRequest);
+      final cleared = <String>[];
+      final realClear = clearNotifications;
+      clearNotifications = () async => cleared.add('clear');
+      addTearDown(() => clearNotifications = realClear);
+
+      // Case 1: OFF fails while ON succeeds and explicitly clears amounts.
+      final settings1 = _SlowSettings()
+        ..notifications = true
+        ..notificationAmounts_ = true
+        ..failNext = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavKey,
+          home: SettingsContext(
+            settings: settings1,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final notify = find.byType(Switch).first;
+      await tester.tap(notify);
+      await tester.pump();
+      await tester.tap(notify);
+      await tester.pump();
+
+      // First write (OFF) fails.
+      settings1.finish();
+      await tester.pump();
+      // Second write (ON) runs setDesktopNotifications(true), then clears amounts.
+      settings1.finish();
+      await tester.pump();
+      settings1.finishAmounts();
+      await tester.pumpAndSettle();
+
+      expect(settings1.notifications, isTrue);
+      expect(settings1.notificationAmounts_, isFalse);
+      expect(tester.widget<Switch>(find.byType(Switch).at(1)).value, isFalse);
+      expect(cleared, ['clear']);
+
+      // Case 2: OFF fails and clearing amounts during ON also fails; UI shows
+      // amounts still on instead of hiding that they remain enabled.
+      await tester.pumpWidget(const SizedBox.shrink());
+      final settings2 = _SlowSettings()
+        ..notifications = true
+        ..notificationAmounts_ = true
+        ..failNext = true
+        ..failAmountsNext = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavKey,
+          home: SettingsContext(
+            settings: settings2,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(notify);
+      await tester.pump();
+      await tester.tap(notify);
+      await tester.pump();
+
+      settings2.finish();
+      await tester.pump();
+      settings2.finish();
+      await tester.pump();
+      settings2.finishAmounts();
+      await tester.pump();
+      await tester.pump();
+
+      expect(settings2.notifications, isTrue);
+      expect(settings2.notificationAmounts_, isTrue);
+      expect(tester.widget<Switch>(find.byType(Switch).at(0)).value, isTrue);
+      expect(tester.widget<Switch>(find.byType(Switch).at(1)).value, isTrue);
+      expect(find.text('Saving the setting failed.'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
     },
   );
 
@@ -1316,12 +1681,20 @@ class _FailingSettings extends FakeSettings {
 /// worker thread can.
 class _SlowSettings extends FakeSettings {
   final writes = <bool>[];
+  final amountWrites = <bool>[];
   bool failNext = false;
+  bool failAmountsNext = false;
   Completer<void> _write = Completer();
+  Completer<void> _amountsWrite = Completer();
 
   void finish() {
     _write.complete();
     _write = Completer();
+  }
+
+  void finishAmounts() {
+    _amountsWrite.complete();
+    _amountsWrite = Completer();
   }
 
   @override
@@ -1331,6 +1704,16 @@ class _SlowSettings extends FakeSettings {
     failNext = false;
     await _write.future;
     if (shouldFail) throw Exception('disk full');
-    notifications = value;
+    await super.setDesktopNotifications(value: value);
+  }
+
+  @override
+  Future<void> setNotificationAmounts({required bool value}) async {
+    amountWrites.add(value);
+    final shouldFail = failAmountsNext;
+    failAmountsNext = false;
+    await _amountsWrite.future;
+    if (shouldFail) throw Exception('disk full');
+    await super.setNotificationAmounts(value: value);
   }
 }

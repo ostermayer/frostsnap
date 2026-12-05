@@ -157,6 +157,8 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
 
   /// Starts and stops watching wallets as notifications turn on or off.
   StreamSubscription<DesktopNotificationSettings>? _notificationSettings;
+  bool? _wasOn;
+  bool? _hadAmounts;
 
   /// The txids each wallet has had, by wallet, from its first state on.
   final _seen = <String, Set<String>>{};
@@ -201,7 +203,13 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
     _display ??= settingsCtx?.displaySettings.listen((display) {
       if (display.hideBalance) unawaited(clearNotifications());
     });
-    _notificationSettings ??= settingsCtx?.notificationSettings.listen((_) {
+    _notificationSettings ??= settingsCtx?.notificationSettings.listen((s) {
+      if ((_wasOn == true && !s.desktopNotifications) ||
+          (_hadAmounts == true && !s.notificationAmounts)) {
+        unawaited(clearNotifications());
+      }
+      _wasOn = s.desktopNotifications;
+      _hadAmounts = s.notificationAmounts;
       _watch();
     });
   }
@@ -333,9 +341,10 @@ class NotificationSettings extends StatefulWidget {
 }
 
 class _NotificationSettingsState extends State<NotificationSettings> {
-  late final Settings _settings = SettingsContext.of(context)!.settings;
+  late final SettingsContext _settingsCtx = SettingsContext.of(context)!;
+  late final Settings _settings = _settingsCtx.settings;
   late bool _on = _settings.desktopNotifications();
-  late bool _amounts = _settings.notificationAmounts();
+  late bool _amounts = _on && _settings.notificationAmounts();
 
   static const _blockedMessage =
       'The system has notifications off for Frostsnap. Turn them on in its '
@@ -377,43 +386,56 @@ class _NotificationSettingsState extends State<NotificationSettings> {
     if (mounted) showErrorSnackbar(context, 'Saving the setting failed.');
   }
 
-  /// The bridge runs each write on a worker thread, so writes wait their turn: two quick
-  /// switches could otherwise land in either order and save the older choice.
-  Future<void> _lastWrite = Future.value();
-
-  /// Runs [write] after every earlier write, and says whether it saved.
-  Future<bool> _inOrder(Future<void> Function() write) {
-    final saved = _lastWrite
-        .then((_) => write())
-        .then((_) => true, onError: (_) => false);
-    _lastWrite = saved;
-    return saved;
-  }
-
   Future<void> _setOn(bool on) async {
     final seq = ++_onSeq;
-    final amountsSeq = on ? null : ++_amountsSeq;
+    final amountsSeq = ++_amountsSeq;
     setState(() {
       _on = on;
       if (!on) _amounts = false;
     });
-    if (!await _inOrder(() => _settings.setDesktopNotifications(value: on))) {
-      if (!mounted || seq != _onSeq) return;
-      // Shown as the settings hold it.
-      setState(() {
-        _on = _settings.desktopNotifications();
-        if (amountsSeq == _amountsSeq) {
-          _amounts = _settings.notificationAmounts();
-        }
-      });
-      _saveFailed();
+    var clearedAmounts = false;
+    final saved = await _settingsCtx.runNotificationWrite(() async {
+      await _settings.setDesktopNotifications(value: on);
+      if (on && _settings.notificationAmounts()) {
+        await _settings.setNotificationAmounts(value: false);
+        clearedAmounts = true;
+      }
+    });
+    if (!saved) {
+      if (!mounted) return;
+      final updateOn = seq == _onSeq;
+      final updateAmounts = amountsSeq == _amountsSeq;
+      if (updateOn || updateAmounts) {
+        setState(() {
+          if (updateOn) _on = _settings.desktopNotifications();
+          if (updateAmounts) {
+            _amounts =
+                _settings.desktopNotifications() &&
+                _settings.notificationAmounts();
+          }
+        });
+      }
+      if (updateOn) _saveFailed();
       return;
     }
-    if (!mounted || seq != _onSeq) return;
+    // Any opt-out withdraws notifications already on screen, even if this page
+    // closed or a later toggle superseded the write while running.
+    if (!on || clearedAmounts) unawaited(clearNotifications());
+    if (seq != _onSeq) return;
     if (!on) {
-      unawaited(clearNotifications());
-      setState(() => _blocked = false);
+      if (mounted) setState(() => _blocked = false);
       return;
+    }
+    if (!mounted) {
+      // Ask the system once notifications save as on, even after this page closes.
+      unawaited(askForNotifications());
+      return;
+    }
+    if (amountsSeq == _amountsSeq) {
+      setState(
+        () => _amounts =
+            _settings.desktopNotifications() && _settings.notificationAmounts(),
+      );
     }
     // The system asks once, as notifications go on, rather than at the first payment.
     await _checkPermission();
@@ -422,16 +444,19 @@ class _NotificationSettingsState extends State<NotificationSettings> {
   Future<void> _setAmounts(bool amounts) async {
     final seq = ++_amountsSeq;
     setState(() => _amounts = amounts);
-    if (!await _inOrder(
+    if (!await _settingsCtx.runNotificationWrite(
       () => _settings.setNotificationAmounts(value: amounts),
     )) {
       if (!mounted || seq != _amountsSeq) return;
-      setState(() => _amounts = _settings.notificationAmounts());
+      setState(
+        () => _amounts =
+            _settings.desktopNotifications() && _settings.notificationAmounts(),
+      );
       _saveFailed();
       return;
     }
-    if (!mounted || seq != _amountsSeq) return;
-    // Amounts already on screen go with the choice.
+    // Amounts already on screen go with the choice, even if this page closed
+    // or a later toggle superseded the write while running.
     if (!amounts) unawaited(clearNotifications());
   }
 

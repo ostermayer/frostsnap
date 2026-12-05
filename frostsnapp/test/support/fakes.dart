@@ -75,6 +75,12 @@ class FakeSettings implements Settings {
     _emitNotifications();
   }
 
+  /// Changes the stored flag without emitting on [subNotificationSettings], to
+  /// simulate the async gap before a stream listener hears an opt-out.
+  void setNotificationsWithoutStream(bool value) {
+    _notifications = value;
+  }
+
   bool get notificationAmounts_ => _notificationAmounts;
   set notificationAmounts_(bool value) {
     _notificationAmounts = value;

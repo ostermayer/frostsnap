@@ -77,12 +77,18 @@ class SettingsContext extends InheritedWidget {
       .toBehaviorSubject();
 
   final _appearanceWrites = _InOrder();
+  final _notificationWrites = _InOrder();
 
   /// Stores [value] once every earlier pick is stored. The bridge runs each
   /// call on a worker thread, so two quick picks could otherwise land in
   /// either order and leave the earlier one saved.
   Future<void> setAppearance(Appearance value) =>
       _appearanceWrites.run(() => settings.setAppearance(value: value));
+
+  /// Runs a notification write after every earlier one, across mounts of the
+  /// settings page, and returns whether the write saved.
+  Future<bool> runNotificationWrite(Future<void> Function() write) =>
+      _notificationWrites.run(write).then((_) => true, onError: (_) => false);
 
   static SettingsContext? of(BuildContext context) {
     //
