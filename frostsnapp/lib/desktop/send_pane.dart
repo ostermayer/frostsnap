@@ -71,6 +71,11 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     selection: selection,
     payments: payments,
   );
+  final _editor = GlobalKey<PaymentsEditorState>();
+  late var _table = widget.task.table;
+  late final _paste = PasteRowsAction(
+    () => _editor.currentState?.takePastedRows() ?? Future.value(false),
+  );
   final _subscriptions = <StreamSubscription<Object?>>[];
 
   /// The form as the wallet would pay it now, or null while it can't be
@@ -97,7 +102,7 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     state.setAccessId(accessId: accessStructure.accessStructureId());
     selection = coord.signerSelection(accessStructure: accessStructure);
     if (state.confirmationEstimates() == null) _refreshEstimates();
-    payments = PaymentDrafts(state)..addListener(_rebuild);
+    payments = PaymentDrafts(state)..addListener(_changed);
     _subscriptions.addAll([
       state.changes().watch().listen((_) => _changed()),
       // A sync can spend a chosen coin while the form is open.
@@ -114,13 +119,10 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     }
   }
 
-  void _rebuild() {
-    if (mounted) setState(() {});
-  }
-
   /// Whether the form changed since the plan was made. Planning waits for
   /// the next build, so a table of payments added at once plans once rather
-  /// than once for each payment.
+  /// than once for each payment, and synchronous draft edits never draw a
+  /// stale summary while waiting for the async stream from Rust.
   var _planStale = false;
 
   void _changed() {
@@ -241,45 +243,50 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     }
     final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
     final blocked = checks.blocked(plan, planError);
-    return TaskPane(
-      title: 'Send',
-      walletName: frostKey?.keyName() ?? '',
-      onCancel: _close,
-      status: blocked == null ? null : Text(blocked),
-      actions: [
-        SignerSelectionBuilder(
-          selection: selection,
-          builder: (context) => SignButton(
-            remaining: selection.remaining(),
-            onPressed: checks.canSign(plan) ? _sign : null,
-          ),
-        ),
-      ],
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 16,
-        children: [
-          PaymentsEditor(
-            state: state,
-            payments: payments,
-            maxInputs: selection.maxSignableInputs(),
-            coinsGone: _coinsGone,
-            ownedLabel: _ownedLabel,
-            table: widget.task.table,
-          ),
-          SpendingCard(
-            state: state,
+    return Actions(
+      actions: {if (_table) PasteTextIntent: _paste},
+      child: TaskPane(
+        title: 'Send',
+        walletName: frostKey?.keyName() ?? '',
+        onCancel: _close,
+        status: blocked == null ? null : Text(blocked),
+        actions: [
+          SignerSelectionBuilder(
             selection: selection,
-            onPickCoins: _pickCoins,
-            onPickFee: _pickFee,
-          ),
-          SignersCard(selection: selection),
-          SendSummary(
-            plan: plan,
-            payments: payments.length,
-            label: sendLabelOf(labels: payments.labels),
+            builder: (context) => SignButton(
+              remaining: selection.remaining(),
+              onPressed: checks.canSign(plan) ? _sign : null,
+            ),
           ),
         ],
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 16,
+          children: [
+            PaymentsEditor(
+              key: _editor,
+              state: state,
+              payments: payments,
+              maxInputs: selection.maxSignableInputs(),
+              coinsGone: _coinsGone,
+              ownedLabel: _ownedLabel,
+              table: _table,
+              onTableChanged: (table) => setState(() => _table = table),
+            ),
+            SpendingCard(
+              state: state,
+              selection: selection,
+              onPickCoins: _pickCoins,
+              onPickFee: _pickFee,
+            ),
+            SignersCard(selection: selection),
+            SendSummary(
+              plan: plan,
+              payments: payments.length,
+              label: sendLabelOf(labels: payments.labels),
+            ),
+          ],
+        ),
       ),
     );
   }

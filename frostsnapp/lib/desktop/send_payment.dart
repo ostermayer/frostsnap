@@ -26,6 +26,9 @@ class PaymentCard extends StatelessWidget {
   /// Turns Send Max on or off for this payment.
   final VoidCallback onToggleSendMax;
 
+  /// Switches the unit across the send when the field's own unit button is pressed.
+  final VoidCallback? onToggleUnit;
+
   const PaymentCard({
     super.key,
     required this.state,
@@ -34,6 +37,7 @@ class PaymentCard extends StatelessWidget {
     required this.maxInputs,
     required this.coinsGone,
     required this.onToggleSendMax,
+    this.onToggleUnit,
     this.ownedLabel,
     this.autofocus = false,
     this.onRemove,
@@ -71,6 +75,7 @@ class PaymentCard extends StatelessWidget {
           maxInputs: maxInputs,
           coinsGone: coinsGone,
           onToggleSendMax: onToggleSendMax,
+          onToggleUnit: onToggleUnit,
         ),
       ],
     );
@@ -85,6 +90,7 @@ class AmountRow extends StatelessWidget {
   final int maxInputs;
   final bool coinsGone;
   final VoidCallback onToggleSendMax;
+  final VoidCallback? onToggleUnit;
 
   const AmountRow({
     super.key,
@@ -93,6 +99,7 @@ class AmountRow extends StatelessWidget {
     required this.maxInputs,
     required this.coinsGone,
     required this.onToggleSendMax,
+    this.onToggleUnit,
   });
 
   Widget _display(int sats) => switch (draft.amount.unit) {
@@ -140,6 +147,7 @@ class AmountRow extends StatelessWidget {
                   model: draft.amount,
                   autofocus: false,
                   decoration: decoration,
+                  onToggleUnit: onToggleUnit,
                 ),
         ),
         SendMaxButton(

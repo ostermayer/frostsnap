@@ -90,9 +90,9 @@ class RecipientDraft extends ChangeNotifier {
     this.label.text = label;
   }
 
-  /// Whether the amount field shows the amount the form pays. After text that doesn't parse,
-  /// the field keeps the last amount that did, so the form would pay an amount the field no
-  /// longer shows. Under Send Max the field is hidden and the form pays the max.
+  /// Whether the amount field shows the amount the form pays. Unparseable text clears the form's
+  /// amount and leaves an error on the field, holding Sign back. Under Send Max the field is
+  /// hidden and the form pays the max.
   bool get amountShown =>
       state.isSendMax(recipient: index) || amount.error == null;
 

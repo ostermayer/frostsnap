@@ -170,7 +170,13 @@ class AmountInputController with ChangeNotifier {
   set unit(AmountUnit value) {
     if (value == _unit) return;
     _unit = value;
-    _textEditingController.text = amountText;
+    if (_textError != null) {
+      // Keep the user's unparseable text and recheck the text in the new unit
+      // instead of overwriting the field with an empty or prior amount.
+      amountText = _textEditingController.text;
+    } else {
+      _textEditingController.text = amountText;
+    }
     notifyListeners();
   }
 
@@ -246,7 +252,7 @@ class AmountInputController with ChangeNotifier {
       newAmount = parseAmount(text: text, denomination: _unit.denomination);
       newError = null;
     } on ParseAmountError catch (e) {
-      newAmount = _amount;
+      newAmount = null;
       newError = switch (e) {
         ParseAmountError.tooPrecise => 'Too many decimal places.',
         ParseAmountError.tooLarge => 'Amount is too large.',
@@ -280,15 +286,20 @@ class AmountInput extends StatelessWidget {
   /// fields leaves focus where the user puts it.
   final bool autofocus;
 
+  /// Runs when the field's own unit button is pressed. Defaults to toggling this field alone, as
+  /// on phones.
+  final VoidCallback? onToggleUnit;
+
   const AmountInput({
     super.key,
     required this.model,
     this.decoration,
     this.onSubmitted,
     this.autofocus = true,
+    this.onToggleUnit,
   });
 
-  onUnitButtonPressed() => model.nextUnit();
+  void onUnitButtonPressed() => (onToggleUnit ?? model.nextUnit)();
 
   @override
   Widget build(BuildContext context) {

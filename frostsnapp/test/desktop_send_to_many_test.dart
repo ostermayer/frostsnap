@@ -7,11 +7,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/send_pane.dart';
+import 'package:frostsnap/desktop/send_pane_parts.dart';
 import 'package:frostsnap/desktop/send_table.dart';
 import 'package:frostsnap/src/rust/api/payments_table.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet_send_controllers.dart';
 
 import 'support/fake_home.dart';
 import 'support/fakes.dart';
@@ -112,6 +114,14 @@ const _read = PaymentsTable(
 
 Finder _cell(String hint, int row) =>
     find.widgetWithText(TextField, hint, skipOffstage: false).at(row);
+
+ButtonStyleButton _sign(WidgetTester tester) =>
+    tester.widget<ButtonStyleButton>(
+      find.ancestor(
+        of: find.text('Sign transaction'),
+        matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+      ),
+    );
 
 void main() {
   setUpAll(initRustLibForTests);
@@ -471,4 +481,191 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Gym'), findsOneWidget);
   }, variant: macOS);
+
+  testWidgets(
+    'switching the unit keeps unparseable amount text and holds Sign back',
+    (tester) async {
+      final wallet = await _sendToMany(tester);
+      final form = wallet.sendForms.single;
+      await tester.enterText(_cell('Address', 0), fakeSendAddress);
+      await tester.enterText(_cell('Label', 0), 'Rent');
+      await tester.enterText(_cell('Amount', 0), '1000');
+      await tester.pumpAndSettle();
+      expect(_sign(tester).enabled, isTrue);
+
+      await tester.enterText(_cell('Amount', 0), '99999999999999999999');
+      await tester.pumpAndSettle();
+      expect(find.text('Amount is too large.'), findsOneWidget);
+      expect(form.rows.single.typed, isNull);
+      expect(_sign(tester).enabled, isFalse);
+
+      await tester.tap(find.text('BTC'));
+      await tester.pumpAndSettle();
+      expect(find.text('99999999999999999999'), findsOneWidget);
+      expect(find.text('Amount is too large.'), findsOneWidget);
+      expect(form.rows.single.typed, isNull);
+      expect(_sign(tester).enabled, isFalse);
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'switching the unit on a fresh row with unparseable text still keeps the row on import',
+    (tester) async {
+      final wallet = await _sendToMany(tester);
+      final form = wallet.sendForms.single;
+      form.tableRead = _read;
+      await tester.enterText(_cell('Amount', 0), '99999999999999999999');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('BTC'));
+      await tester.pumpAndSettle();
+      expect(find.text('99999999999999999999'), findsOneWidget);
+
+      _clipboard(tester, 'rows');
+      await tester.tap(find.text('Paste rows'));
+      await tester.pumpAndSettle();
+      expect(form.keptCounts, [1]);
+      expect(form.rows, hasLength(3));
+      expect(find.text('99999999999999999999'), findsOneWidget);
+    },
+    variant: macOS,
+  );
+
+  testWidgets('the inline unit button stays in sync with the toolbar unit', (
+    tester,
+  ) async {
+    final wallet = await _sendToMany(tester);
+    final form = wallet.sendForms.single;
+    await tester.tap(find.text('Add payment'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.swap_vert).first);
+    await tester.pumpAndSettle();
+    expect(find.text('₿'), findsNWidgets(2));
+    final unitSwitch = tester.widget<SegmentedButton<AmountUnit>>(
+      find.byType(SegmentedButton<AmountUnit>),
+    );
+    expect(unitSwitch.selected, {AmountUnit.bitcoin});
+
+    _clipboard(tester, 'rows');
+    form.tableRead = _read;
+    await tester.tap(find.text('Paste rows'));
+    await tester.pumpAndSettle();
+    expect(form.tablesRead.single.$2, AmountDenomination.bitcoin);
+
+    await tester.tap(find.text('sat'));
+    await tester.pumpAndSettle();
+    expect(find.text('₿'), findsNothing);
+
+    // Cards mode keeps the inline button and toolbar switch in sync too.
+    await tester.tap(find.text('Cards'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.swap_vert).first);
+    await tester.pumpAndSettle();
+    expect(find.text('₿'), findsNWidgets(2));
+    expect(
+      tester
+          .widget<SegmentedButton<AmountUnit>>(
+            find.byType(SegmentedButton<AmountUnit>),
+          )
+          .selected,
+      {AmountUnit.bitcoin},
+    );
+  }, variant: macOS);
+
+  testWidgets(
+    'removing a payment updates the summary and Sign before async changes arrive',
+    (tester) async {
+      final wallet = await _sendToMany(tester);
+      final form = wallet.sendForms.single;
+      form.tableRead = _read;
+      _clipboard(tester, 'rows');
+      await tester.tap(find.text('Paste rows'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pays 2 payments'), findsOneWidget);
+
+      form.deferChanges = true;
+      await tester.tap(find.byTooltip('Remove payment 2'));
+      await tester.pump();
+
+      expect(find.text('Pays 2 payments'), findsNothing);
+      final summary = tester.widget<SendSummary>(find.byType(SendSummary));
+      final plan = summary.plan!;
+      final pays = plan.inputTotal() - plan.fee() - (plan.changeValue() ?? 0);
+      expect(pays, 1000);
+
+      await tester.tap(find.text('Sign transaction'));
+      await tester.pump();
+      expect(wallet.commits, [
+        ['Rent'],
+      ]);
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'removing the focused row moves focus to a surviving row and keeps paste working',
+    (tester) async {
+      final wallet = await _sendToMany(tester);
+      final form = wallet.sendForms.single;
+      await tester.tap(find.text('Add payment'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Remove payment 2'));
+      await tester.pumpAndSettle();
+
+      final focused = FocusManager.instance.primaryFocus!.context!;
+      expect(
+        find.descendant(
+          of: _cell('Address', 0),
+          matching: find.byWidget(focused.widget),
+        ),
+        findsOneWidget,
+      );
+
+      form.tableRead = _read;
+      const rows = '$fakeSendAddress\t1000\tRent\n$fakeOtherAddress\t2500\tGym';
+      _clipboard(tester, rows);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+      expect(form.tablesRead.single.$1, rows);
+      expect(form.rows, hasLength(2));
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'pasting rows works from key and Edit menu when focus is outside the grid',
+    (tester) async {
+      final menu = NativeMenu(tester);
+      final wallet = await _pumpHome(tester);
+      await menu.select(tester, 'Send to Many…');
+      await tester.pumpAndSettle();
+      final form = wallet.sendForms.single;
+      form.tableRead = _read;
+      const rows = '$fakeSendAddress\t1000\tRent\n$fakeOtherAddress\t2500\tGym';
+      _clipboard(tester, rows);
+
+      // Focus moves to the toolbar button, outside the grid.
+      final addButton = Focus.of(tester.element(find.text('Add payment')));
+      addButton.requestFocus();
+      await tester.pump();
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+      expect(form.tablesRead, hasLength(1));
+      expect(form.rows, hasLength(2));
+
+      // Edit > Paste also works when primary focus falls back to the TaskPane scope.
+      FocusManager.instance.primaryFocus!.unfocus();
+      await tester.pump();
+      await menu.select(tester, 'Paste');
+      await tester.pumpAndSettle();
+      expect(form.tablesRead, hasLength(2));
+    },
+    variant: macOS,
+  );
 }

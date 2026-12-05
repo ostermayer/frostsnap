@@ -114,9 +114,26 @@ class FakeSendForm implements BuildTxState {
   /// Like the bridge's, an edit announces itself, which rebuilds the form.
   final _changed = StreamController<void>.broadcast();
 
+  /// Holds back [changes] events until flushed, simulating the async native
+  /// stream arriving after the synchronous frame from [PaymentDrafts].
+  bool deferChanges = false;
+  var _pendingChanges = false;
+
   FakeSendForm({this.available = 20000});
 
-  void _announce() => _changed.add(null);
+  void _announce() {
+    if (deferChanges) {
+      _pendingChanges = true;
+    } else {
+      _changed.add(null);
+    }
+  }
+
+  void flushChanges() {
+    if (!_pendingChanges) return;
+    _pendingChanges = false;
+    _changed.add(null);
+  }
 
   FakeRow _row(int recipient) {
     while (rows.length <= recipient) {

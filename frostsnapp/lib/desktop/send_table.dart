@@ -22,6 +22,12 @@ class PaymentGrid extends StatelessWidget {
   /// Adds a line after the last, with focus in its address.
   final VoidCallback onAdd;
 
+  /// Removes a line from the table.
+  final ValueChanged<RecipientDraft> onRemove;
+
+  /// Switches the unit across the send when a cell's own unit button is pressed.
+  final VoidCallback onToggleUnit;
+
   const PaymentGrid({
     super.key,
     required this.state,
@@ -29,6 +35,8 @@ class PaymentGrid extends StatelessWidget {
     required this.maxInputs,
     required this.coinsGone,
     required this.onAdd,
+    required this.onRemove,
+    required this.onToggleUnit,
   });
 
   @override
@@ -50,9 +58,8 @@ class PaymentGrid extends StatelessWidget {
                 maxInputs: maxInputs,
                 coinsGone: coinsGone,
                 onToggleSendMax: () => payments.toggleSendMax(draft),
-                onRemove: drafts.length == 1
-                    ? null
-                    : () => payments.remove(draft),
+                onToggleUnit: onToggleUnit,
+                onRemove: drafts.length == 1 ? null : () => onRemove(draft),
                 onAmountDone: draft == drafts.last && payments.canAdd
                     ? onAdd
                     : null,
@@ -97,6 +104,7 @@ class _GridRow extends StatelessWidget {
   final int maxInputs;
   final bool coinsGone;
   final VoidCallback onToggleSendMax;
+  final VoidCallback onToggleUnit;
   final VoidCallback? onRemove;
 
   /// What Enter in the amount does, on the last line.
@@ -109,6 +117,7 @@ class _GridRow extends StatelessWidget {
     required this.maxInputs,
     required this.coinsGone,
     required this.onToggleSendMax,
+    required this.onToggleUnit,
     required this.onRemove,
     required this.onAmountDone,
   });
@@ -223,6 +232,7 @@ class _GridRow extends StatelessWidget {
       model: draft.amount,
       autofocus: false,
       decoration: decoration,
+      onToggleUnit: onToggleUnit,
       onSubmitted: (_) => onAmountDone?.call(),
     );
   }

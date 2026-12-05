@@ -21,8 +21,11 @@ class PaymentsEditor extends StatefulWidget {
   /// What the wallet calls a payment's address, when it is one of its own.
   final String? Function(RecipientDraft draft) ownedLabel;
 
-  /// Whether the payments start as a table rather than as cards.
+  /// Whether the payments are shown as a table rather than as cards.
   final bool table;
+
+  /// Called when the user switches between cards and table view.
+  final ValueChanged<bool> onTableChanged;
 
   const PaymentsEditor({
     super.key,
@@ -31,15 +34,15 @@ class PaymentsEditor extends StatefulWidget {
     required this.maxInputs,
     required this.coinsGone,
     required this.ownedLabel,
-    this.table = false,
+    required this.table,
+    required this.onTableChanged,
   });
 
   @override
-  State<PaymentsEditor> createState() => _PaymentsEditorState();
+  State<PaymentsEditor> createState() => PaymentsEditorState();
 }
 
-class _PaymentsEditorState extends State<PaymentsEditor> {
-  late var _table = widget.table;
+class PaymentsEditorState extends State<PaymentsEditor> {
   var _unit = AmountUnit.satoshi;
 
   BuildTxState get state => widget.state;
@@ -50,13 +53,7 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 12,
-      children: [
-        _toolbar(),
-        if (_table)
-          Actions(actions: {PasteTextIntent: _paste}, child: _grid())
-        else
-          ..._cards(),
-      ],
+      children: [_toolbar(), if (widget.table) _grid() else ..._cards()],
     );
   }
 
@@ -66,6 +63,23 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
     final draft = payments.add()..amount.unit = _unit;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) draft.addressFocus.requestFocus();
+    });
+  }
+
+  /// Remove a payment, moving focus to a surviving row when removing drops
+  /// focus back to the pane's scope so typing and paste stay in the list.
+  void _remove(RecipientDraft draft) {
+    final index = payments.all.indexOf(draft);
+    if (index < 0 || payments.length == 1) return;
+    payments.remove(draft);
+    final next =
+        payments.all[index < payments.length ? index : payments.length - 1];
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !payments.all.contains(next)) return;
+      final current = FocusManager.instance.primaryFocus;
+      if (current == null || current is FocusScopeNode) {
+        next.addressFocus.requestFocus();
+      }
     });
   }
 
@@ -82,6 +96,11 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
     }
   }
 
+  void _toggleUnit() => _setUnit(switch (_unit) {
+    AmountUnit.satoshi => AmountUnit.bitcoin,
+    AmountUnit.bitcoin => AmountUnit.satoshi,
+  });
+
   Future<void> _import() => importPaymentsFile(
     context,
     state: state,
@@ -92,13 +111,13 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
   Future<void> _pasteRows() =>
       pastePaymentRows(context, state: state, payments: payments, unit: _unit);
 
-  late final _paste = _PasteRowsAction(_takeRows);
-
-  /// Takes rows copied from a spreadsheet as payments, and says whether it
-  /// took any. Anything else is the field's to paste.
-  Future<bool> _takeRows() async {
+  /// Takes rows copied from a spreadsheet as payments, and says whether any
+  /// rows were taken. Anything else stays for the focused field to paste.
+  Future<bool> takePastedRows() async {
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-    if (text == null || !mounted || !looksLikeRows(text)) return false;
+    if (text == null || !mounted || !widget.table || !looksLikeRows(text)) {
+      return false;
+    }
     await addPaymentsTable(
       context,
       state: state,
@@ -157,9 +176,9 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
               ButtonSegment(value: false, label: Text('Cards')),
               ButtonSegment(value: true, label: Text('Table')),
             ],
-            selected: {_table},
+            selected: {widget.table},
             onSelectionChanged: (choice) =>
-                setState(() => _table = choice.single),
+                widget.onTableChanged(choice.single),
           ),
         ],
       ),
@@ -172,6 +191,8 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
     maxInputs: widget.maxInputs,
     coinsGone: widget.coinsGone,
     onAdd: _add,
+    onRemove: _remove,
+    onToggleUnit: _toggleUnit,
   );
 
   List<Widget> _cards() => [
@@ -187,19 +208,21 @@ class _PaymentsEditorState extends State<PaymentsEditor> {
         // The first payment's address has focus as the pane opens.
         autofocus: draft.index == 0,
         onToggleSendMax: () => payments.toggleSendMax(draft),
-        onRemove: payments.length == 1 ? null : () => payments.remove(draft),
+        onToggleUnit: _toggleUnit,
+        onRemove: payments.length == 1 ? null : () => _remove(draft),
       ),
   ];
 }
 
-/// Paste over the table, from the key or from the Edit menu. Both reach a text
-/// field's own paste, and this overrides it, so whichever gets the key on
-/// macOS pastes rows. Rows copied from a spreadsheet become payments, and
-/// anything else goes into the field with focus, as paste does anywhere else.
-class _PasteRowsAction extends Action<PasteTextIntent> {
+/// Paste over the send pane in table mode, from the key or from the Edit menu.
+/// Both reach a text field's own paste, and this overrides the field's paste
+/// while also catching paste when focus sits on the toolbar or pane scope.
+/// Rows copied from a spreadsheet become payments, and anything else goes into
+/// the focused field when one holds focus.
+class PasteRowsAction extends Action<PasteTextIntent> {
   final Future<bool> Function() takeRows;
 
-  _PasteRowsAction(this.takeRows);
+  PasteRowsAction(this.takeRows);
 
   @override
   Object? invoke(PasteTextIntent intent) {
