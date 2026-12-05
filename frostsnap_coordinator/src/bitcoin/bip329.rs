@@ -311,8 +311,7 @@ pub fn export_labels(
         )
         .collect::<Vec<_>>();
     let mut labels = wallet
-        .labels
-        .of_wallet(key)
+        .wallet_labels(key)
         .filter(|(r, _)| is_ours(wallet, key, &unbroadcast_by_txid, r))
         .map(|(r, label)| (r.clone(), label.to_owned()))
         .collect::<BTreeMap<_, _>>();

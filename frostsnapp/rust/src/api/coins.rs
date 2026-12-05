@@ -87,8 +87,8 @@ impl SuperWallet {
         inner.set_coin_frozen(master_appkey, *outpoint, frozen)?;
         let wallet_streams = self.wallet_streams.lock().unwrap();
         if let Some(stream) = wallet_streams.get(&master_appkey) {
-            if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
-                tracing::error!(err = err.to_string(), "failed to push frozen-coin change");
+            if !stream.deliver(inner.list_transactions(master_appkey).into()) {
+                tracing::error!("failed to push frozen-coin change");
             }
         }
         Ok(())

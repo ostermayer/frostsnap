@@ -55,6 +55,12 @@ impl TestWallet {
         }
     }
 
+    /// The path to this test wallet's SQLite database.
+    pub(crate) fn db_path(&self) -> std::path::PathBuf {
+        use crate::api::bitcoin::BitcoinNetworkExt as _;
+        NETWORK.bdk_file(self._dir.path())
+    }
+
     /// Load the wallet afresh from its database, as relaunching the app does. Nothing has read
     /// the key yet, so the new wallet does not track it until something does.
     pub(crate) fn reload(&mut self) {

@@ -251,7 +251,7 @@ impl CoordSuperWallet {
     }
 
     pub(super) fn is_frozen(&self, outpoint: &OutPoint) -> bool {
-        self.frozen.contains(outpoint)
+        self.frozen.contains(outpoint) && !self.pending_deletions.is_gone_frozen(outpoint)
     }
 
     /// Read a PSBT `master_appkey` is asked to sign, refusing one that spends a frozen coin.

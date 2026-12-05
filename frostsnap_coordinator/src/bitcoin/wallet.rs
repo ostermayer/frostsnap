@@ -260,7 +260,9 @@ impl CoordSuperWallet {
                 })
                 .expect("rebuilding the index cannot fail");
             drop(db);
-            self.mark_handed_out_change_used(master_appkey);
+            if !self.key_gone(master_appkey) {
+                self.mark_handed_out_change_used(master_appkey);
+            }
 
             // again in case it found something tell electrum that it's got to start looking further.
             // This is the chain source's first sight of the key, so provide it with

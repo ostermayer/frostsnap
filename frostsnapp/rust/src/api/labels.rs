@@ -10,7 +10,8 @@ use frostsnap_coordinator::bitcoin::{
     labels::{stored_label, LabelRef},
     wallet::CoordSuperWallet,
 };
-use frostsnap_core::{MasterAppkey, WireSignTask};
+use frostsnap_core::{coordinator::FrostCoordinator, MasterAppkey, WireSignTask};
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use super::bitcoin::Transaction;
@@ -19,15 +20,14 @@ use super::signing::UnsignedTx;
 use super::super_wallet::SuperWallet;
 use crate::frb_generated::RustAutoOpaque;
 
-/// The sends of `master_appkey` the coordinator holds: being signed, or signed and not yet
+/// The sends of `master_appkey` that `coord` holds: being signed, or signed and not yet
 /// broadcast. A send already seen on the network is in the wallet's own view too, which is
 /// harmless here.
-fn unbroadcast_sends(
-    coord: &Coordinator,
+fn unbroadcast_sends_from(
+    coord: &FrostCoordinator,
     master_appkey: MasterAppkey,
 ) -> Vec<bitcoin::Transaction> {
     let key_id = master_appkey.key_id();
-    let coord = coord.0.inner();
     let signing = coord
         .active_signing_sessions()
         .filter(|session| session.key_id == key_id)
@@ -116,6 +116,8 @@ impl From<ImportSummary> for ImportSummaryFfi {
 pub enum ImportLabelsError {
     /// The file belongs to another wallet.
     OtherWallet,
+    /// The wallet was deleted before the import could write to it.
+    WalletDeleted,
     /// An earlier deletion of this wallet couldn't finish forgetting its labels and frozen
     /// coins, so nothing was imported.
     EarlierDeletion,
@@ -177,7 +179,13 @@ impl SuperWallet {
     #[frb(sync)]
     pub fn label(&self, master_appkey: MasterAppkey, r: LabelRefFfi) -> Option<String> {
         let r = r.to_ref().ok()?;
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        if let Err(err) = inner.finish_gone_deletion(master_appkey) {
+            tracing::error!(
+                err = err.to_string(),
+                "Finishing the deletion of a wallet whose key is gone failed"
+            );
+        }
         inner.label(master_appkey, &r).map(str::to_owned)
     }
 
@@ -187,10 +195,14 @@ impl SuperWallet {
     /// `outpoint` is borrowed so the caller's coin keeps it, as [`Self::set_coin_frozen`] does.
     #[frb(sync)]
     pub fn output_label(&self, master_appkey: MasterAppkey, outpoint: &OutPoint) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .output_label(master_appkey, *outpoint)
+        let mut inner = self.inner.lock().unwrap();
+        if let Err(err) = inner.finish_gone_deletion(master_appkey) {
+            tracing::error!(
+                err = err.to_string(),
+                "Finishing the deletion of a wallet whose key is gone failed"
+            );
+        }
+        inner.output_label(master_appkey, *outpoint)
     }
 
     /// Label a send signed from a PSBT, the way a send built here is labelled when it commits:
@@ -214,7 +226,14 @@ impl SuperWallet {
     #[frb(sync)]
     pub fn tx_label(&self, master_appkey: MasterAppkey, txid: String) -> Option<String> {
         let txid = Txid::from_str(&txid).ok()?;
-        self.inner.lock().unwrap().tx_label(master_appkey, txid)
+        let mut inner = self.inner.lock().unwrap();
+        if let Err(err) = inner.finish_gone_deletion(master_appkey) {
+            tracing::error!(
+                err = err.to_string(),
+                "Finishing the deletion of a wallet whose key is gone failed"
+            );
+        }
+        inner.tx_label(master_appkey, txid)
     }
 
     /// Note that the wallet is about to be deleted, with its frozen coins, before its key goes.
@@ -254,10 +273,16 @@ impl SuperWallet {
     /// `coord`, and drop the note of one whose key is still there. Run at launch.
     #[frb(ignore)]
     pub(crate) fn finish_pending_deletions(&self, coord: &Coordinator) -> Result<()> {
+        let existing = coord
+            .0
+            .inner()
+            .iter_keys()
+            .map(|key| key.key_id)
+            .collect::<HashSet<_>>();
         self.inner
             .lock()
             .unwrap()
-            .finish_pending_deletions(|key| coord.0.get_frost_key(key.key_id()).is_some())
+            .finish_pending_deletions(|key| existing.contains(&key.key_id()))
     }
 
     /// The wallet's labels and frozen coins as a BIP-329 file. Takes the coordinator for the
@@ -267,27 +292,44 @@ impl SuperWallet {
         coord: RustAutoOpaque<Coordinator>,
         master_appkey: MasterAppkey,
     ) -> String {
-        let unbroadcast = unbroadcast_sends(&coord.blocking_read(), master_appkey);
+        let unbroadcast = unbroadcast_sends_from(&coord.blocking_read().0.inner(), master_appkey);
         bip329::export_labels(&mut self.inner.lock().unwrap(), master_appkey, &unbroadcast)
     }
 
     /// Apply a BIP-329 file to the wallet. Labels and freezes both feed the wallet's views, so a
-    /// fresh [`super::super_wallet::TxState`] follows an import that changed anything.
+    /// fresh [`super::super_wallet::TxState`] follows an import that changed anything, including
+    /// a refused import that already committed an earlier deletion or address marks.
     ///
-    /// Takes the coordinator for the sends it holds that no sync has seen: committed, or signed
-    /// and not yet broadcast. Their records are the wallet's, and the wallet alone cannot tell.
+    /// Takes `coordinator`, then the wallet, and holds `coordinator` until the write finishes so
+    /// wallet deletion cannot race past the key check and leave imported labels behind.
     pub fn import_labels(
         &self,
         coord: RustAutoOpaque<Coordinator>,
         master_appkey: MasterAppkey,
         text: String,
     ) -> Result<ImportSummaryFfi, ImportLabelsError> {
-        // Read from the coordinator and let go of it before taking the wallet, so the two locks
-        // are never held together.
-        let unbroadcast = unbroadcast_sends(&coord.blocking_read(), master_appkey);
+        let coord_guard = coord.blocking_read();
+        let coord_inner = coord_guard.0.inner();
+        if coord_inner.get_frost_key(master_appkey.key_id()).is_none() {
+            tracing::warn!(reason = ?ImportLabelsError::WalletDeleted, "import refused");
+            return Err(ImportLabelsError::WalletDeleted);
+        }
+        let unbroadcast = unbroadcast_sends_from(&coord_inner, master_appkey);
         let mut inner = self.inner.lock().unwrap();
-        let summary = bip329::import_labels(&mut inner, master_appkey, &text, &unbroadcast)
-            .map_err(|err| {
+        let result = bip329::import_labels(&mut inner, master_appkey, &text, &unbroadcast);
+        match result {
+            Ok(summary) => {
+                self.push_tx_state(&mut inner, master_appkey);
+                Ok(summary.into())
+            }
+            Err(err) => {
+                let committed_partial = matches!(
+                    err,
+                    ImportError::Addresses(_)
+                        | ImportError::Labels(_)
+                        | ImportError::Freezes(_)
+                        | ImportError::Commit(_)
+                );
                 let reason = match err {
                     ImportError::OtherWallet => ImportLabelsError::OtherWallet,
                     ImportError::Deletion(_) => ImportLabelsError::EarlierDeletion,
@@ -296,21 +338,23 @@ impl SuperWallet {
                     ImportError::Freezes(_) => ImportLabelsError::FreezesNotSaved,
                     ImportError::Commit(_) => ImportLabelsError::NotCommitted,
                 };
+                if committed_partial {
+                    self.push_tx_state(&mut inner, master_appkey);
+                }
                 // The reason alone. The app's log is shared for support, so nothing from the file
                 // goes in it.
                 tracing::warn!(reason = ?reason, "import refused");
-                reason
-            })?;
-        self.push_tx_state(&mut inner, master_appkey);
-        Ok(summary.into())
+                Err(reason)
+            }
+        }
     }
 
     #[frb(ignore)]
     fn push_tx_state(&self, inner: &mut CoordSuperWallet, master_appkey: MasterAppkey) {
         let wallet_streams = self.wallet_streams.lock().unwrap();
         if let Some(stream) = wallet_streams.get(&master_appkey) {
-            if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
-                tracing::error!(err = err.to_string(), "failed to push label change");
+            if !stream.deliver(inner.list_transactions(master_appkey).into()) {
+                tracing::error!("failed to push label change");
             }
         }
     }
@@ -913,5 +957,142 @@ mod test {
             label(&w, LabelRefFfi::Tx(txid.to_string())).as_deref(),
             Some("Rent")
         );
+    }
+
+    /// Once the database recovers from a refused wallet deletion, reading a label directly
+    /// finishes the deletion instead of exposing the deleted wallet's labels.
+    #[test]
+    fn reading_labels_after_db_recovers_finishes_a_gone_deletion() {
+        let mut w = TestWallet::new();
+        let coin = w.fund(0, 100_000);
+        let tx_ref = || LabelRefFfi::Tx(coin.txid.to_string());
+        w.super_wallet
+            .set_label(w.master_appkey, tx_ref(), "KYC".into())
+            .unwrap();
+        w.super_wallet.begin_forget_wallet(w.master_appkey).unwrap();
+        let conn = rusqlite::Connection::open(w.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_forget BEFORE DELETE ON fs_labels \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        assert!(w
+            .super_wallet
+            .finish_forget_wallet(w.master_appkey)
+            .is_err());
+        conn.execute_batch("DROP TRIGGER refuse_forget").unwrap();
+        drop(conn);
+
+        assert_eq!(w.super_wallet.label(w.master_appkey, tx_ref()), None);
+        assert_eq!(
+            w.super_wallet
+                .tx_label(w.master_appkey, coin.txid.to_string()),
+            None
+        );
+        assert_eq!(w.super_wallet.output_label(w.master_appkey, &coin), None);
+        w.reload();
+        w.super_wallet.next_address(w.master_appkey);
+        assert_eq!(w.super_wallet.label(w.master_appkey, tx_ref()), None);
+    }
+
+    /// An import holds the coordinator lock until the wallet write finishes and refuses a
+    /// wallet whose key has already been deleted, so an import can never land labels on a
+    /// deleted wallet.
+    #[test]
+    fn an_import_refuses_a_deleted_wallet_and_holds_the_coordinator_until_done() {
+        use std::time::{Duration, Instant};
+
+        let Signed { w, coord, .. } = signed_wallet();
+        let coin = w.fund(0, 100_000);
+        let addr = address_of(&w, coin);
+        let file = format!(r#"{{"type":"addr","ref":"{addr}","label":"Rent"}}"#);
+
+        // Hold the wallet lock while import runs on another thread: import must hold the
+        // coordinator while waiting for the wallet, so deletion cannot race past it.
+        let held_throughout = std::thread::scope(|s| {
+            let wallet_lock = w.super_wallet.inner.lock().unwrap();
+            let import = s.spawn(|| {
+                w.super_wallet
+                    .import_labels(coord.clone(), w.master_appkey, file.clone())
+            });
+            let coord_held = || coord.blocking_read().0.coordinator.try_lock().is_err();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !coord_held() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let held = coord_held()
+                && (0..5).all(|_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    coord_held()
+                });
+            drop(wallet_lock);
+            import.join().unwrap().unwrap();
+            held
+        });
+        assert!(held_throughout, "import let go of the coordinator early");
+
+        // Deleting the wallet makes a later import fail without writing anything.
+        w.super_wallet.begin_forget_wallet(w.master_appkey).unwrap();
+        coord
+            .blocking_read()
+            .delete_key(w.master_appkey.key_id())
+            .unwrap();
+        w.super_wallet
+            .finish_forget_wallet(w.master_appkey)
+            .unwrap();
+        assert_eq!(
+            w.super_wallet
+                .import_labels(coord, w.master_appkey, file)
+                .unwrap_err(),
+            ImportLabelsError::WalletDeleted
+        );
+        assert_eq!(label(&w, LabelRefFfi::Addr(addr)), None);
+    }
+
+    /// An import that commits address marks before failing on labels still pushes a fresh
+    /// wallet state so subscribed views redraw.
+    #[test]
+    fn a_refused_import_still_pushes_tx_state_after_committing_marks_or_deletions() {
+        use crate::api::super_wallet::TxState;
+        use crate::sink_wrap::BroadcastSink;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct CountSink(Arc<AtomicUsize>);
+        impl BroadcastSink<TxState> for CountSink {
+            fn deliver(&self, _value: TxState) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let Signed { w, coord, .. } = signed_wallet();
+        let next = w.super_wallet.next_address(w.master_appkey);
+        let addr = next.address.to_string();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        w.super_wallet
+            .wallet_streams
+            .lock()
+            .unwrap()
+            .insert(w.master_appkey, Box::new(CountSink(pushes.clone())));
+
+        let conn = rusqlite::Connection::open(w.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_labels BEFORE INSERT ON fs_labels \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let file = format!(r#"{{"type":"addr","ref":"{addr}","label":"Rent"}}"#);
+        let err = w
+            .super_wallet
+            .import_labels(coord, w.master_appkey, file)
+            .unwrap_err();
+        assert_eq!(err, ImportLabelsError::LabelsNotSaved);
+        assert_eq!(w.super_wallet.next_address(w.master_appkey).index, 1);
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
     }
 }

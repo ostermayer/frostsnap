@@ -140,6 +140,13 @@ void main() {
       );
     });
 
+    test('says the wallet has been deleted', () {
+      expect(
+        importErrorText(ImportLabelsError.walletDeleted),
+        'This wallet has been deleted, so nothing was imported.',
+      );
+    });
+
     test('says an earlier deletion has to finish first', () {
       expect(
         importErrorText(ImportLabelsError.earlierDeletion),

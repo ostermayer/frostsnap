@@ -121,6 +121,8 @@ String importSummaryText(ImportSummaryFfi summary) {
 String importErrorText(ImportLabelsError error) => switch (error) {
   ImportLabelsError.otherWallet =>
     'This file belongs to another wallet, so nothing was imported.',
+  ImportLabelsError.walletDeleted =>
+    'This wallet has been deleted, so nothing was imported.',
   ImportLabelsError.earlierDeletion =>
     'Forgetting the labels and frozen coins from before this wallet was '
         'deleted failed, so nothing was imported. Try the import again.',

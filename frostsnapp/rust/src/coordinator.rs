@@ -985,21 +985,37 @@ impl FfiCoordinator {
     pub fn delete_key(&self, key_id: KeyId) -> Result<()> {
         {
             let mut coordinator = self.coordinator.lock().unwrap();
-            let mut db = self.db.lock().unwrap();
-            coordinator.staged_mutate(&mut *db, |coordinator| {
-                coordinator.delete_key(key_id);
-                Ok(())
-            })?;
+            if coordinator.get_frost_key(key_id).is_some() {
+                let mut db = self.db.lock().unwrap();
+                // Write the deletion before dropping the key from memory, so a refused database
+                // write leaves both memory and disk holding the key.
+                let delete = VecDeque::from([frostsnap_core::coordinator::StagedMutation {
+                    mutation: frostsnap_core::coordinator::Mutation::Keygen(
+                        frostsnap_core::coordinator::keys::KeyMutation::DeleteKey(key_id),
+                    ),
+                    tied_to_key: Some(key_id),
+                }]);
+                coordinator.persist_update(&mut *db, delete)?;
+                let inner = coordinator.MUTATE_NO_PERSIST();
+                inner.delete_key(key_id);
+                let _ = inner.take_staged_mutations();
+            }
         }
         {
             // Clean up backup runs for deleted key. backup_state goes before db, as in
-            // `mark_backup_complete` and `finalize_keygen`.
+            // `mark_backup_complete` and `finalize_keygen`. The key is already deleted on disk
+            // and in memory, so a cleanup failure is logged rather than failing the deletion.
             let mut backup_state = self.backup_state.lock().unwrap();
             let mut db = self.db.lock().unwrap();
-            backup_state.mutate2(&mut *db, |state, mutations| {
+            if let Err(err) = backup_state.mutate2(&mut *db, |state, mutations| {
                 state.clear_backup_run(key_id, mutations);
                 Ok(())
-            })?;
+            }) {
+                tracing::error!(
+                    err = err.to_string(),
+                    "failed to clear backup state for deleted key"
+                );
+            }
         }
 
         self.emit_key_state();
@@ -1619,5 +1635,51 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    /// Once the key itself is deleted on disk and in memory, a failure while clearing backup
+    /// runs must not make delete_key fail and leave the caller thinking the key might remain.
+    #[test]
+    fn delete_key_succeeds_even_when_clearing_backup_runs_fails() {
+        let signer = crate::test_signer::TestSigner::new(bitcoin::Network::Bitcoin);
+        let ffi = &signer.coordinator.0;
+        let key_id = signer.master_appkey.key_id();
+        {
+            let mut backup_state = ffi.backup_state.lock().unwrap();
+            let mut db = ffi.db.lock().unwrap();
+            backup_state
+                .mutate2(&mut *db, |state, mutations| {
+                    state.start_run(signer.access_structure_ref, vec![1], mutations);
+                    Ok(())
+                })
+                .unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER refuse_backup_delete BEFORE DELETE ON backup_runs \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        }
+
+        ffi.delete_key(key_id).unwrap();
+        assert!(ffi.get_frost_key(key_id).is_none());
+    }
+
+    /// If SQLite refuses deleting the key itself, the key stays in memory as well as on disk.
+    #[test]
+    fn delete_key_keeps_the_key_when_db_refuses_deleting_it() {
+        let signer = crate::test_signer::TestSigner::new(bitcoin::Network::Bitcoin);
+        let ffi = &signer.coordinator.0;
+        let key_id = signer.master_appkey.key_id();
+        ffi.db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_key_delete BEFORE DELETE ON fs_coordinator_mutations \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+
+        assert!(ffi.delete_key(key_id).is_err());
+        assert!(ffi.get_frost_key(key_id).is_some());
     }
 }

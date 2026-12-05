@@ -5,7 +5,7 @@ use super::transaction::BuildTxState;
 use super::{bitcoin::Transaction, signing::UnsignedTx};
 use crate::api::broadcast::Broadcast;
 use crate::frb_generated::{RustAutoOpaque, StreamSink};
-use crate::sink_wrap::SinkWrap;
+use crate::sink_wrap::{BroadcastSink, SinkWrap};
 use anyhow::{anyhow, Context as _, Result};
 use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
@@ -32,7 +32,7 @@ use std::{
 };
 use tracing::{event, Level};
 
-pub type WalletStreams = BTreeMap<MasterAppkey, StreamSink<TxState>>;
+pub type WalletStreams = BTreeMap<MasterAppkey, Box<dyn BroadcastSink<TxState> + Send>>;
 
 pub struct TxState {
     pub txs: Vec<Transaction>,
@@ -96,7 +96,7 @@ impl SuperWallet {
         self.wallet_streams
             .lock()
             .unwrap()
-            .insert(master_appkey, stream);
+            .insert(master_appkey, Box::new(stream));
 
         Ok(())
     }
@@ -251,11 +251,8 @@ impl SuperWallet {
         if !already_shared || !receive {
             let wallet_streams = self.wallet_streams.lock().unwrap();
             if let Some(stream) = wallet_streams.get(&master_appkey) {
-                if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
-                    tracing::error!(
-                        err = err.to_string(),
-                        "failed to push shared-address change"
-                    );
+                if !stream.deliver(inner.list_transactions(master_appkey).into()) {
+                    tracing::error!("failed to push shared-address change");
                 }
             }
         }
@@ -329,7 +326,7 @@ impl SuperWallet {
                 let wallet_streams = self.wallet_streams.lock().unwrap();
                 if let Some(stream) = wallet_streams.get(&master_appkey) {
                     let txs = inner.list_transactions(master_appkey);
-                    stream.add(txs.into()).unwrap();
+                    assert!(stream.deliver(txs.into()));
                 }
                 Ok(())
             }

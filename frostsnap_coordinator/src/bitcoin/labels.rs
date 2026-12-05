@@ -569,17 +569,30 @@ impl CoordSuperWallet {
 
     /// Whether a signing session of the wallet `master_appkey`'s send `txid` finished.
     pub fn send_signed(&self, master_appkey: MasterAppkey, txid: Txid) -> bool {
-        self.labels.send_signed(master_appkey, txid)
+        !self.key_gone(master_appkey) && self.labels.send_signed(master_appkey, txid)
     }
 
     /// Whether `outpoint` is a change output of a finished signing session of `master_appkey`.
     pub fn signed_send_change(&self, master_appkey: MasterAppkey, outpoint: OutPoint) -> bool {
-        self.labels.signed_send_change(master_appkey, outpoint)
+        !self.key_gone(master_appkey) && self.labels.signed_send_change(master_appkey, outpoint)
     }
 
     /// The label the wallet `master_appkey` keeps on `r` itself, if any.
     pub fn label(&self, master_appkey: MasterAppkey, r: &LabelRef) -> Option<&str> {
+        if self.key_gone(master_appkey) {
+            return None;
+        }
         self.labels.get(master_appkey, r)
+    }
+
+    /// Every visible label of the wallet `master_appkey`, hiding rows that belong to a deleted
+    /// wallet whose finish is still pending.
+    pub(super) fn wallet_labels(
+        &self,
+        master_appkey: MasterAppkey,
+    ) -> impl Iterator<Item = (&LabelRef, &str)> {
+        let gone = self.key_gone(master_appkey);
+        self.labels.of_wallet(master_appkey).filter(move |_| !gone)
     }
 
     /// Whether `tx` may be a send of the wallet `master_appkey`: a session recorded it as signed,

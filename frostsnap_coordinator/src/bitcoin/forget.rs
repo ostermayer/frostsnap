@@ -60,6 +60,18 @@ pub enum PendingDeletionsMutation {
 }
 
 impl PendingDeletions {
+    pub(super) fn key_gone(&self, key: MasterAppkey) -> bool {
+        self.by_key
+            .get(&key)
+            .is_some_and(|pending| pending.key_gone)
+    }
+
+    pub(super) fn is_gone_frozen(&self, outpoint: &OutPoint) -> bool {
+        self.by_key
+            .values()
+            .any(|pending| pending.key_gone && pending.frozen.contains(outpoint))
+    }
+
     fn apply(&mut self, mutation: PendingDeletionsMutation) {
         match mutation {
             PendingDeletionsMutation::Note { key, frozen } => {
@@ -217,15 +229,15 @@ impl CoordSuperWallet {
         forgotten
     }
 
+    /// Whether `master_appkey` has a pending deletion whose key is already gone.
+    pub(super) fn key_gone(&self, master_appkey: MasterAppkey) -> bool {
+        self.pending_deletions.key_gone(master_appkey)
+    }
+
     /// Finish the deletion of `master_appkey` when its note says the key is gone, before
     /// anything reads or writes the wallet again.
-    pub(super) fn finish_gone_deletion(&mut self, master_appkey: MasterAppkey) -> Result<()> {
-        let key_gone = self
-            .pending_deletions
-            .by_key
-            .get(&master_appkey)
-            .is_some_and(|pending| pending.key_gone);
-        if key_gone {
+    pub fn finish_gone_deletion(&mut self, master_appkey: MasterAppkey) -> Result<()> {
+        if self.key_gone(master_appkey) {
             self.finish_forget_wallet(master_appkey)?;
         }
         Ok(())
@@ -248,12 +260,21 @@ impl CoordSuperWallet {
     }
 
     fn forget_wallet(&mut self, master_appkey: MasterAppkey) -> Result<()> {
-        let frozen = self
+        let mut frozen = self
             .pending_deletions
             .by_key
             .get(&master_appkey)
             .map(|pending| pending.frozen.clone())
             .unwrap_or_default();
+        if self.tracks_key(master_appkey) {
+            for outpoint in self.frozen.outpoints() {
+                if self.get_txout(*outpoint).is_some_and(|txout| {
+                    self.spk_path(master_appkey, txout.script_pubkey).is_some()
+                }) {
+                    frozen.insert(*outpoint);
+                }
+            }
+        }
         let labels = vec![LabelsMutation::ForgetWallet { key: master_appkey }];
         let unfreezes = frozen
             .into_iter()
@@ -278,7 +299,13 @@ impl CoordSuperWallet {
             })
             .and_then(|()| Ok(db.execute_batch("RELEASE forget_wallet")?));
         if let Err(err) = written {
-            db.execute_batch("ROLLBACK TO forget_wallet; RELEASE forget_wallet")?;
+            if let Err(undo) = db.execute_batch("ROLLBACK TO forget_wallet; RELEASE forget_wallet")
+            {
+                tracing::error!(
+                    error = undo.to_string(),
+                    "failed to roll back a refused wallet forget"
+                );
+            }
             return Err(err);
         }
         drop(db);
@@ -420,11 +447,22 @@ mod test {
             .unwrap();
 
         assert!(f.wallet.finish_forget_wallet(key).is_err());
-        assert!(f.wallet.is_frozen(&coin), "the freeze stays with its label");
-        assert_eq!(tx_label(&f, key, coin).as_deref(), Some("KYC"));
+        assert!(
+            f.wallet.frozen.contains(&coin),
+            "the freeze stays in the store with its label until the deletion commits"
+        );
+        assert_eq!(
+            f.wallet.labels.get(key, &LabelRef::Tx(coin.txid)),
+            Some("KYC")
+        );
+        assert!(
+            !f.wallet.is_frozen(&coin) && tx_label(&f, key, coin).is_none(),
+            "public readers hide the gone wallet's rows"
+        );
         f.restart();
         f.wallet.list_addresses(key);
-        assert!(f.wallet.is_frozen(&coin));
+        assert!(f.wallet.frozen.contains(&coin));
+        assert!(!f.wallet.is_frozen(&coin));
         assert_eq!(f.wallet.pending_deletions.by_key.len(), 1, "the note stays");
     }
 
@@ -545,7 +583,11 @@ mod test {
         ));
         let change = BitcoinBip32Path::internal(NormalIndex::new(0).unwrap());
         assert!(f.wallet.hand_out_address(key, change).is_err());
-        assert_eq!(tx_label(&f, key, coin).as_deref(), Some("KYC"));
+        assert_eq!(
+            f.wallet.labels.get(key, &LabelRef::Tx(coin.txid)),
+            Some("KYC")
+        );
+        assert_eq!(tx_label(&f, key, coin), None);
         assert!(!f.wallet.is_frozen(&other));
         assert!(!f
             .wallet
@@ -639,5 +681,53 @@ mod test {
         f.restart();
         f.wallet.finish_pending_deletions(|_| true).unwrap();
         assert_eq!(tx_label(&f, key, coin), None);
+    }
+
+    /// While a wallet whose key is gone still waits for SQLite to accept its deletion, read paths
+    /// and BIP-329 export hide the deleted wallet's labels, freezes and signed-send records.
+    #[test]
+    fn a_gone_wallets_labels_and_freezes_are_hidden_while_forgetting_fails() {
+        use super::super::bip329;
+        let (mut f, key, coin) = failed_deletion(&[REFUSE_FORGET]);
+
+        assert_eq!(f.wallet.label(key, &LabelRef::Tx(coin.txid)), None);
+        assert_eq!(f.wallet.tx_label(key, coin.txid), None);
+        assert_eq!(f.wallet.output_label(key, coin), None);
+        assert!(!f.wallet.is_frozen(&coin));
+        let coins = f.wallet.list_coins(key);
+        assert_eq!(coins.len(), 1);
+        assert!(!coins[0].frozen);
+
+        let exported = bip329::export_labels(&mut f.wallet, key, &[]);
+        assert!(
+            !exported.contains("KYC"),
+            "exported deleted label: {exported}"
+        );
+        assert!(
+            !exported.contains("\"spendable\":false"),
+            "exported deleted freeze: {exported}"
+        );
+    }
+
+    /// When SQLite rolls back the transaction on its own, forgetting reports that real error
+    /// instead of replacing it with a missing-savepoint error.
+    #[test]
+    fn a_rollback_error_during_forget_keeps_the_real_database_error() {
+        let mut f = Fixture::on_disk();
+        let coin = f.fund(0, 100_000, 100);
+        let key = f.master_appkey;
+        f.wallet
+            .set_label(key, LabelRef::Tx(coin.txid), "KYC")
+            .unwrap();
+        f.wallet.begin_forget_wallet(key).unwrap();
+        sql(
+            &f,
+            "CREATE TRIGGER refuse_rollback BEFORE DELETE ON fs_labels \
+             BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END;",
+        );
+
+        let err = f.wallet.finish_forget_wallet(key).unwrap_err().to_string();
+        assert!(err.contains("disk full"), "unexpected error: {err}");
+        assert!(!err.contains("no such savepoint"), "masked error: {err}");
     }
 }
