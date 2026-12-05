@@ -7,12 +7,14 @@ import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/receive_pane.dart';
 import 'package:frostsnap/desktop/receive_parts.dart';
+import 'package:frostsnap/desktop/send_pane.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart'
     show ConfirmationTime, ScriptBuf, Transaction;
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_receive.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 
@@ -154,6 +156,82 @@ void main() {
     await tester.tap(find.text('Later'));
     await tester.pumpAndSettle();
     expect(find.byType(DesktopReceivePane), findsOneWidget);
+  }, variant: macOS);
+
+  testWidgets('Receive does not replace Send opened in the same frame', (
+    tester,
+  ) async {
+    await _pumpHome(tester);
+    _button(tester, 'Receive').onPressed!();
+    _button(tester, 'Send').onPressed!();
+    await tester.pumpAndSettle();
+    expect(find.byType(DesktopSendPane), findsOneWidget);
+    expect(find.byType(DesktopReceivePane), findsNothing);
+  }, variant: macOS);
+
+  testWidgets(
+    'Receive stays closed when another wallet is selected during the backup '
+    'prompt',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      const empty = TxState(txs: [], balance: 0, untrustedPendingBalance: 0);
+      final savings = FakeHomeWallet(
+        'Savings',
+        backupsUnfinished: true,
+        txState: empty,
+      );
+      final spending = FakeHomeWallet('Spending', txState: empty);
+      await tester.pumpWidget(
+        fakeHome([savings, spending], theme: appTheme(darkColorScheme())),
+      );
+      await tester.pumpAndSettle();
+
+      await _openReceive(tester);
+      expect(find.text('Secure your wallet'), findsOneWidget);
+
+      final home = HomeContext.of(tester.element(find.byType(WalletHome)))!;
+      home.walletListController.selectWallet(spending.keyId);
+      await tester.pump();
+
+      await tester.tap(find.text('Later'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DesktopReceivePane), findsNothing);
+      expect(home.walletViews.taskOf(savings.keyId), isNull);
+      expect(home.walletViews.taskOf(spending.keyId), isNull);
+    },
+    variant: macOS,
+  );
+
+  testWidgets('a failed clipboard write does not start the device check', (
+    tester,
+  ) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          throw PlatformException(code: 'unavailable');
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final wallet = await _pumpHome(tester);
+    await _openReceive(tester);
+    await tester.enterText(_label, 'Rent');
+    await tester.pump();
+    await tester.tap(find.text('Copy'));
+    await _settlePrompt(tester);
+    expect(wallet.labels[_address24], 'Rent');
+    expect(wallet.shared, [24]);
+    expect(wallet.verified, isEmpty);
+    expect(find.text('Verify address on device'), findsNothing);
   }, variant: macOS);
 
   testWidgets('Copy waits for a label, then hands the address out', (

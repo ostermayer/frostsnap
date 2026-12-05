@@ -15,6 +15,7 @@ import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_list_controller.dart';
 import 'package:frostsnap/wallet_receive.dart';
 
 /// Receive on the desktop, after the offer to finish the wallet's backup,
@@ -24,7 +25,18 @@ Future<void> openReceivePane(
   WalletContext walletCtx,
 ) async {
   if (!await readyToReceive(context, walletCtx)) return;
-  if (context.mounted) showReceivePane(context, walletCtx);
+  if (!context.mounted) return;
+  // Context sits above WalletHome, so the selected wallet or open task can
+  // change while the backup prompt waits.
+  final home = HomeContext.of(context);
+  if (home == null) return;
+  final selected = home.walletListController.selected;
+  if (selected is! WalletItemKey ||
+      selected.frostKey.keyId() != walletCtx.keyId) {
+    return;
+  }
+  if (home.walletViews.taskOf(walletCtx.keyId) != null) return;
+  showReceivePane(context, walletCtx);
 }
 
 /// The Receive pane on the receive address `index`, or on the next one when
@@ -236,8 +248,8 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
   Future<void> _copy() => _exclusively(() async {
     final address = _address;
     if (!await _handOut(address)) return;
-    await copyToClipboard(address.address.toString());
-    if (mounted && _isShowing(address)) _startCheck(address);
+    final copied = await copyToClipboard(address.address.toString());
+    if (copied && mounted && _isShowing(address)) _startCheck(address);
   });
 
   Future<void> _showQr() => _exclusively(() => _handOut(_address));
