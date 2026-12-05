@@ -178,34 +178,42 @@ class _TableSearchFieldState extends State<TableSearchField> {
 
   @override
   Widget build(BuildContext context) {
+    final height = _fieldHeight * columnScale(context);
     return CallbackShortcuts(
       bindings: {const SingleActivator(LogicalKeyboardKey.escape): _clear},
-      child: TextField(
-        controller: _text,
-        focusNode: _focus,
-        onChanged: (query) => widget.search.query = query,
-        decoration: InputDecoration(
-          isDense: true,
-          // No taller than the view strip beside it, so the tables keep their rows, and
-          // taller with larger text, so the text stays whole.
-          constraints: BoxConstraints(
-            maxHeight: _fieldHeight * columnScale(context),
-          ),
-          contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-          prefixIcon: const Icon(Icons.search_rounded, size: 18),
-          hintText: 'Search',
-          border: const OutlineInputBorder(),
-          suffixIcon: ListenableBuilder(
-            listenable: _text,
-            builder: (context, _) => _text.text.isEmpty
-                ? const SizedBox.shrink()
+      child: ListenableBuilder(
+        listenable: _text,
+        builder: (context, _) => TextField(
+          controller: _text,
+          focusNode: _focus,
+          onChanged: (query) => widget.search.query = query,
+          decoration: InputDecoration(
+            isDense: true,
+            // No taller than the view strip beside it, so the tables keep their rows, and
+            // taller with larger text, so the text stays whole.
+            constraints: BoxConstraints(maxHeight: height),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+            prefixIcon: const Icon(Icons.search_rounded, size: 18),
+            prefixIconConstraints: const BoxConstraints(
+              minWidth: _iconBox,
+              minHeight: _iconBox,
+            ),
+            hintText: 'Search',
+            border: const OutlineInputBorder(),
+            suffixIcon: _text.text.isEmpty
+                ? null
                 : IconButton(
                     tooltip: 'Clear search',
                     iconSize: 16,
+                    padding: EdgeInsets.zero,
                     visualDensity: VisualDensity.compact,
                     onPressed: _clear,
                     icon: const Icon(Icons.close_rounded),
                   ),
+            suffixIconConstraints: const BoxConstraints(
+              minWidth: _iconBox,
+              minHeight: _iconBox,
+            ),
           ),
         ),
       ),
@@ -214,6 +222,7 @@ class _TableSearchFieldState extends State<TableSearchField> {
 }
 
 const _fieldHeight = 32.0;
+const _iconBox = 32.0;
 
 /// The table body when a search finds nothing.
 class NoMatches extends StatelessWidget {

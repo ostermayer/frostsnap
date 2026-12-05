@@ -5,7 +5,6 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
-import 'package:frostsnap/desktop/csv_export.dart';
 import 'package:frostsnap/desktop/owned_address.dart';
 import 'package:frostsnap/desktop/table_columns.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
@@ -92,8 +91,14 @@ class _WalletViews extends StatelessWidget {
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                  child: Row(
+                  // One line while everything fits. With large text the search
+                  // and export button wrap under the view strip so the search
+                  // field keeps room to type.
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       // The same command as the menu and the keys.
                       WalletViewStrip(
@@ -101,23 +106,28 @@ class _WalletViews extends StatelessWidget {
                         onChanged: (choice) =>
                             Actions.maybeInvoke(context, choice.intent),
                       ),
-                      Expanded(
-                        child: Align(
-                          alignment: AlignmentDirectional.centerEnd,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(
-                              maxWidth: _searchWidth,
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: 8,
+                        children: [
+                          Flexible(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: _searchWidth * columnScale(context),
+                              ),
+                              child: TableSearchField(search: search),
                             ),
-                            child: TableSearchField(search: search),
                           ),
-                        ),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        tooltip: 'Export ${view.label} as CSV…',
-                        onPressed: () =>
-                            exportCsv(context, walletCtx, _csvOf(view)),
-                        icon: const Icon(Icons.file_download_outlined),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: 'Export ${view.label} as CSV…',
+                            onPressed: () => Actions.maybeInvoke(
+                              context,
+                              _csvIntentOf(view),
+                            ),
+                            icon: const Icon(Icons.file_download_outlined),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -145,10 +155,10 @@ class _WalletViews extends StatelessWidget {
 /// As wide as the search field gets: room for an address or a txid's start.
 const _searchWidth = 280.0;
 
-CsvExport _csvOf(WalletView view) => switch (view) {
-  WalletView.transactions => CsvExport.transactions,
-  WalletView.coins => CsvExport.coins,
-  WalletView.addresses => CsvExport.addresses,
+Intent _csvIntentOf(WalletView view) => switch (view) {
+  WalletView.transactions => const ExportTransactionsCsvIntent(),
+  WalletView.coins => const ExportCoinsCsvIntent(),
+  WalletView.addresses => const ExportAddressesCsvIntent(),
 };
 
 /// Where [walletCtx]'s [table] keeps its column widths and sort.

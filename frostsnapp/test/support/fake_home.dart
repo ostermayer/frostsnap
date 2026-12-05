@@ -84,6 +84,10 @@ class FakeHomeWallet {
   final List<AddressRow> receiveRows;
   final List<AddressRow> changeRows;
 
+  /// Whether [SuperWallet.getAddressInfo] also derives receive rows beyond the
+  /// bridge's test address #24.
+  final bool deriveReceiveInfo;
+
   late final masterAppkey = MasterAppkey(
     field0: U8Array65(Uint8List(65)..[1] = name.hashCode & 0xff),
   );
@@ -101,6 +105,7 @@ class FakeHomeWallet {
     this.refuseFreezing = const {},
     this.receiveRows = const [],
     this.changeRows = const [],
+    this.deriveReceiveInfo = false,
   });
 
   /// Pushes a wallet update, as a sync that finds a transaction does.
@@ -331,12 +336,25 @@ class _FakeSuperWallet implements SuperWallet {
   @override
   int addressScanAhead() => 50;
 
-  /// Always the bridge's test address, #24: Dart cannot make another.
+  /// Returns the bridge's test address at #24, and when [FakeHomeWallet.deriveReceiveInfo]
+  /// is set, derives any receive row in [FakeHomeWallet.receiveRows].
   @override
   AddressInfo? getAddressInfo({
     required MasterAppkey masterAppkey,
     required int index,
-  }) => index == 24 ? SuperWallet.testAddressInfo() : null;
+  }) {
+    if (index == 24) return SuperWallet.testAddressInfo();
+    if (!wallet.deriveReceiveInfo) return null;
+    for (final row in wallet.receiveRows) {
+      if (row.index == index) {
+        final parsed = Address.fromString(s: row.address, network: network);
+        if (parsed != null) {
+          return _FakeAddressInfo(row.index, parsed, external: true);
+        }
+      }
+    }
+    return null;
+  }
 
   @override
   void setCoinFrozen({
@@ -449,6 +467,10 @@ class _FakeAddressInfo implements AddressInfo {
   final bool external;
 
   _FakeAddressInfo(this.index, this.address, {required this.external});
+
+  @override
+  Uint32List get derivationPath =>
+      Uint32List.fromList([0, 0, external ? 0 : 1, index]);
 
   @override
   bool get used => false;

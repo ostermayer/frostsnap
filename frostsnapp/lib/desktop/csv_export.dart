@@ -177,8 +177,18 @@ Future<void> exportCsv(
   WalletContext walletCtx,
   CsvExport what,
 ) async {
+  // Capture before awaiting so async continuations never call HomeContext.of.
+  final wallets = context
+      .getInheritedWidgetOfExactType<HomeContext>()
+      ?.walletListController;
   if (!await _confirmExport(context, what) || !context.mounted) return;
   final walletName = walletCtx.wallet.frostKey()?.keyName() ?? '';
+  void showError(String message) {
+    if (rootNavKey.currentState?.overlay != null) {
+      showErrorSnackbar(context, message);
+    }
+  }
+
   try {
     // Read before the picker opens: the file holds the wallet as it was when the user asked.
     final csv = walletCsv(walletCtx, what);
@@ -186,31 +196,29 @@ Future<void> exportCsv(
       dialogTitle: 'Export ${what.noun} as CSV',
       fileName: walletFileName(walletName, '${what.noun}.csv'),
     );
-    if (path == null || !context.mounted) return;
+    if (path == null) return;
+    if (!context.mounted && rootNavKey.currentState?.overlay == null) return;
     // A desktop picker leaves the app usable. As with labels, nothing is written once the
     // user has moved to another wallet.
-    if (_showing(context) != walletCtx.keyId) {
-      showErrorSnackbar(
-        context,
+    if (_selectedWallet(wallets) != walletCtx.keyId) {
+      showError(
         'The wallet changed while the file was being picked, so nothing was saved.',
       );
       return;
     }
     await File(path).writeAsString(csv, flush: true);
   } catch (e) {
-    if (context.mounted) {
-      showErrorSnackbar(context, 'Exporting the ${what.noun} failed. $e');
-    }
+    showError('Exporting the ${what.noun} failed. $e');
     return;
   }
-  if (context.mounted) {
+  if (rootNavKey.currentState?.overlay != null) {
     showMessageSnackbar(context, 'The ${what.noun} were saved as CSV.');
   }
 }
 
 /// The wallet selected in the sidebar.
-KeyId? _showing(BuildContext context) =>
-    switch (HomeContext.of(context)?.walletListController.selected) {
+KeyId? _selectedWallet(WalletListController? wallets) =>
+    switch (wallets?.selected) {
       WalletItemKey item => item.frostKey.keyId(),
       _ => null,
     };

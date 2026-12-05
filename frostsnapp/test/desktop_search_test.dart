@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/coins_table.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -17,6 +18,7 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet.dart';
 
 import 'support/coin_fakes.dart' show FakeOutPoint;
 import 'support/fake_home.dart' hide FakeOutPoint;
@@ -885,6 +887,86 @@ void main() {
     views.dispose();
     expect(() => walletSearch.addListener(() {}), throwsFlutterError);
   });
+
+  testWidgets('an empty search field omits suffixIcon', (tester) async {
+    tester.view.physicalSize = desktopMinWindowSize;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      fakeHome([
+        FakeHomeWallet(
+          'Savings',
+          txState: TxState(
+            txs: [FakeTx('aaaa', delta: 1000)],
+            balance: 1000,
+            untrustedPendingBalance: 0,
+          ),
+        ),
+      ], theme: appTheme(darkColorScheme())),
+    );
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(Duration.zero);
+    }
+    final textField = tester.widget<TextField>(
+      find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(TextField),
+      ),
+    );
+    expect(textField.decoration?.suffixIcon, isNull);
+  }, variant: macOS);
+
+  testWidgets(
+    'at 2.5x text scale in the smallest window, the search field keeps typing width',
+    (tester) async {
+      tester.view.physicalSize = desktopMinWindowSize;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 2.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+      // Ignore overflows inside the unchanged mobile drawer, as desktop_window_test does.
+      final overflows = <String>[];
+      final previous = FlutterError.onError;
+      FlutterError.onError = (details) {
+        final inDrawer = (details.informationCollector?.call() ?? const []).any(
+          (node) =>
+              node.value is DebugCreator &&
+              (node.value as DebugCreator).element
+                      .findAncestorWidgetOfExactType<WalletDrawer>() !=
+                  null,
+        );
+        if (!inDrawer) overflows.add(details.exceptionAsString());
+      };
+      try {
+        await tester.pumpWidget(
+          fakeHome([
+            FakeHomeWallet(
+              'Savings',
+              txState: TxState(
+                txs: [FakeTx('aaaa', delta: 1000)],
+                balance: 1000,
+                untrustedPendingBalance: 0,
+              ),
+            ),
+          ], theme: appTheme(darkColorScheme())),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+      } finally {
+        FlutterError.onError = previous;
+      }
+      expect(overflows, isEmpty);
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+      expect(tester.getSize(editable).width, greaterThanOrEqualTo(150));
+    },
+    variant: macOS,
+  );
 }
 
 /// A transaction that counts the rows built for it: building one asks for its recipients.

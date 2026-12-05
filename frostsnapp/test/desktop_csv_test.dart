@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/csv_export.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
+import 'package:frostsnap/desktop/table_search.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
@@ -14,6 +16,7 @@ import 'package:frostsnap/theme.dart';
 import 'support/coin_fakes.dart' show FakeOutPoint;
 import 'support/fake_home.dart' as home;
 import 'support/fakes.dart';
+import 'support/native_menu.dart';
 import 'support/rust_lib.dart';
 
 /// Saves where the test says, and notes the name the app suggested.
@@ -23,6 +26,10 @@ class _Picker extends FilePicker {
 
   /// What the user does while the picker is open.
   void Function()? meanwhile;
+
+  /// When set, [saveFile] waits on this so the test can pump frames while the
+  /// picker is open.
+  Completer<String?>? pending;
 
   _Picker(this.saveTo);
 
@@ -38,6 +45,7 @@ class _Picker extends FilePicker {
   }) async {
     suggested = fileName;
     meanwhile?.call();
+    if (pending case final wait?) return wait.future;
     return saveTo;
   }
 }
@@ -260,5 +268,236 @@ void main() {
       );
     },
     variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'File > Export Addresses as CSV exports receive and change derivations',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final dir = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('csv'),
+      ))!;
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final picker = _Picker('${dir.path}/addresses.csv');
+      FilePicker.platform = picker;
+      const receiveAddr = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+      const changeAddr =
+          'bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3';
+      final wallet =
+          home.FakeHomeWallet(
+              'Savings',
+              txState: const TxState(
+                txs: [],
+                balance: 0,
+                untrustedPendingBalance: 0,
+              ),
+              deriveReceiveInfo: true,
+              receiveRows: const [
+                AddressRow(
+                  index: 0,
+                  address: receiveAddr,
+                  isChange: false,
+                  used: true,
+                  txCount: 1,
+                  balance: 5000,
+                  isNext: false,
+                ),
+              ],
+              changeRows: const [
+                AddressRow(
+                  index: 7,
+                  address: changeAddr,
+                  isChange: true,
+                  used: true,
+                  txCount: 2,
+                  balance: 900,
+                  isNext: false,
+                ),
+              ],
+            )
+            ..labels[receiveAddr] = 'Paycheck'
+            ..labels[changeAddr] = 'Change, #7';
+      await tester.pumpWidget(
+        home.fakeHome([wallet], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      await tester.tap(find.text('File'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Export Addresses as CSV…'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(picker.suggested, 'Savings-addresses.csv');
+      final saved = (await tester.runAsync(
+        () => File('${dir.path}/addresses.csv').readAsString(),
+      ))!;
+      expect(lines(saved), [
+        'Index,Payment Address,Derivation,Label,Transactions,Balance (sats)',
+        '0,$receiveAddr,0/0/0/0,Paycheck,1,5000',
+        '7,$changeAddr,0/0/1/7,"Change, #7",2,900',
+      ]);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'the toolbar CSV button reports a wallet switch and saves if switched back',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final dir = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('csv'),
+      ))!;
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final switchedPath = '${dir.path}/switched.csv';
+      final returnedPath = '${dir.path}/returned.csv';
+      const quiet = TxState(txs: [], balance: 0, untrustedPendingBalance: 0);
+      await tester.pumpWidget(
+        home.fakeHome([
+          home.FakeHomeWallet('Savings', txState: quiet),
+          home.FakeHomeWallet('Spending', txState: quiet),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final wallets = HomeContext.of(
+        tester.element(find.byType(DesktopWalletView)),
+      )!.walletListController;
+
+      // Switch to another wallet while the picker is open and let the view unmount.
+      final switched = Completer<String?>();
+      FilePicker.platform = _Picker(null)..pending = switched;
+      await tester.tap(find.byTooltip('Export Transactions as CSV…'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      wallets.selectedIndex = 1;
+      await tester.pump();
+      switched.complete(switchedPath);
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'The wallet changed while the file was being picked, so nothing was saved.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        (await tester.runAsync(() => File(switchedPath).exists()))!,
+        isFalse,
+      );
+      // Let the error snackbar clear before the second export.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      // Switch back to Savings, start export, switch away and back while the picker is open.
+      wallets.selectedIndex = 0;
+      await tester.pumpAndSettle();
+      final returned = Completer<String?>();
+      FilePicker.platform = _Picker(null)..pending = returned;
+      await tester.tap(find.byTooltip('Export Transactions as CSV…'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      wallets.selectedIndex = 1;
+      await tester.pump();
+      wallets.selectedIndex = 0;
+      await tester.pump();
+      returned.complete(returnedPath);
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(
+        (await tester.runAsync(() => File(returnedPath).exists()))!,
+        isTrue,
+      );
+      expect(find.text('The transactions were saved as CSV.'), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'macOS File > Export Coins as CSV works while the search field has focus',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final menu = NativeMenu(tester);
+      final dir = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('csv'),
+      ))!;
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final picker = _Picker('${dir.path}/mac-coins.csv');
+      FilePicker.platform = picker;
+      await tester.pumpWidget(
+        home.fakeHome([
+          home.FakeHomeWallet(
+            'Savings',
+            txState: const TxState(
+              txs: [],
+              balance: 0,
+              untrustedPendingBalance: 0,
+            ),
+            coins: [
+              Coin(
+                outpoint: home.FakeOutPoint('${'ef' * 32}:0'),
+                value: 3000,
+                address: 'bc1qmac',
+                isChange: false,
+                derivationIndex: 0,
+                confirmationHeight: 100,
+                confirmationTime: 1700000000,
+                frozen: false,
+                label: 'Mac',
+              ),
+            ],
+          ),
+        ], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      final editable = find.descendant(
+        of: find.byType(TableSearchField),
+        matching: find.byType(EditableText),
+      );
+      await tester.tap(editable);
+      await tester.pump();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+
+      await menu.select(tester, 'Export Coins as CSV…');
+      await tester.pumpAndSettle();
+      expect(find.text('Export coins as CSV'), findsOneWidget);
+      await tester.tap(find.text('Save'));
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(
+        (await tester.runAsync(
+          () => File('${dir.path}/mac-coins.csv').exists(),
+        ))!,
+        isTrue,
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
 }
