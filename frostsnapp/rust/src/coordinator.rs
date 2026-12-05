@@ -438,7 +438,7 @@ impl FfiCoordinator {
                             usb_sender.send(send_message);
                         }
                         CoordinatorSend::ToUser(msg) => {
-                            ui_stack.process_to_user_message(msg);
+                            deliver_to_user_message(&mut ui_stack, msg);
                         }
                     }
                 }
@@ -1392,12 +1392,14 @@ impl FfiCoordinator {
                     device_id,
                     access_structure_ref: assid,
                     share_index,
+                    enter_physical_id,
                 },
             ) = &to_user
             {
                 return device_id == phase.from
                     && assid == access_structure_ref
-                    && share_index == phase.backup.share_image.index;
+                    && share_index == phase.backup.share_image.index
+                    && enter_physical_id == Some(phase.backup.enter_physical_id);
             }
             false
         };
@@ -1682,6 +1684,32 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
     api::coordinator::KeyState { keys, restoring }
 }
 
+/// Delivers `msg` to `ui_stack` and finishes the backup entry that a confirmed save or
+/// consolidation came from before `ui_stack.poll()` runs. Because the save's waiter sits above
+/// the entry and takes the reply first, finishing the entry here stops an unplug in the same poll
+/// from sending Cancel to the device that confirmed the save.
+fn deliver_to_user_message(ui_stack: &mut UiStack, msg: CoordinatorToUserMessage) {
+    let confirmed_entry = match &msg {
+        CoordinatorToUserMessage::Restoration(ToUserRestoration::PhysicalBackupSaved {
+            enter_physical_id,
+            ..
+        }) => Some(*enter_physical_id),
+        CoordinatorToUserMessage::Restoration(ToUserRestoration::FinishedConsolidation {
+            enter_physical_id: Some(enter_physical_id),
+            ..
+        }) => Some(*enter_physical_id),
+        _ => None,
+    };
+    ui_stack.process_to_user_message(msg);
+    if let Some(enter_physical_id) = confirmed_entry {
+        if let Some(entry) = ui_stack
+            .find_mut(|entry: &EnterPhysicalBackup| entry.enter_physical_id() == enter_physical_id)
+        {
+            entry.finish();
+        }
+    }
+}
+
 /// Waits for the answer from [`FfiCoordinator::send_with_waiter`]. False if nothing was sent, or
 /// the device went before it confirmed.
 fn confirmed(confirmation: Option<Waiter>) -> bool {
@@ -1943,13 +1971,6 @@ mod test {
         assert!(join_in_time(saving));
 
         let mut ui_stack = ffi.ui_stack.lock().unwrap();
-        assert!(matches!(
-            ui_stack
-                .get_mut::<EnterPhysicalBackup>()
-                .unwrap()
-                .is_complete(),
-            Some(frostsnap_coordinator::Completion::Success)
-        ));
         assert!(!ui_stack.clean_finished());
         assert!(ui_stack.get_mut::<EnterPhysicalBackup>().is_none());
     }
@@ -2191,7 +2212,7 @@ mod test {
     /// As the worker hands a message for the user to the UI protocols.
     fn tell_user(ffi: &FfiCoordinator, message: CoordinatorToUserMessage) {
         let mut ui_stack = ffi.ui_stack.lock().unwrap();
-        ui_stack.process_to_user_message(message);
+        deliver_to_user_message(&mut ui_stack, message);
         end_worker_poll(&mut ui_stack);
     }
 
@@ -2990,5 +3011,130 @@ mod test {
             .find_mut(|entry: &EnterPhysicalBackup| entry.enter_physical_id() == newer_id)
             .expect("newer entry should still be on the stack");
         assert!(newer.is_complete().is_none());
+    }
+
+    /// Runs one worker poll where `device` both disconnected and sent `message`, returning what
+    /// `ui_stack.poll()` emitted and whether `clean_finished()` asked for cancel-all.
+    fn unplug_and_device_says_in_same_poll(
+        ffi: &FfiCoordinator,
+        device: DeviceId,
+        message: DeviceToCoordinatorMessage,
+    ) -> (Vec<CoordinatorSendMessage>, bool) {
+        let mut coordinator = ffi.coordinator.lock().unwrap();
+        let mut db = ffi.db.lock().unwrap();
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        {
+            let mut device_list = ffi.device_list.lock().unwrap();
+            device_list.consume_manager_event(DeviceChange::Disconnected { id: device });
+            ui_stack.disconnected(device);
+        }
+        let sends = coordinator
+            .staged_mutate(&mut *db, |coordinator| {
+                Ok(coordinator.recv_device_message(device, message).unwrap())
+            })
+            .unwrap();
+        drop(coordinator);
+        drop(db);
+        for send in sends {
+            if let CoordinatorSend::ToUser(msg) = send {
+                deliver_to_user_message(&mut ui_stack, msg);
+            }
+        }
+        let outgoing = ui_stack.poll();
+        let cancel_all = ui_stack.clean_finished();
+        (outgoing, cancel_all)
+    }
+
+    /// A confirmation and an unplug in the same worker poll must finish the backup entry before
+    /// `ui_stack.poll()` runs, or the entry sends Cancel to the device that saved.
+    #[test]
+    fn a_save_confirmed_in_the_same_poll_as_an_unplug_sends_no_cancel() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        plug_in(&ffi, DEVICE);
+        ffi.tell_device_to_enter_physical_backup(DEVICE, "d", ())
+            .unwrap();
+        // Poll the entry so it has sent its request, as in the real worker.
+        let _ = ffi.ui_stack.lock().unwrap().poll();
+        let phase = {
+            let mut ui_stack = ffi.ui_stack.lock().unwrap();
+            let entry = ui_stack.get_mut::<EnterPhysicalBackup>().unwrap();
+            let phase = PhysicalBackupPhase {
+                backup: message::EnteredPhysicalBackup {
+                    enter_physical_id: entry.enter_physical_id(),
+                    share_image: share_image(&key, 1),
+                },
+                from: DEVICE,
+            };
+            ui_stack.process_to_user_message(CoordinatorToUserMessage::Restoration(
+                ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+            ));
+            phase
+        };
+
+        let saving = save_physical_backup(&ffi, phase, restoration_id);
+        let (outgoing, cancel_all) =
+            unplug_and_device_says_in_same_poll(&ffi, DEVICE, saved_message(phase));
+
+        assert!(join_in_time(saving));
+        assert!(
+            outgoing.is_empty(),
+            "sent messages to the device that just saved: {outgoing:?}"
+        );
+        assert!(!cancel_all);
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .is_none());
+    }
+
+    /// A consolidation confirmed in the same worker poll as an unplug also sends no Cancel.
+    #[test]
+    fn a_consolidation_confirmed_in_the_same_poll_as_an_unplug_sends_no_cancel() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let access_structure_ref = restore_from_physical_backups(&ffi, &key);
+        plug_in(&ffi, DEVICE);
+        ffi.tell_device_to_enter_physical_backup(DEVICE, "d", ())
+            .unwrap();
+        let _ = ffi.ui_stack.lock().unwrap().poll();
+        let phase = {
+            let mut ui_stack = ffi.ui_stack.lock().unwrap();
+            let entry = ui_stack.get_mut::<EnterPhysicalBackup>().unwrap();
+            let phase = PhysicalBackupPhase {
+                backup: message::EnteredPhysicalBackup {
+                    enter_physical_id: entry.enter_physical_id(),
+                    share_image: share_image(&key, 3),
+                },
+                from: DEVICE,
+            };
+            ui_stack.process_to_user_message(CoordinatorToUserMessage::Restoration(
+                ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+            ));
+            phase
+        };
+
+        let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
+        let (outgoing, cancel_all) = unplug_and_device_says_in_same_poll(
+            &ffi,
+            DEVICE,
+            consolidated_message(access_structure_ref, phase),
+        );
+
+        assert!(join_in_time(consolidating).unwrap());
+        assert!(
+            outgoing.is_empty(),
+            "sent messages to the device that just consolidated: {outgoing:?}"
+        );
+        assert!(!cancel_all);
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .is_none());
     }
 }

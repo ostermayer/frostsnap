@@ -202,7 +202,7 @@ pub struct State {
     pub(super) pending_physical_consolidations: BTreeSet<PendingConsolidation>,
     /// For when we ask a device to enter a backup and we plan to immediately consolidate it because
     /// we already know the access structure.
-    tmp_waiting_consolidate: BTreeSet<PendingConsolidation>,
+    tmp_waiting_consolidate: BTreeMap<PendingConsolidation, EnterPhysicalId>,
 
     pub(super) tmp_waiting_save:
         BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2, EnterPhysicalId)>,
@@ -370,7 +370,7 @@ impl State {
             .retain(|consolidation| consolidation.access_structure_ref.key_id != key_id);
 
         self.tmp_waiting_consolidate
-            .retain(|consolidation| consolidation.access_structure_ref.key_id != key_id);
+            .retain(|consolidation, _| consolidation.access_structure_ref.key_id != key_id);
     }
 
     pub fn clear_tmp_data(&mut self) {
@@ -516,7 +516,7 @@ impl FrostCoordinator {
         let PhysicalBackupPhase {
             backup:
                 EnteredPhysicalBackup {
-                    enter_physical_id: _,
+                    enter_physical_id,
                     share_image,
                 },
             from,
@@ -532,13 +532,14 @@ impl FrostCoordinator {
         let key_name = frost_key.key_name.clone();
         let purpose = frost_key.purpose;
 
-        self.restoration
-            .tmp_waiting_consolidate
-            .insert(PendingConsolidation {
+        self.restoration.tmp_waiting_consolidate.insert(
+            PendingConsolidation {
                 device_id: from,
                 access_structure_ref,
                 share_index: share_image.index,
-            });
+            },
+            enter_physical_id,
+        );
 
         Ok(TellDeviceConsolidateBackup {
             device_id: from,
@@ -960,7 +961,7 @@ impl FrostCoordinator {
                 // 1. We've just asked the device to enter a backup for a access structure we knew about when we asked them
                 // 2. We asked them earlier to enter it before we have restored the access structure
                 // and now we've connected the device again we need to consolidate before we use it.
-                if self
+                let enter_physical_id = if let Some(enter_physical_id) = self
                     .restoration
                     .tmp_waiting_consolidate
                     .remove(&consolidation)
@@ -970,6 +971,7 @@ impl FrostCoordinator {
                         device_id: from,
                         share_index,
                     }));
+                    Some(enter_physical_id)
                 } else if self
                     .restoration
                     .pending_physical_consolidations
@@ -978,12 +980,13 @@ impl FrostCoordinator {
                     self.mutate(Mutation::Restoration(
                         RestorationMutation::DeviceFinishedConsolidation(consolidation),
                     ));
+                    None
                 } else {
                     return Err(Error::coordinator_invalid_message(
                         message.kind(),
                         "not waiting for device to consolidate",
                     ));
-                }
+                };
 
                 Ok(vec![CoordinatorSend::ToUser(
                     CoordinatorToUserMessage::Restoration(
@@ -991,6 +994,7 @@ impl FrostCoordinator {
                             device_id: from,
                             access_structure_ref,
                             share_index,
+                            enter_physical_id,
                         },
                     ),
                 )])
@@ -1289,6 +1293,7 @@ pub enum ToUserRestoration {
         device_id: DeviceId,
         access_structure_ref: AccessStructureRef,
         share_index: ShareIndex,
+        enter_physical_id: Option<EnterPhysicalId>,
     },
 }
 
