@@ -204,7 +204,8 @@ pub struct State {
     /// we already know the access structure.
     tmp_waiting_consolidate: BTreeSet<PendingConsolidation>,
 
-    pub(super) tmp_waiting_save: BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2)>,
+    pub(super) tmp_waiting_save:
+        BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2, EnterPhysicalId)>,
     /// Shares whose save to a restoration the device never confirmed. The device may hold them
     /// there, so they are kept for that restoration, though not counted as on any device, until
     /// it is deleted or one of them is confirmed in it.
@@ -461,17 +462,22 @@ impl FrostCoordinator {
         };
 
         let PhysicalBackupPhase {
-            backup: EnteredPhysicalBackup { share_image, .. },
+            backup:
+                EnteredPhysicalBackup {
+                    enter_physical_id,
+                    share_image,
+                },
             from,
         } = phase;
 
         // Prepare the HeldShare
         let held_share = state.prepare_save_physical_backup(from, share_image);
 
-        // Save the restoration_id and held_share for when the device confirms
-        self.restoration
-            .tmp_waiting_save
-            .insert((from, share_image), (restoration_id, held_share.clone()));
+        // Save the restoration_id, held_share, and entry id for when the device confirms
+        self.restoration.tmp_waiting_save.insert(
+            (from, share_image),
+            (restoration_id, held_share.clone(), enter_physical_id),
+        );
 
         vec![CoordinatorSend::ToDevice {
             message: CoordinatorToDeviceMessage::Restoration(
@@ -486,7 +492,7 @@ impl FrostCoordinator {
     /// refused: what the device holds shows when it is next asked. Until then the share is kept
     /// for the restoration, so no other can take it.
     pub fn stop_waiting_for_save(&mut self, device_id: DeviceId, share_image: ShareImage) {
-        if let Some((restoration_id, _)) = self
+        if let Some((restoration_id, _, _)) = self
             .restoration
             .tmp_waiting_save
             .remove(&(device_id, share_image))
@@ -910,7 +916,7 @@ impl FrostCoordinator {
                 )])
             }
             DeviceRestoration::PhysicalSaved(share_image) => {
-                if let Some((restoration_id, held_share)) = self
+                if let Some((restoration_id, held_share, enter_physical_id)) = self
                     .restoration
                     .tmp_waiting_save
                     .remove(&(from, share_image))
@@ -929,6 +935,7 @@ impl FrostCoordinator {
                                 device_id: from,
                                 restoration_id,
                                 share_index: share_image.index,
+                                enter_physical_id,
                             },
                         ),
                     )])
@@ -1276,6 +1283,7 @@ pub enum ToUserRestoration {
         device_id: DeviceId,
         restoration_id: RestorationId,
         share_index: ShareIndex,
+        enter_physical_id: EnterPhysicalId,
     },
     FinishedConsolidation {
         device_id: DeviceId,

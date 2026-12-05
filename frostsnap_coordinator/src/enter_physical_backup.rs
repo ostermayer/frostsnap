@@ -191,9 +191,21 @@ impl UiProtocol for EnterPhysicalBackup {
                 true
             }
             CoordinatorToUserMessage::Restoration(
-                restoration::ToUserRestoration::PhysicalBackupSaved { device_id, .. },
-            ) if device_id == self.chosen_device => {
+                restoration::ToUserRestoration::PhysicalBackupSaved {
+                    device_id,
+                    share_index,
+                    enter_physical_id,
+                    ..
+                },
+            ) if device_id == self.chosen_device
+                && enter_physical_id == self.enter_physical_id
+                && self
+                    .entered
+                    .as_ref()
+                    .is_some_and(|phase| phase.backup.share_image.index == share_index) =>
+            {
                 self.saved = true;
+                self.abort = None;
                 self.emit_state();
                 true
             }
@@ -502,5 +514,47 @@ mod test {
         entry.connected(CHOSEN, DeviceMode::Blank);
         assert!(matches!(entry.is_complete(), Some(Completion::Success)));
         assert!(entry.poll().is_empty(), "the saved device needs no Cancel");
+    }
+
+    /// A `PhysicalBackupSaved` for the same device must not be taken by another entry that
+    /// didn't ask for that save.
+    #[test]
+    fn another_saves_reply_does_not_finish_an_entry() {
+        let mut entry = entry();
+        let share_one = frostsnap_core::schnorr_fun::frost::ShareIndex::try_from(1u32).unwrap();
+        let share_two = frostsnap_core::schnorr_fun::frost::ShareIndex::try_from(2u32).unwrap();
+        let saved_for = |enter_physical_id, share_index| {
+            CoordinatorToUserMessage::Restoration(
+                restoration::ToUserRestoration::PhysicalBackupSaved {
+                    device_id: CHOSEN,
+                    restoration_id: frostsnap_core::RestorationId([7; 16]),
+                    share_index,
+                    enter_physical_id,
+                },
+            )
+        };
+
+        // Nothing entered yet, so even a reply carrying our id cannot finish the entry.
+        assert!(!entry.process_to_user_message(saved_for(entry.enter_physical_id(), share_one)));
+        assert!(entry.is_complete().is_none());
+
+        let phase = entered_phase(&entry);
+        entry.process_to_user_message(CoordinatorToUserMessage::Restoration(
+            restoration::ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+        ));
+
+        // Another entry's save for the same device and share index does not match.
+        let other_id = EnterPhysicalId::new(&mut rand::thread_rng());
+        assert_ne!(other_id, entry.enter_physical_id());
+        assert!(!entry.process_to_user_message(saved_for(other_id, share_one)));
+        assert!(entry.is_complete().is_none());
+
+        // A reply for a different share index does not match.
+        assert!(!entry.process_to_user_message(saved_for(entry.enter_physical_id(), share_two)));
+        assert!(entry.is_complete().is_none());
+
+        // The reply matching our own entry and entered share finishes the entry.
+        assert!(entry.process_to_user_message(saved_for(entry.enter_physical_id(), share_one)));
+        assert!(matches!(entry.is_complete(), Some(Completion::Success)));
     }
 }

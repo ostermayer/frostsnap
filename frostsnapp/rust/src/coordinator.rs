@@ -1317,12 +1317,14 @@ impl FfiCoordinator {
                     device_id,
                     restoration_id: rid,
                     share_index,
+                    enter_physical_id,
                 },
             ) = &to_user
             {
                 return device_id == phase.from
                     && rid == restoration_id
-                    && share_index == phase.backup.share_image.index;
+                    && share_index == phase.backup.share_image.index
+                    && enter_physical_id == phase.backup.enter_physical_id;
             }
             false
         };
@@ -2071,9 +2073,9 @@ mod test {
         let ffi = ffi_coordinator();
         let key_states = KeyStates::default();
         ffi.sub_key_events(key_states.clone());
+        let key = backed_up_key(&ffi);
         let device_id = DeviceId([2; 33]);
-        ffi.tell_device_to_enter_physical_backup(device_id, "d", ())
-            .unwrap();
+        let phase = entered_backup(&ffi, device_id, share_image(&key, 1));
 
         // Hold `coordinator` as `cancel_protocol` does, and deliver the save as the worker does.
         let coordinator = ffi.coordinator.lock().unwrap();
@@ -2084,7 +2086,8 @@ mod test {
                     CoordinatorToUserMessage::Restoration(ToUserRestoration::PhysicalBackupSaved {
                         device_id,
                         restoration_id: RestorationId([4; 16]),
-                        share_index: frostsnap_core::schnorr_fun::fun::s!(1).public(),
+                        share_index: phase.backup.share_image.index,
+                        enter_physical_id: phase.backup.enter_physical_id,
                     }),
                 )
             }
@@ -2241,6 +2244,7 @@ mod test {
             device_id,
             restoration_id: RestorationId([4; 16]),
             share_index: ShareIndex::try_from(1u32).unwrap(),
+            enter_physical_id: frostsnap_core::EnterPhysicalId([5; 16]),
         })
     }
 
@@ -2952,5 +2956,39 @@ mod test {
             .unwrap()
             .get_mut::<EnterPhysicalBackup>()
             .is_none());
+    }
+
+    /// A newer entry sitting on the stack above an earlier save's waiter for the same device must
+    /// not steal the earlier save's `PhysicalBackupSaved` reply.
+    #[test]
+    fn a_newer_entry_does_not_steal_an_earlier_saves_confirmation() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        plug_in(&ffi, DEVICE);
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
+        let saving = save_physical_backup(&ffi, phase, restoration_id);
+
+        // A second entry for the same device goes on the stack above the first save's waiter.
+        ffi.tell_device_to_enter_physical_backup(DEVICE, "d", ())
+            .unwrap();
+        let newer_id = ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .unwrap()
+            .enter_physical_id();
+        assert_ne!(newer_id, phase.backup.enter_physical_id);
+
+        device_says(&ffi, DEVICE, saved_message(phase));
+        assert!(join_in_time(saving));
+
+        // The newer entry is still alive and didn't mark itself saved from the first save's reply.
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let newer = ui_stack
+            .find_mut(|entry: &EnterPhysicalBackup| entry.enter_physical_id() == newer_id)
+            .expect("newer entry should still be on the stack");
+        assert!(newer.is_complete().is_none());
     }
 }

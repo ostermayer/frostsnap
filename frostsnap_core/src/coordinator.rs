@@ -569,7 +569,7 @@ impl FrostCoordinator {
                 self.restoration
                     .tmp_waiting_save
                     .iter()
-                    .filter(|(_, (restoration_id, held))| {
+                    .filter(|(_, (restoration_id, held, _))| {
                         *restoration_id == restoration.restoration_id
                             && held.share_image == share_image
                     })

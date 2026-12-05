@@ -88,7 +88,8 @@ where
 mod test {
     use super::*;
     use frostsnap_core::{
-        coordinator::restoration::ToUserRestoration, schnorr_fun::frost::ShareIndex, RestorationId,
+        coordinator::restoration::ToUserRestoration, schnorr_fun::frost::ShareIndex,
+        EnterPhysicalId, RestorationId,
     };
 
     const TARGET: DeviceId = DeviceId([1; 33]);
@@ -98,6 +99,7 @@ mod test {
             device_id,
             restoration_id: RestorationId([2; 16]),
             share_index: ShareIndex::try_from(1u32).unwrap(),
+            enter_physical_id: EnterPhysicalId([4; 16]),
         })
     }
 
