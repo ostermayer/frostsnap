@@ -261,9 +261,45 @@ class EditServerDialog extends StatefulWidget {
   State<EditServerDialog> createState() => _EditServerDialogState();
 }
 
+/// Stacks the pages like [AnimatedSwitcher.defaultLayoutBuilder], but a page
+/// fading out takes no taps, keys or focus, and screen readers skip the
+/// page. A tap on a fading Reject or Connect & Save would otherwise act on
+/// an attempt that has moved on.
+Widget _fadingPagesInert(Widget? current, List<Widget> previous) {
+  // Every page keeps the same wrappers, keyed like the page, so a page
+  // keeps its state when it starts to fade.
+  Widget page(Widget child, {required bool fading}) => IgnorePointer(
+    key: child.key,
+    ignoring: fading,
+    child: ExcludeFocus(
+      excluding: fading,
+      child: ExcludeSemantics(excluding: fading, child: child),
+    ),
+  );
+  return Stack(
+    alignment: Alignment.center,
+    children: [
+      for (final child in previous) page(child, fading: true),
+      if (current != null) page(current, fading: false),
+    ],
+  );
+}
+
 class _EditServerDialogState extends State<EditServerDialog> {
   late TextEditingController _controller;
-  _EditServerState _state = _EditServerState.input;
+  _EditServerState _shown = _EditServerState.input;
+
+  /// Goes up each time the dialog moves to another page. Each page is keyed
+  /// by it, so a page that shows again, such as a second certificate, fades
+  /// in as a new page rather than taking over the old page's held taps.
+  int _page = 0;
+
+  _EditServerState get _state => _shown;
+  set _state(_EditServerState next) {
+    _shown = next;
+    _page++;
+  }
+
   String? _errorMessage;
   UntrustedCertificate? _certificateInfo;
 
@@ -279,21 +315,90 @@ class _EditServerDialogState extends State<EditServerDialog> {
     super.dispose();
   }
 
-  Future<void> _connect() async {
+  /// Counts attempts, so an attempt the user cancelled, or one that a newer
+  /// attempt replaced, changes nothing when it finishes.
+  int _attempt = 0;
+
+  /// The address the current attempt tests, which a certificate it returns
+  /// belongs to, whatever the field says by then.
+  String _attemptUrl = '';
+
+  /// A trust or a save on the way. Neither can be taken back, so Cancel
+  /// waits until the write lands, and the dialog stays open meanwhile.
+  bool _writing = false;
+
+  Future<void> _connect() => _run();
+
+  /// Runs [action] only while the page that built the button still shows
+  /// and no write is on its way. A page fading out still gets the release
+  /// of a tap that started on the page, and that tap mustn't act on a later
+  /// attempt or undo a write.
+  VoidCallback _onThisPage(VoidCallback action) {
+    final page = _page;
+    return () {
+      if (page == _page && !_writing) action();
+    };
+  }
+
+  /// Trusts the certificate the last attempt returned, then tries again.
+  Future<void> _acceptCertificate() async {
+    final certificate = _certificateInfo;
+    if (certificate == null) return;
+    final url = _attemptUrl;
+    await _run(
+      trust: () => SettingsContext.of(context)!.serverCheck.trustCertificate(
+        network: widget.network,
+        serverUrl: url,
+        certificate: certificate.certificateDer,
+      ),
+      url: url,
+    );
+  }
+
+  Future<void> _write(Future<void> Function() write) async {
+    setState(() => _writing = true);
+    try {
+      await write();
+    } finally {
+      if (mounted) setState(() => _writing = false);
+    }
+  }
+
+  /// Tests the server and saves the server once the test passes. Testing
+  /// goes through the check handle, so the other settings never wait on the
+  /// network, and Cancel during the test abandons the attempt before
+  /// anything is saved.
+  Future<void> _run({Future<void> Function()? trust, String? url}) async {
+    if (_state == _EditServerState.connecting || _writing) return;
+    final attempt = ++_attempt;
+    final address = _attemptUrl = url ?? _controller.text;
+    final settingsCtx = SettingsContext.of(context)!;
+    bool current() => mounted && attempt == _attempt;
     setState(() {
       _state = _EditServerState.connecting;
       _errorMessage = null;
     });
-
     try {
-      final settingsCtx = SettingsContext.of(context)!;
-      final result = await settingsCtx.settings.checkAndSetElectrumServer(
+      if (trust != null) await _write(trust);
+      if (!current()) return;
+      final result = await settingsCtx.serverCheck.test(
         network: widget.network,
-        url: _controller.text,
-        isBackup: widget.isBackup,
+        url: address,
       );
-      await _handleResult(result);
+      if (!current()) return;
+      if (result is ConnectionResult_Success) {
+        await _write(
+          () => settingsCtx.settings.setElectrumServer(
+            network: widget.network,
+            url: address,
+            isBackup: widget.isBackup,
+          ),
+        );
+        if (!current()) return;
+      }
+      _handleResult(result);
     } catch (e) {
+      if (!current()) return;
       setState(() {
         _state = _EditServerState.failure;
         _errorMessage = e.toString();
@@ -301,7 +406,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
     }
   }
 
-  Future<void> _handleResult(ConnectionResult result) async {
+  void _handleResult(ConnectionResult result) {
     switch (result) {
       case ConnectionResult_Success():
         setState(() {
@@ -325,31 +430,8 @@ class _EditServerDialogState extends State<EditServerDialog> {
     }
   }
 
-  Future<void> _acceptCertificate() async {
-    if (_certificateInfo == null) return;
-
-    setState(() {
-      _state = _EditServerState.connecting;
-    });
-
-    try {
-      final settingsCtx = SettingsContext.of(context)!;
-      final result = await settingsCtx.settings.acceptCertificateAndRetry(
-        network: widget.network,
-        serverUrl: _controller.text,
-        certificate: _certificateInfo!.certificateDer,
-        isBackup: widget.isBackup,
-      );
-      await _handleResult(result);
-    } catch (e) {
-      setState(() {
-        _state = _EditServerState.failure;
-        _errorMessage = e.toString();
-      });
-    }
-  }
-
   void _rejectCertificate() {
+    _attempt++;
     setState(() {
       _state = _EditServerState.input;
       _certificateInfo = null;
@@ -371,6 +453,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
   }
 
   void _cancel() {
+    _attempt++;
     setState(() {
       _state = _EditServerState.input;
     });
@@ -381,6 +464,15 @@ class _EditServerDialogState extends State<EditServerDialog> {
 
   @override
   Widget build(BuildContext context) {
+    // While it connects, the dialog closes only through Cancel, so a trust
+    // or a save the user started has finished when the dialog is gone.
+    return PopScope(
+      canPop: _state != _EditServerState.connecting && !_writing,
+      child: _dialog(context),
+    );
+  }
+
+  Widget _dialog(BuildContext context) {
     return Dialog(
       constraints: dialogConstraints,
       child: Column(
@@ -400,6 +492,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
               transitionBuilder: (child, animation) {
                 return FadeTransition(opacity: animation, child: child);
               },
+              layoutBuilder: _fadingPagesInert,
               child: _buildContent(),
             ),
           ),
@@ -424,8 +517,11 @@ class _EditServerDialogState extends State<EditServerDialog> {
   }
 
   Widget _buildInputContent() {
+    final connect = _onThisPage(_connect);
+    final page = _page;
+    bool isCurrent() => mounted && page == _page && !_writing;
     return DialogContentWithActions(
-      key: const ValueKey(_EditServerState.input),
+      key: ValueKey((_EditServerState.input, _page)),
       content: TextField(
         controller: _controller,
         decoration: InputDecoration(
@@ -435,17 +531,18 @@ class _EditServerDialogState extends State<EditServerDialog> {
               ? null
               : _PublicServerMenu(
                   servers: widget.publicServers,
+                  isCurrent: isCurrent,
                   onPicked: (url) => setState(() => _controller.text = url),
                 ),
         ),
-        onSubmitted: (_) => _connect(),
+        onSubmitted: (_) => connect(),
       ),
       actions: [
         TextButton(
-          onPressed: _restoreDefault,
+          onPressed: _onThisPage(_restoreDefault),
           child: const Text('Restore Default'),
         ),
-        FilledButton(onPressed: _connect, child: const Text('Connect & Save')),
+        FilledButton(onPressed: connect, child: const Text('Connect & Save')),
       ],
     );
   }
@@ -454,7 +551,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
     final theme = Theme.of(context);
 
     return DialogContentWithActions(
-      key: const ValueKey(_EditServerState.connecting),
+      key: ValueKey((_EditServerState.connecting, _page)),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -463,7 +560,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
           Text('Connecting to server...', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Text(
-            _controller.text,
+            _attemptUrl,
             style: theme.textTheme.bodyMedium?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
@@ -471,7 +568,12 @@ class _EditServerDialogState extends State<EditServerDialog> {
           ),
         ],
       ),
-      actions: [TextButton(onPressed: _cancel, child: const Text('Cancel'))],
+      actions: [
+        TextButton(
+          onPressed: _writing ? null : _onThisPage(_cancel),
+          child: const Text('Cancel'),
+        ),
+      ],
     );
   }
 
@@ -481,11 +583,11 @@ class _EditServerDialogState extends State<EditServerDialog> {
     }
 
     return TofuCertificateDialog(
-      key: const ValueKey(_EditServerState.certificate),
+      key: ValueKey((_EditServerState.certificate, _page)),
       certificateInfo: _certificateInfo!,
-      serverUrl: _controller.text,
-      onAccept: _acceptCertificate,
-      onReject: _rejectCertificate,
+      serverUrl: _attemptUrl,
+      onAccept: _onThisPage(_acceptCertificate),
+      onReject: _onThisPage(_rejectCertificate),
     );
   }
 
@@ -493,7 +595,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
     final theme = Theme.of(context);
 
     return DialogContentWithActions(
-      key: const ValueKey(_EditServerState.success),
+      key: ValueKey((_EditServerState.success, _page)),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -506,7 +608,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
           Text('Server saved', style: theme.textTheme.titleLarge),
           const SizedBox(height: 8),
           Text(
-            _controller.text,
+            _attemptUrl,
             style: theme.textTheme.bodyMedium?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
@@ -516,7 +618,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
       ),
       actions: [
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: _onThisPage(() => Navigator.of(context).pop()),
           child: const Text('Done'),
         ),
       ],
@@ -527,7 +629,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
     final theme = Theme.of(context);
 
     return DialogContentWithActions(
-      key: const ValueKey(_EditServerState.failure),
+      key: ValueKey((_EditServerState.failure, _page)),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -545,7 +647,10 @@ class _EditServerDialogState extends State<EditServerDialog> {
         ],
       ),
       actions: [
-        FilledButton(onPressed: _tryAgain, child: const Text('Try Again')),
+        FilledButton(
+          onPressed: _onThisPage(_tryAgain),
+          child: const Text('Try Again'),
+        ),
       ],
     );
   }
@@ -554,27 +659,40 @@ class _EditServerDialogState extends State<EditServerDialog> {
 /// Fills the server field with a public server, listed by who runs it.
 class _PublicServerMenu extends StatelessWidget {
   final List<PublicElectrumServer> servers;
+
+  /// Whether the page that built the menu still shows. A tap held on the
+  /// button can land after the dialog moved on, and then opens nothing.
+  final bool Function() isCurrent;
   final ValueChanged<String> onPicked;
 
-  const _PublicServerMenu({required this.servers, required this.onPicked});
+  const _PublicServerMenu({
+    required this.servers,
+    required this.isCurrent,
+    required this.onPicked,
+  });
 
   @override
   Widget build(BuildContext context) {
     return PopupMenuButton<String>(
       tooltip: 'Public servers',
       icon: const Icon(Icons.arrow_drop_down),
-      onSelected: onPicked,
-      itemBuilder: (context) => [
-        for (final server in servers)
-          PopupMenuItem(
-            value: server.url,
-            child: ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text(server.name),
-              subtitle: Text(server.url),
-            ),
-          ),
-      ],
+      onSelected: (url) {
+        if (isCurrent()) onPicked(url);
+      },
+      // A menu with no items doesn't open.
+      itemBuilder: (context) => !isCurrent()
+          ? const []
+          : [
+              for (final server in servers)
+                PopupMenuItem(
+                  value: server.url,
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(server.name),
+                    subtitle: Text(server.url),
+                  ),
+                ),
+            ],
     );
   }
 }

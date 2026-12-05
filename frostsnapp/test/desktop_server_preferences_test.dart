@@ -43,13 +43,35 @@ class ServerCheck implements ElectrumServerCheck {
   final stalled = <String>{};
   bool trustFails = false;
 
+  /// Results for the next tests, in order, before [testResult].
+  final queued = <ConnectionResult>[];
+
+  /// Every call, in order, as "test url" or "trust url".
+  final calls = <String>[];
+
   @override
   Future<ConnectionResult> test({
     required BitcoinNetwork network,
     required String url,
   }) {
     tests.add((network, url));
+    calls.add('test $url');
+    if (queued.isNotEmpty) return Future.value(queued.removeAt(0));
     return testResult.future;
+  }
+
+  /// Trusting a certificate waits on this, while it's set.
+  Completer<void>? trustGate;
+
+  @override
+  Future<void> trustCertificate({
+    required BitcoinNetwork network,
+    required String serverUrl,
+    required List<int> certificate,
+  }) async {
+    calls.add('trust $serverUrl');
+    await trustGate?.future;
+    pinnedHosts.add(serverUrl.substring('ssl://'.length).split(':').first);
   }
 
   @override
@@ -84,6 +106,22 @@ class ServerSettings extends FakeSettings {
   final explorers = BehaviorSubject.seeded(mempoolExplorers);
   final check = ServerCheck();
   final picked = <(BitcoinNetwork, BlockExplorer)>[];
+
+  /// What Change… saved, as (network, url, backup).
+  final saved = <(BitcoinNetwork, String, bool)>[];
+
+  @override
+  Future<void> setElectrumServer({
+    required BitcoinNetwork network,
+    required String url,
+    required bool isBackup,
+  }) async {
+    await saveGate?.future;
+    saved.add((network, url, isBackup));
+  }
+
+  /// Saving a server waits on this, while it's set.
+  Completer<void>? saveGate;
 
   /// Explorer writes wait on these, one per write, while any are left.
   final explorerGates = <Completer<void>>[];
@@ -176,6 +214,9 @@ Future<void> pumpServer(WidgetTester tester, ServerSettings settings) async {
 }
 
 Finder bitcoinButton(String label) => find.text(label).first;
+
+TextButton cancelButton(WidgetTester tester) =>
+    tester.widget<TextButton>(find.widgetWithText(TextButton, 'Cancel'));
 
 OutlinedButton testButton(WidgetTester tester) => tester.widget<OutlinedButton>(
   find.widgetWithText(OutlinedButton, 'Test connection').first,
@@ -609,4 +650,357 @@ void main() {
     );
     await tester.pump(const Duration(seconds: 5));
   });
+
+  testWidgets('Change… tests the server, then saves the server', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    settings.check.queued.add(const ConnectionResult.success());
+    await pumpServer(tester, settings);
+
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pumpAndSettle();
+    expect(settings.check.calls, ['test $pinned']);
+    expect(settings.saved, [(BitcoinNetwork.bitcoin, pinned, false)]);
+    expect(find.text('Server saved'), findsOneWidget);
+  });
+
+  testWidgets('Cancel abandons a change, and the editor stays open meanwhile', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pump();
+
+    // Esc and a click outside wait while it connects.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byType(EditServerDialog), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pump();
+    settings.check.testResult.complete(const ConnectionResult.success());
+    await tester.pumpAndSettle();
+    expect(settings.saved, isEmpty);
+    expect(find.text('Connect & Save'), findsOneWidget);
+  });
+
+  testWidgets('trusting a certificate saves the pin, then tests again', (
+    tester,
+  ) async {
+    const fresh = 'ssl://fresh.example:50002';
+    final settings = ServerSettings();
+    settings.check.queued.addAll([
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'fresh.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+      const ConnectionResult.success(),
+    ]);
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), fresh);
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Trust Certificate'));
+    await tester.pumpAndSettle();
+
+    expect(settings.check.calls, [
+      'test $fresh',
+      'trust $fresh',
+      'test $fresh',
+    ]);
+    expect(settings.saved, [(BitcoinNetwork.bitcoin, fresh, false)]);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(find.byType(EditServerDialog), findsNothing);
+  });
+
+  testWidgets('a Cancel tap just after the save starts waits for the save', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+
+    // The test passes and the save starts, but the next frame, which
+    // disables Cancel, hasn't been drawn when the tap lands.
+    final save = settings.saveGate = Completer();
+    settings.check.testResult.complete(const ConnectionResult.success());
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.value();
+    }
+    await tester.tap(find.text('Cancel'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Connect & Save'), findsNothing);
+
+    save.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+  });
+
+  testWidgets('a Cancel tap held until the server is saved leaves the saved '
+      'page', (tester) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+
+    final cancel = await tester.startGesture(
+      tester.getCenter(find.text('Cancel')),
+    );
+    settings.check.testResult.complete(const ConnectionResult.success());
+    // The saved page fades in while the tap is still held.
+    await tester.pump();
+    await cancel.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+  });
+
+  testWidgets('a Reject tap held until the server is saved leaves the saved '
+      'page', (tester) async {
+    final settings = ServerSettings();
+    settings.check.queued.addAll([
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'pinned.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+      const ConnectionResult.success(),
+    ]);
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pumpAndSettle();
+
+    final reject = await tester.startGesture(
+      tester.getCenter(find.text('Reject')),
+    );
+    await tester.tap(find.text('Trust Certificate'));
+    // The saved page fades in while the tap is still held.
+    await tester.pump();
+    await reject.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+  });
+
+  testWidgets('a Cancel tap held through a certificate prompt leaves the '
+      'retry alone', (tester) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+
+    final cancel = await tester.startGesture(
+      tester.getCenter(find.text('Cancel')),
+    );
+    final first = settings.check.testResult;
+    settings.check.testResult = Completer();
+    first.complete(
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'pinned.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+    );
+    await tester.pump();
+    // The retry waits on the new test result while the tap is still held.
+    await tester.tap(find.text('Trust Certificate'));
+    await tester.pump();
+    await cancel.up();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Connect & Save'), findsNothing);
+
+    settings.check.testResult.complete(const ConnectionResult.success());
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+  });
+
+  testWidgets('a Reject tap held through a second certificate leaves the '
+      'second certificate alone', (tester) async {
+    final settings = ServerSettings();
+    settings.check.queued.addAll([
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'pinned.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'pinned.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+    ]);
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pumpAndSettle();
+
+    final reject = await tester.startGesture(
+      tester.getCenter(find.text('Reject')),
+    );
+    await tester.tap(find.text('Trust Certificate'));
+    await tester.pump();
+    await reject.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Trust Certificate'), findsOneWidget);
+  });
+
+  testWidgets('a Connect & Save tap held until the server is saved leaves '
+      'the saved page', (tester) async {
+    final settings = ServerSettings();
+    settings.check.queued.add(const ConnectionResult.success());
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+
+    final connect = await tester.startGesture(
+      tester.getCenter(find.text('Connect & Save')),
+    );
+    await tester.showKeyboard(find.byType(TextField));
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    await connect.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+    expect(settings.check.calls, ['test $pinned']);
+  });
+
+  testWidgets('a public servers tap held until the server is saved opens '
+      'no menu', (tester) async {
+    final settings = ServerSettings();
+    settings.check.queued.add(const ConnectionResult.success());
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+
+    final menu = await tester.startGesture(
+      tester.getCenter(find.byTooltip('Public servers')),
+    );
+    await tester.showKeyboard(find.byType(TextField));
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(find.text('Server saved'), findsOneWidget);
+    await menu.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+    expect(find.text('Blockstream'), findsNothing);
+  });
+
+  testWidgets('a Reject tap that started before the trust waits for the '
+      'trust', (tester) async {
+    final settings = ServerSettings();
+    final gate = settings.check.trustGate = Completer();
+    settings.check.queued.addAll([
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'pinned.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+      const ConnectionResult.success(),
+    ]);
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pumpAndSettle();
+
+    final reject = await tester.startGesture(
+      tester.getCenter(find.text('Reject')),
+    );
+    await tester.tap(find.text('Trust Certificate'));
+    await tester.pump();
+    await reject.up();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Connect & Save'), findsNothing);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(settings.saved, [(BitcoinNetwork.bitcoin, pinned, false)]);
+  });
+
+  testWidgets('Cancel waits while a trusted certificate is stored', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    final gate = settings.check.trustGate = Completer();
+    settings.check.queued.addAll([
+      ConnectionResult.certificatePromptNeeded(
+        UntrustedCertificate(
+          fingerprint: fingerprint,
+          serverUrl: 'pinned.example',
+          isChanged: false,
+          certificateDer: Uint8List(0),
+        ),
+      ),
+      const ConnectionResult.success(),
+    ]);
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Trust Certificate'));
+    await tester.pump();
+
+    expect(cancelButton(tester).onPressed, isNull);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byType(EditServerDialog), findsOneWidget);
+
+    // The certificate page is still fading out, and its Reject takes no tap.
+    await tester.tap(find.text('Reject'), warnIfMissed: false);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Connecting to server...'), findsOneWidget);
+    expect(find.text('Connect & Save'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byType(EditServerDialog), findsOneWidget);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(settings.saved, [(BitcoinNetwork.bitcoin, pinned, false)]);
+  });
+
 }

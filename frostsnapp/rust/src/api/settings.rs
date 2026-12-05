@@ -8,8 +8,8 @@ use frostsnap_coordinator::bitcoin::chain_sync::{
 pub use frostsnap_coordinator::bitcoin::chain_sync::{
     ChainStatus, ChainStatusState, ConnectionResult,
 };
-use frostsnap_coordinator::bitcoin::tofu::trust::server_trust;
 pub use frostsnap_coordinator::bitcoin::tofu::trust::ServerTrust;
+use frostsnap_coordinator::bitcoin::tofu::trust::{certificate_host, server_trust};
 use frostsnap_coordinator::bitcoin::tofu::trusted_certs::TrustedCertificates;
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::{Persist, Persisted};
@@ -239,63 +239,35 @@ impl Settings {
         self.settings.appearance
     }
 
-    pub fn check_and_set_electrum_server(
+    /// Save `url` as `network`'s primary or backup server, once ElectrumServerCheck has tested
+    /// the server. Nothing here waits on the network.
+    pub fn set_electrum_server(
         &mut self,
         network: BitcoinNetwork,
         url: String,
         is_backup: bool,
-    ) -> Result<ConnectionResult> {
+    ) -> Result<()> {
         let chain_api = self
             .chain_clients
             .get(&network)
             .ok_or_else(|| anyhow!("network not supported {}", network))?;
-
-        match chain_api.check_and_set_electrum_server_url(url.clone(), is_backup)? {
-            ConnectionResult::Success => {
-                // Persist first — the persisted config is authoritative — then push the new
-                // url into the live watch (which triggers a reconnect) and emit. Ordering it
-                // this way means a persistence failure never leaves the handler on a url that
-                // wasn't saved.
-                {
-                    let mut db = self.db.lock().unwrap();
-                    self.settings.mutate2(&mut *db, |settings, update| {
-                        if is_backup {
-                            settings.set_backup_electrum_server(network, url.clone(), update);
-                        } else {
-                            settings.set_electrum_server(network, url.clone(), update);
-                        }
-                        Ok(())
-                    })?;
+        // Persist first, since the persisted config is authoritative, then push the new url
+        // into the live watch, which reconnects, and emit. A persistence failure never leaves
+        // the handler on a url that wasn't saved.
+        {
+            let mut db = self.db.lock().unwrap();
+            self.settings.mutate2(&mut *db, |settings, update| {
+                if is_backup {
+                    settings.set_backup_electrum_server(network, url.clone(), update);
+                } else {
+                    settings.set_electrum_server(network, url.clone(), update);
                 }
-                chain_api.set_electrum_url(url, is_backup);
-                self.emit_electrum_settings();
-                Ok(ConnectionResult::Success)
-            }
-            result => {
-                // Return TOFU prompt or failure without persisting
-                Ok(result)
-            }
+                Ok(())
+            })?;
         }
-    }
-
-    pub fn accept_certificate_and_retry(
-        &mut self,
-        network: BitcoinNetwork,
-        server_url: String,
-        certificate: Vec<u8>,
-        is_backup: bool,
-    ) -> Result<ConnectionResult> {
-        // Use message-passing to trust the certificate
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
-
-        // Send the trust certificate message - the backend will handle persistence
-        chain_api.trust_certificate(server_url.clone(), certificate);
-
-        // Retry connection now that we've trusted the certificate
-        self.check_and_set_electrum_server(network, server_url, is_backup)
+        chain_api.set_electrum_url(url, is_backup);
+        self.emit_electrum_settings();
+        Ok(())
     }
 
     pub fn subscribe_chain_status(
@@ -363,6 +335,7 @@ impl Settings {
     pub fn electrum_server_check(&self) -> ElectrumServerCheck {
         ElectrumServerCheck {
             db: self.db.clone(),
+            chain_clients: self.chain_clients.clone(),
         }
     }
 
@@ -468,6 +441,7 @@ impl ElectrumSettings {
 #[frb(opaque)]
 pub struct ElectrumServerCheck {
     db: Arc<Mutex<rusqlite::Connection>>,
+    chain_clients: HashMap<BitcoinNetwork, ChainClient>,
 }
 
 impl ElectrumServerCheck {
@@ -481,6 +455,32 @@ impl ElectrumServerCheck {
     /// How a connection to `url` on `network` is protected.
     pub fn trust(&self, network: BitcoinNetwork, url: String) -> Result<ServerTrust> {
         Ok(server_trust(&url, &self.trusted_certificates(network)?))
+    }
+
+    /// Trust `certificate` for the host of `server_url` on `network`. The certificate is saved
+    /// before this returns, so a test or a trust read straight after sees it. The connection
+    /// handler gets it too, for the copy it connects with.
+    pub fn trust_certificate(
+        &self,
+        network: BitcoinNetwork,
+        server_url: String,
+        certificate: Vec<u8>,
+    ) -> Result<()> {
+        let chain_client = self
+            .chain_clients
+            .get(&network)
+            .ok_or_else(|| anyhow!("network not supported {}", network))?;
+        {
+            let mut db = self.db.lock().unwrap();
+            let mut store = Persisted::<TrustedCertificates>::new(&mut *db, network)?;
+            store.mutate2(&mut *db, |store, update| {
+                let host = certificate_host(&server_url).to_string();
+                store.add_certificate(certificate.clone().into(), host, update);
+                Ok(())
+            })?;
+        }
+        chain_client.trust_certificate(server_url, certificate);
+        Ok(())
     }
 
     /// The certificates the user trusted on `network`, read fresh, since the connection handler
