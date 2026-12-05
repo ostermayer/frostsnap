@@ -88,10 +88,10 @@ final class PaymentNotifications: NSObject, UNUserNotificationCenterDelegate {
       case "request": self?.request(result)
       case "show": self?.show(call.arguments, result)
       case "clear":
-        // Takes back what was shown, as when amounts go off or the balance is hidden.
+        // Pending requests can move to delivered, so drop pending ones first.
         let center = UNUserNotificationCenter.current()
-        center.removeAllDeliveredNotifications()
         center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
         result(nil)
       default: result(FlutterMethodNotImplemented)
       }
@@ -137,6 +137,10 @@ final class PaymentNotifications: NSObject, UNUserNotificationCenterDelegate {
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
-    completionHandler([.banner, .list])
+    if #available(macOS 11.0, *) {
+      completionHandler([.banner, .list])
+    } else {
+      completionHandler([.alert])
+    }
   }
 }

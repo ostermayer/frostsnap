@@ -192,9 +192,17 @@ static void notifications_method_call(FlMethodChannel* channel,
 // Held for as long as the app runs, like the desktop_files channel.
 static FlMethodChannel* notifications_channel = nullptr;
 
+static void notifications_detach() {
+  if (notifications_channel != nullptr) {
+    fl_method_channel_set_method_call_handler(notifications_channel, nullptr,
+                                              nullptr, nullptr);
+    g_clear_object(&notifications_channel);
+  }
+}
+
 static void notifications_attach(GApplication* application, FlView* view) {
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
-  g_clear_object(&notifications_channel);
+  notifications_detach();
   notifications_channel = fl_method_channel_new(
       fl_engine_get_binary_messenger(fl_view_get_engine(view)),
       "frostsnap/notifications", FL_METHOD_CODEC(codec));
@@ -288,9 +296,7 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  //MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  notifications_detach();
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
