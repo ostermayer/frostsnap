@@ -77,6 +77,24 @@ class SettingsContext extends InheritedWidget {
   /// other settings while a test waits on the network.
   late final ElectrumServerCheck serverCheck = settings.electrumServerCheck();
 
+  final _explorerWrites = _InOrder();
+
+  /// Stores [explorer] for [network] once every earlier pick is stored, like
+  /// [setAppearance], so the last pick is the one saved.
+  Future<void> setBlockExplorer(
+    BitcoinNetwork network,
+    BlockExplorer explorer,
+  ) => _explorerWrites.run(
+    () => settings.setBlockExplorer(network: network, explorer: explorer),
+  );
+
+  /// Where each network's "View in explorer" links go, from the stored
+  /// choice on. Made on first use, so a screen without such links never
+  /// subscribes.
+  late final BehaviorSubject<ExplorerSettings> explorerSettings = settings
+      .subExplorerSettings()
+      .toBehaviorSubject(seedValue: settings.explorerSettings());
+
   /// Stores [value] once every earlier pick is stored. The bridge runs each
   /// call on a worker thread, so two quick picks could otherwise land in
   /// either order and leave the earlier one saved.

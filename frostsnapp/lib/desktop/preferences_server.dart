@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/bitcoin_network_ext.dart';
+import 'package:frostsnap/desktop/preferences_explorer.dart';
 import 'package:frostsnap/desktop/preferences_sections.dart';
 import 'package:frostsnap/desktop/preferences_window.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
@@ -120,6 +121,8 @@ class _NetworkServersState extends State<_NetworkServers> {
               ),
             ),
           ),
+          const Divider(height: 1),
+          ExplorerPreference(key: ValueKey(network), network: network),
         ],
       ),
     );

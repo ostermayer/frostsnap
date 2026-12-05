@@ -1294,20 +1294,6 @@ class SatoshiText extends StatelessWidget {
   }
 }
 
-Uri getBlockExplorer(BitcoinNetwork network) {
-  if (network.isMainnet()) {
-    return Uri.parse("https://mempool.space/");
-  } else {
-    // TODO: handle testnet properly
-    return switch (network.name()) {
-      "signet" => Uri.parse("https://mempool.space/signet/"),
-      "testnet4" => Uri.parse("https://mempool.space/testnet4/"),
-      "testnet" => Uri.parse("https://mempool.space/testnet/"),
-      _ => Uri.parse("https://mempool.space/signet/"),
-    };
-  }
-}
-
 class BackupWarningBanner extends StatelessWidget {
   final FrostKey frostKey;
   final bool shrink;

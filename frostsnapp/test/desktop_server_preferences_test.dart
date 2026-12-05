@@ -1,17 +1,26 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/preferences_server.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
+import 'package:frostsnap/explorer_link.dart';
+import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
+import 'package:frostsnap/src/rust/api/super_wallet.dart';
+import 'package:frostsnap/theme.dart';
 import 'package:rxdart/rxdart.dart';
 
+import 'support/explorers.dart';
+import 'support/fake_home.dart';
 import 'support/fakes.dart';
+import 'support/fonts.dart';
 import 'support/rust_lib.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
@@ -72,7 +81,13 @@ class ServerSettings extends FakeSettings {
     const DeveloperSettings(developerMode: false),
   );
   final electrum = BehaviorSubject.seeded(servers(pinned, plain));
+  final explorers = BehaviorSubject.seeded(mempoolExplorers);
   final check = ServerCheck();
+  final picked = <(BitcoinNetwork, BlockExplorer)>[];
+
+  /// Explorer writes wait on these, one per write, while any are left.
+  final explorerGates = <Completer<void>>[];
+  bool explorerWritesFail = false;
 
   ServerSettings()
     : super(
@@ -107,6 +122,44 @@ class ServerSettings extends FakeSettings {
 
   @override
   ElectrumServerCheck electrumServerCheck() => check;
+
+  @override
+  ExplorerSettings explorerSettings() => explorers.value;
+
+  @override
+  Stream<ExplorerSettings> subExplorerSettings() => explorers;
+
+  /// Rejects what Rust rejects first, a custom address without a web scheme.
+  /// Rust's own checks are tested in Rust.
+  @override
+  Future<void> setBlockExplorer({
+    required BitcoinNetwork network,
+    required BlockExplorer explorer,
+  }) async {
+    picked.add((network, explorer));
+    if (explorerGates.isNotEmpty) await explorerGates.removeAt(0).future;
+    if (explorerWritesFail) throw AnyhowException('database is locked');
+    if (explorer case BlockExplorer_Custom(
+      :final field0,
+    ) when !field0.startsWith('http')) {
+      picked.removeLast();
+      throw AnyhowException('The address must start with https:// or http://.');
+    }
+    explorers.add(
+      ExplorerSettings(
+        explorers: [
+          for (final e in explorers.value.explorers)
+            e.network == network
+                ? NetworkExplorer(
+                    network: network,
+                    explorer: explorer,
+                    txUrlBase: explorer is BlockExplorer_None ? null : 'x/',
+                  )
+                : e,
+        ],
+      ),
+    );
+  }
 }
 
 Future<void> pumpServer(WidgetTester tester, ServerSettings settings) async {
@@ -127,6 +180,18 @@ Finder bitcoinButton(String label) => find.text(label).first;
 OutlinedButton testButton(WidgetTester tester) => tester.widget<OutlinedButton>(
   find.widgetWithText(OutlinedButton, 'Test connection').first,
 );
+
+/// The first network's explorer menu.
+final explorerMenu = find.byWidgetPredicate((w) => w is DropdownButton).first;
+
+Future<void> pick(WidgetTester tester, String label) async {
+  await tester.tap(explorerMenu);
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(label).last);
+  await tester.pumpAndSettle();
+}
+
+final addressField = find.widgetWithText(TextField, 'Explorer address');
 
 void main() {
   setUpAll(initRustLibForTests);
@@ -245,6 +310,138 @@ void main() {
     expect(find.byTooltip('Public servers'), findsNothing);
   });
 
+  testWidgets('the explorer menu saves each pick, None included', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+
+    await pick(tester, 'Blockstream');
+    await pick(tester, 'None');
+    expect(settings.picked, [
+      (BitcoinNetwork.bitcoin, const BlockExplorer.blockstream()),
+      (BitcoinNetwork.bitcoin, const BlockExplorer.none()),
+    ]);
+  });
+
+  testWidgets('a custom explorer takes an address and shows why one fails', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+
+    await tester.tap(explorerMenu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Custom…').last);
+    await tester.pumpAndSettle();
+
+    final field = find.widgetWithText(TextField, 'Explorer address');
+    await tester.enterText(field, 'umbrel.local');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('The address must start with https:// or http://.'),
+      findsOneWidget,
+    );
+    expect(settings.picked, isEmpty);
+
+    await tester.enterText(field, 'http://umbrel.local:3006');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(settings.picked, [
+      (
+        BitcoinNetwork.bitcoin,
+        const BlockExplorer.custom('http://umbrel.local:3006'),
+      ),
+    ]);
+    expect(find.textContaining('must start with'), findsNothing);
+  });
+
+  testWidgets('None hides the explorer items in both desktop tables', (
+    tester,
+  ) async {
+    await loadAppFonts(tester);
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final coinKey = '${'ab' * 32}:0';
+    Future<void> pumpHome(ExplorerSettings explorers) async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(
+        fakeHome(
+          [
+            FakeHomeWallet(
+              'Family savings',
+              txState: TxState(
+                txs: [FakeTx('ab' * 32, delta: 5000)],
+                balance: 5000,
+                untrustedPendingBalance: 0,
+              ),
+              coins: [
+                Coin(
+                  outpoint: FakeOutPoint(coinKey),
+                  value: 5000,
+                  address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+                  isChange: false,
+                  derivationIndex: 0,
+                  confirmationHeight: 100,
+                  confirmationTime: 1700000000,
+                  frozen: false,
+                ),
+              ],
+            ),
+          ],
+          theme: appTheme(darkColorScheme()),
+          explorers: explorers,
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> openTxMenu() async {
+      await tester.tap(find.text('Received').first, buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> openCoinMenu() async {
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(ValueKey('coin $coinKey')),
+        buttons: kSecondaryButton,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await pumpHome(mempoolExplorers);
+    await openTxMenu();
+    expect(find.text('View in block explorer'), findsOneWidget);
+    await openCoinMenu();
+    expect(find.text('View transaction in block explorer'), findsOneWidget);
+
+    await pumpHome(
+      ExplorerSettings(
+        explorers: [
+          NetworkExplorer(
+            network: BitcoinNetwork.bitcoin,
+            explorer: const BlockExplorer.none(),
+            txUrlBase: null,
+          ),
+        ],
+      ),
+    );
+    await openTxMenu();
+    expect(find.text('Copy transaction ID'), findsOneWidget);
+    expect(find.text('View in block explorer'), findsNothing);
+    await openCoinMenu();
+    expect(find.text('Copy outpoint'), findsOneWidget);
+    expect(find.text('View transaction in block explorer'), findsNothing);
+  }, variant: macOS);
+
   testWidgets('closing Change… rereads both servers\' trust and drops an old '
       'test', (tester) async {
     final settings = ServerSettings();
@@ -309,5 +506,107 @@ void main() {
       find.text("Frostsnap couldn't read how this connection is protected."),
       findsNWidgets(2),
     );
+  });
+
+  testWidgets('explorer picks are stored in the order they were made', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    final first = Completer<void>();
+    settings.explorerGates.add(first);
+    await pumpServer(tester, settings);
+
+    await pick(tester, 'Blockstream');
+    await pick(tester, 'None');
+    // The second write waits for the first, so None can't land first.
+    expect(settings.picked, [
+      (BitcoinNetwork.bitcoin, const BlockExplorer.blockstream()),
+    ]);
+
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(settings.picked.last, (
+      BitcoinNetwork.bitcoin,
+      const BlockExplorer.none(),
+    ));
+    expect(
+      settings.explorers.value.explorers.first.explorer,
+      const BlockExplorer.none(),
+    );
+  });
+
+  testWidgets('a pick that finishes late leaves a newer Custom… open', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    final first = Completer<void>();
+    settings.explorerGates.add(first);
+    await pumpServer(tester, settings);
+
+    await pick(tester, 'Blockstream');
+    await pick(tester, 'Custom…');
+    await tester.enterText(addressField, 'http://umbrel.local');
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(addressField, findsOneWidget);
+    expect(find.text('http://umbrel.local'), findsOneWidget);
+  });
+
+  testWidgets('a pick that fails to save says why under the menu', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    settings.explorerWritesFail = true;
+    await pumpServer(tester, settings);
+
+    await pick(tester, 'None');
+    expect(find.text('database is locked'), findsOneWidget);
+    expect(addressField, findsNothing);
+  });
+
+  testWidgets('a link that won\'t open says so', (tester) async {
+    final settings = ServerSettings();
+    settings.explorers.add(
+      ExplorerSettings(
+        explorers: [
+          NetworkExplorer(
+            network: BitcoinNetwork.bitcoin,
+            explorer: const BlockExplorer.custom('https://[bad'),
+            txUrlBase: 'https://[bad/tx/',
+          ),
+        ],
+      ),
+    );
+    await tester.pumpWidget(
+      SettingsContext(
+        settings: settings,
+        child: MaterialApp(
+          navigatorKey: rootNavKey,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => openInExplorer(
+                  context,
+                  network: BitcoinNetwork.bitcoin,
+                  txid: 'ab' * 32,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.takeException(), isNull);
+    expect(
+      find.text(
+        "The block explorer didn't open. Check its address in Settings.",
+      ),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 5));
   });
 }

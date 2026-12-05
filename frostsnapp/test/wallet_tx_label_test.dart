@@ -24,6 +24,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:rxdart/rxdart.dart';
 
 import 'support/coin_fakes.dart';
+import 'support/explorers.dart';
 
 final _txid = 'ab' * 32;
 final _longest = 'مرحبا 🧡 ${'Rent for March ' * 18}'.substring(0, 255);
@@ -147,6 +148,12 @@ class _FakeSettings extends _Stub implements Settings {
 
   @override
   Stream<DisplaySettings> subDisplaySettings() => const Stream.empty();
+
+  @override
+  ExplorerSettings explorerSettings() => mempoolExplorers;
+
+  @override
+  Stream<ExplorerSettings> subExplorerSettings() => const Stream.empty();
 }
 
 class _FakeUnbroadcast extends _Stub implements UnbroadcastedTx {

@@ -2,6 +2,8 @@ import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 
+import 'explorers.dart';
+
 /// Stands in for the bridge's opaque outpoint, which only Rust can make. The app keys coins by
 /// `toString`, so that is all a fake needs.
 class FakeOutPoint implements OutPoint {
@@ -26,6 +28,12 @@ class FakeSettings implements Settings {
 
   @override
   Stream<DisplaySettings> subDisplaySettings() => const Stream.empty();
+
+  @override
+  ExplorerSettings explorerSettings() => mempoolExplorers;
+
+  @override
+  Stream<ExplorerSettings> subExplorerSettings() => const Stream.empty();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

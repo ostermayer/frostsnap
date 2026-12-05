@@ -212,7 +212,10 @@ class TxTable extends StatefulWidget {
   final ValueChanged<TxTableRow> onOpen;
   final ValueChanged<TxTableRow> onCopyTxid;
   final ValueChanged<TxTableRow> onEditLabel;
-  final ValueChanged<TxTableRow> onExplore;
+
+  /// Opens the row in the block explorer, or `null` when the user picked
+  /// no explorer, which hides the menu item.
+  final ValueChanged<TxTableRow>? onExplore;
 
   const TxTable({
     super.key,
@@ -294,13 +297,14 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
           onPressed: () => _run(widget.onOpen),
           child: const Text('Show details'),
         ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.open_in_new_rounded),
-          onPressed: menuRow?.canExplore == true
-              ? () => _run(widget.onExplore)
-              : null,
-          child: const Text('View in block explorer'),
-        ),
+        if (widget.onExplore case final onExplore?)
+          MenuItemButton(
+            leadingIcon: const Icon(Icons.open_in_new_rounded),
+            onPressed: menuRow?.canExplore == true
+                ? () => _run(onExplore)
+                : null,
+            child: const Text('View in block explorer'),
+          ),
         MenuItemButton(
           leadingIcon: const Icon(Icons.edit_rounded),
           onPressed: () => _run(widget.onEditLabel),

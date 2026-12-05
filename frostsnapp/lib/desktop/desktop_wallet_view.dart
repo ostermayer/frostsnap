@@ -13,6 +13,7 @@ import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/explorer_link.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/wallet.dart';
@@ -131,6 +132,13 @@ class _WalletCoinsTable extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return ExplorerLinks(
+      network: walletCtx.network,
+      builder: (context, explorerShown) => _table(context, explorerShown),
+    );
+  }
+
+  Widget _table(BuildContext context, bool explorerShown) {
     return StreamBuilder<TxState>(
       stream: walletCtx.txStream,
       builder: (context, _) => CoinsTable(
@@ -153,8 +161,12 @@ class _WalletCoinsTable extends StatelessWidget {
         ),
         onCopyOutpoint: (coin) => copyToClipboard('${coin.outpoint}'),
         onEditLabel: (coin) => editCoinLabel(context, coin),
-        onExplore: (coin) =>
-            explorerAction(context, txid: '${coin.outpoint}'.split(':').first),
+        onExplore: explorerShown
+            ? (coin) => explorerAction(
+                context,
+                txid: '${coin.outpoint}'.split(':').first,
+              )
+            : null,
       ),
     );
   }
@@ -521,12 +533,17 @@ class _WalletTxTable extends StatelessWidget {
       showTxDetails(context, walletCtx, TxDetailsModel(tx: row.tx, now: now));
     }
 
-    return TxTable(
-      rows: rows,
-      onOpen: open,
-      onCopyTxid: (row) => copyToClipboard(row.txid),
-      onEditLabel: (row) => editTxLabel(context, walletCtx, row.tx),
-      onExplore: (row) => explorerAction(context, txid: row.txid),
+    return ExplorerLinks(
+      network: walletCtx.network,
+      builder: (context, explorerShown) => TxTable(
+        rows: rows,
+        onOpen: open,
+        onCopyTxid: (row) => copyToClipboard(row.txid),
+        onEditLabel: (row) => editTxLabel(context, walletCtx, row.tx),
+        onExplore: explorerShown
+            ? (row) => explorerAction(context, txid: row.txid)
+            : null,
+      ),
     );
   }
 }

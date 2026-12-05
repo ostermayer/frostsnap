@@ -2,6 +2,8 @@ import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 
+import 'explorers.dart';
+
 /// Settings with fixed streams, so widgets that read [SettingsContext] can be
 /// pumped without the Rust library.
 class FakeSettings implements Settings {
@@ -33,6 +35,12 @@ class FakeSettings implements Settings {
   @override
   ElectrumServerCheck electrumServerCheck() => FakeServerCheck();
 
+  @override
+  ExplorerSettings explorerSettings() => mempoolExplorers;
+
+  @override
+  Stream<ExplorerSettings> subExplorerSettings() =>
+      Stream.value(explorerSettings());
 
   @override
   bool isInDeveloperMode() => false;

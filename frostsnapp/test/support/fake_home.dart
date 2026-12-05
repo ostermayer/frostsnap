@@ -507,8 +507,9 @@ class _FakePsbtManager implements PsbtManager {
 
 class _HomeSettings extends FakeSettings {
   final List<FakeHomeWallet> wallets;
+  final ExplorerSettings? explorers;
 
-  _HomeSettings(this.wallets, {super.displaySettings})
+  _HomeSettings(this.wallets, {super.displaySettings, this.explorers})
     : super(
         chainStatus: (_) => Stream.value(
           const ChainStatus(
@@ -527,6 +528,9 @@ class _HomeSettings extends FakeSettings {
 
   @override
   Appearance? appearance() => null;
+
+  @override
+  ExplorerSettings explorerSettings() => explorers ?? super.explorerSettings();
 }
 
 /// The real home screen over [wallets], with the first one selected.
@@ -537,9 +541,14 @@ Widget fakeHome(
   List<FakeHomeWallet> wallets, {
   ThemeData? theme,
   Stream<DisplaySettings>? displaySettings,
+  ExplorerSettings? explorers,
 }) {
   coord = _FakeCoordinator(wallets);
-  final settings = _HomeSettings(wallets, displaySettings: displaySettings);
+  final settings = _HomeSettings(
+    wallets,
+    displaySettings: displaySettings,
+    explorers: explorers,
+  );
   final appCtx = AppCtx(settings: settings, psbtManager: _FakePsbtManager());
   final controller = WalletListController(
     keyStream: Stream.value(

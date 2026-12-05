@@ -43,7 +43,10 @@ class CoinsTable extends StatefulWidget {
   final ValueChanged<Coin> onCopyAddress;
   final ValueChanged<Coin> onCopyOutpoint;
   final ValueChanged<Coin> onEditLabel;
-  final ValueChanged<Coin> onExplore;
+
+  /// Opens the coin's transaction in the block explorer, or `null` when the
+  /// user picked no explorer, which hides the menu item.
+  final ValueChanged<Coin>? onExplore;
 
   const CoinsTable({
     super.key,
@@ -233,11 +236,12 @@ class CoinsTableState extends State<CoinsTable> with ClosesRowMenu {
               _onMenuCoin((coin) => widget.onSetFrozen([coin], !coin.frozen)),
           child: Text(menuCoin?.frozen == true ? 'Unfreeze' : 'Freeze'),
         ),
-        MenuItemButton(
-          leadingIcon: const Icon(Icons.open_in_new_rounded),
-          onPressed: () => _onMenuCoin(widget.onExplore),
-          child: const Text('View transaction in block explorer'),
-        ),
+        if (widget.onExplore case final onExplore?)
+          MenuItemButton(
+            leadingIcon: const Icon(Icons.open_in_new_rounded),
+            onPressed: () => _onMenuCoin(onExplore),
+            child: const Text('View transaction in block explorer'),
+          ),
         MenuItemButton(
           leadingIcon: const Icon(Icons.edit_rounded),
           onPressed: () => _onMenuCoin(widget.onEditLabel),

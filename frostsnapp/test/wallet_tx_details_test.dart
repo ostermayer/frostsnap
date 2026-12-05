@@ -20,6 +20,7 @@ import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_receive.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
+import 'support/explorers.dart';
 
 final _keyId = KeyId(field0: U8Array32(Uint8List(32)));
 final _session = SignSessionId(field0: U8Array32(Uint8List(32)));
@@ -166,6 +167,12 @@ class _FakeSettings implements Settings {
 
   @override
   Stream<DisplaySettings> subDisplaySettings() => const Stream.empty();
+
+  @override
+  ExplorerSettings explorerSettings() => mempoolExplorers;
+
+  @override
+  Stream<ExplorerSettings> subExplorerSettings() => const Stream.empty();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
