@@ -5,6 +5,7 @@ import 'package:frostsnap/desktop/preferences_sections.dart';
 import 'package:frostsnap/desktop/preferences_window.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/settings.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/theme.dart';
@@ -13,22 +14,44 @@ import 'package:rxdart/rxdart.dart';
 /// The Server section: each network's primary and backup Electrum servers,
 /// how each connection is protected, and its block explorer. Test networks
 /// show only in developer mode, as on the phone.
-class ServerPreferences extends StatelessWidget {
+class ServerPreferences extends StatefulWidget {
   const ServerPreferences({super.key});
 
   @override
+  State<ServerPreferences> createState() => _ServerPreferencesState();
+}
+
+class _ServerPreferencesState extends State<ServerPreferences> {
+  late final SettingsContext _settings = SettingsContext.of(context)!;
+
+  /// The networks to show. Made once, and started from the latest values, so
+  /// the section never opens empty for a frame.
+  late final _shown = Rx.combineLatest2(
+    _settings.electrumSettings,
+    _settings.developerSettings,
+    _networksShown,
+  );
+
+  static List<ElectrumServer> _networksShown(
+    ElectrumSettings electrum,
+    DeveloperSettings developer,
+  ) => [
+    for (final server in electrum.electrumServers)
+      if (developer.developerMode || server.network.isMainnet()) server,
+  ];
+
+  List<ElectrumServer>? get _initial {
+    final electrum = _settings.electrumSettings.valueOrNull;
+    final developer = _settings.developerSettings.valueOrNull;
+    if (electrum == null || developer == null) return null;
+    return _networksShown(electrum, developer);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final settingsCtx = SettingsContext.of(context)!;
-    final shown = Rx.combineLatest2(
-      settingsCtx.electrumSettings,
-      settingsCtx.developerSettings,
-      (ElectrumSettings electrum, DeveloperSettings developer) => [
-        for (final server in electrum.electrumServers)
-          if (developer.developerMode || server.network.isMainnet()) server,
-      ],
-    );
     return StreamBuilder<List<ElectrumServer>>(
-      stream: shown,
+      stream: _shown,
+      initialData: _initial,
       builder: (context, snap) => PreferencesPage(
         title: PreferencesSection.server.label,
         children: [
@@ -64,15 +87,85 @@ class _NetworkServersState extends State<_NetworkServers> {
     if (mounted) setState(() => _trustRevision++);
   }
 
+  /// The switches and the order of the servers the user set last, while
+  /// the writes are on the way. The stored state only catches up once a
+  /// write lands, so a quick second flip or swap builds on the first, and
+  /// off then on ends on.
+  ElectrumEnabled? _requestedEnabled;
+  (String, String)? _requestedOrder;
+  var _writes = 0;
+
+  ElectrumEnabled get _enabled => _requestedEnabled ?? widget.server.enabled;
+
+  (String, String) get _order =>
+      _requestedOrder ?? (widget.server.url, widget.server.backupUrl);
+
+  Future<void> _write(
+    VoidCallback request,
+    Future<void> Function(SettingsContext) write,
+  ) async {
+    final settings = SettingsContext.of(context)!;
+    setState(() {
+      request();
+      _writes++;
+    });
+    try {
+      await write(settings);
+    } catch (e) {
+      if (mounted) {
+        showErrorSnackbar(
+          context,
+          // Rust's error text goes on a line of its own, apart from the
+          // sentence.
+          'Frostsnap couldn\'t save the change.\n'
+          '${displayExceptionMessage(e)}',
+        );
+      }
+    } finally {
+      _writes--;
+      if (mounted && _writes == 0) _dropRequestsAfterNextFrame();
+    }
+  }
+
+  /// The stored settings reach [widget] on the next frame, so the requests
+  /// stay until that frame is drawn. A tap before then still builds on them.
+  void _dropRequestsAfterNextFrame() {
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _writes > 0) return;
+      setState(() {
+        _requestedEnabled = null;
+        _requestedOrder = null;
+      });
+    });
+  }
+
+  Future<void> _enable(ElectrumEnabled enabled) => _write(
+    () => _requestedEnabled = enabled,
+    (settings) => settings.setElectrumEnabled(widget.server.network, enabled),
+  );
+
+  Future<void> _swap() {
+    final (primary, backup) = _order;
+    return _write(
+      () => _requestedOrder = (backup, primary),
+      (settings) => settings.setElectrumServers(
+        widget.server.network,
+        primary: backup,
+        backup: primary,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final server = widget.server;
     final settings = SettingsContext.of(context)!;
     final network = server.network;
-    final primaryOn = server.enabled != ElectrumEnabled.none;
-    final backupOn = server.enabled == ElectrumEnabled.all;
-    Future<void> enable(ElectrumEnabled enabled) => settings.settings
-        .setElectrumEnabled(network: network, enabled: enabled);
+    final enabled = _enabled;
+    final (primaryUrl, backupUrl) = _order;
+    final primaryOn = enabled != ElectrumEnabled.none;
+    final backupOn = enabled == ElectrumEnabled.all;
 
     return StreamBuilder<ChainStatus>(
       stream: settings.chainStatusStream(network),
@@ -81,19 +174,20 @@ class _NetworkServersState extends State<_NetworkServers> {
         children: [
           ServerSlot(
             network: network,
-            url: server.url,
+            url: primaryUrl,
             trustRevision: _trustRevision,
             onTrustMayHaveChanged: _trustMayHaveChanged,
             isBackup: false,
             enabled: primaryOn,
             status: serverStatus(status.data, isBackup: false),
-            onEnabledChanged: (on) =>
-                enable(on ? ElectrumEnabled.primaryOnly : ElectrumEnabled.none),
+            onEnabledChanged: (on) => _enable(
+              on ? ElectrumEnabled.primaryOnly : ElectrumEnabled.none,
+            ),
           ),
           const Divider(height: 1),
           ServerSlot(
             network: network,
-            url: server.backupUrl,
+            url: backupUrl,
             trustRevision: _trustRevision,
             onTrustMayHaveChanged: _trustMayHaveChanged,
             isBackup: true,
@@ -101,7 +195,7 @@ class _NetworkServersState extends State<_NetworkServers> {
             status: serverStatus(status.data, isBackup: true),
             // The backup only stands in for a primary that's on.
             onEnabledChanged: primaryOn
-                ? (on) => enable(
+                ? (on) => _enable(
                     on ? ElectrumEnabled.all : ElectrumEnabled.primaryOnly,
                   )
                 : null,
@@ -113,11 +207,7 @@ class _NetworkServersState extends State<_NetworkServers> {
               child: TextButton.icon(
                 icon: const Icon(Icons.swap_vert),
                 label: const Text('Swap primary and backup'),
-                onPressed: () => settings.settings.setElectrumServers(
-                  network: network,
-                  primary: server.backupUrl,
-                  backup: server.url,
-                ),
+                onPressed: _swap,
               ),
             ),
           ),
@@ -182,6 +272,7 @@ class _ServerSlotState extends State<ServerSlot> {
         oldWidget.trustRevision != widget.trustRevision) {
       _trust = _readTrust();
       _test = null;
+      _testing = false;
     }
   }
 
@@ -194,7 +285,11 @@ class _ServerSlotState extends State<ServerSlot> {
       _testing = true;
     });
     test.whenComplete(() {
-      if (mounted) setState(() => _testing = false);
+      // Only the latest test frees the button, not one a newer test or a
+      // new address replaced.
+      if (mounted && identical(_test, test)) {
+        setState(() => _testing = false);
+      }
     }).ignore();
   }
 
@@ -224,18 +319,25 @@ class _ServerSlotState extends State<ServerSlot> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              _StatusDot(status: widget.status, enabled: widget.enabled),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  widget.isBackup ? 'Backup server' : 'Primary server',
-                  style: theme.textTheme.titleSmall,
+          // One node for screen readers, so the switch says which server it
+          // turns on or off.
+          MergeSemantics(
+            child: Row(
+              children: [
+                _StatusDot(status: widget.status, enabled: widget.enabled),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    widget.isBackup ? 'Backup server' : 'Primary server',
+                    style: theme.textTheme.titleSmall,
+                  ),
                 ),
-              ),
-              Switch(value: widget.enabled, onChanged: widget.onEnabledChanged),
-            ],
+                Switch(
+                  value: widget.enabled,
+                  onChanged: widget.onEnabledChanged,
+                ),
+              ],
+            ),
           ),
           Padding(
             padding: const EdgeInsetsDirectional.only(start: 24),
@@ -335,17 +437,17 @@ class ServerTrustText extends StatelessWidget {
     final text = switch (trust) {
       null => '',
       ServerTrust_Unencrypted() =>
-        'Not encrypted. Your network can see what the wallet asks this '
-            'server.',
+        'This connection isn\'t encrypted. Your network can see what the '
+            'wallet asks this server.',
       ServerTrust_Unsupported() =>
         'Frostsnap can\'t connect to an address of this kind.',
       ServerTrust_PublicAuthorities() =>
-        'Encrypted. Frostsnap checks the certificate against the public '
-            'certificate authorities and asks before trusting any other '
-            'certificate.',
+        'This connection is encrypted. Frostsnap checks the certificate '
+            'against the public certificate authorities and asks before '
+            'trusting any other certificate.',
       ServerTrust_TrustedOnFirstUse(:final trustedSince) =>
-        'Encrypted. Frostsnap accepts only the certificate pinned on '
-            '${_date(context, trustedSince)}.',
+        'This connection is encrypted, and Frostsnap accepts only the '
+            'certificate pinned on ${_date(context, trustedSince)}.',
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -383,16 +485,23 @@ class _TestOutcome extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // A failure's error text comes from Rust as it is, so it shows on its
+    // own line under a sentence of the app's.
+    final detail = switch (outcome) {
+      AsyncSnapshot(:final error?) => displayExceptionMessage(error),
+      AsyncSnapshot(data: ConnectionResult_Failed(:final field0)) => field0,
+      _ => null,
+    };
     final (icon, color, text) = switch (outcome) {
       AsyncSnapshot(connectionState: ConnectionState.waiting) => (
         null,
         theme.colorScheme.onSurfaceVariant,
-        'Testing…',
+        'Frostsnap is testing the server…',
       ),
       AsyncSnapshot(:final error?) => (
         Icons.error_outline,
         theme.colorScheme.error,
-        'The test failed. ${displayExceptionMessage(error)}',
+        'The test failed with this error.',
       ),
       AsyncSnapshot(data: ConnectionResult_Success()) => (
         Icons.check_circle_outline,
@@ -414,7 +523,7 @@ class _TestOutcome extends StatelessWidget {
       AsyncSnapshot(data: ConnectionResult_Failed(:final field0)) => (
         Icons.error_outline,
         theme.colorScheme.error,
-        'The test failed. $field0',
+        'The test failed with this error.',
       ),
       _ => (null, theme.colorScheme.onSurfaceVariant, ''),
     };
@@ -435,9 +544,22 @@ class _TestOutcome extends StatelessWidget {
               Icon(icon, size: 16, color: color),
             const SizedBox(width: 8),
             Expanded(
-              child: Text(
-                text,
-                style: theme.textTheme.bodySmall?.copyWith(color: color),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    text,
+                    style: theme.textTheme.bodySmall?.copyWith(color: color),
+                  ),
+                  if (detail case final detail?)
+                    SelectableText(
+                      detail,
+                      style: monospaceTextStyle.copyWith(
+                        fontSize: 11,
+                        color: color,
+                      ),
+                    ),
+                ],
               ),
             ),
           ],

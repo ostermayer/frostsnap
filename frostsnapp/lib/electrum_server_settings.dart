@@ -388,8 +388,8 @@ class _EditServerDialogState extends State<EditServerDialog> {
       if (!current()) return;
       if (result is ConnectionResult_Success) {
         await _write(
-          () => settingsCtx.settings.setElectrumServer(
-            network: widget.network,
+          () => settingsCtx.setElectrumServer(
+            widget.network,
             url: address,
             isBackup: widget.isBackup,
           ),

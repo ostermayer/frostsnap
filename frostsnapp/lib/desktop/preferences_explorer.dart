@@ -61,21 +61,38 @@ class _ExplorerPreferenceState extends State<ExplorerPreference> {
     _Choice.custom,
   ];
 
-  Future<void> _save(BlockExplorer explorer) async {
+  /// Stores [explorer], and says whether the save landed while it was still
+  /// the latest pick.
+  Future<bool> _save(BlockExplorer explorer) async {
     final pick = ++_picks;
     try {
       await SettingsContext.of(
         context,
       )!.setBlockExplorer(widget.network, explorer);
-      if (!mounted || pick != _picks) return;
-      setState(() {
-        _error = null;
-        _editingCustom = false;
-      });
+      if (!mounted || pick != _picks) return false;
+      // A custom address keeps its field even if the stored choice hasn't
+      // reached the menu yet, so the field never closes under the user.
+      setState(() => _error = null);
+      return true;
     } catch (e) {
-      if (!mounted || pick != _picks) return;
+      if (!mounted || pick != _picks) return false;
       setState(() => _error = displayExceptionMessage(e));
+      return false;
     }
+  }
+
+  /// Stores a custom address, and returns the address as Rust stored the
+  /// address, tidied, once the save lands as the latest pick.
+  Future<String?> _saveCustom(String address) async {
+    final settings = SettingsContext.of(context)!;
+    if (!await _save(BlockExplorer.custom(address))) return null;
+    // Read from Rust, since the stream may not have the stored value yet.
+    final stored = settings.settings
+        .explorerSettings()
+        .explorers
+        .firstWhereOrNull((e) => e.network == widget.network)
+        ?.explorer;
+    return stored is BlockExplorer_Custom ? stored.field0 : null;
   }
 
   void _pick(_Choice? choice) {
@@ -136,7 +153,7 @@ class _ExplorerPreferenceState extends State<ExplorerPreference> {
               _CustomAddress(
                 saved: current is BlockExplorer_Custom ? current.field0 : '',
                 error: _error,
-                onSave: (url) => _save(BlockExplorer.custom(url)),
+                onSave: _saveCustom,
               )
             else if (_error case final error?)
               Padding(
@@ -157,7 +174,10 @@ class _ExplorerPreferenceState extends State<ExplorerPreference> {
 class _CustomAddress extends StatefulWidget {
   final String saved;
   final String? error;
-  final ValueChanged<String> onSave;
+
+  /// Saves an address, and completes with the stored form of the address,
+  /// or `null` if the save failed or a later pick replaced the save.
+  final Future<String?> Function(String) onSave;
 
   const _CustomAddress({
     required this.saved,
@@ -172,12 +192,26 @@ class _CustomAddress extends StatefulWidget {
 class _CustomAddressState extends State<_CustomAddress> {
   late final _address = TextEditingController(text: widget.saved);
 
+  /// Whether the user has typed since the field last showed a stored
+  /// address. Typed text is never replaced, even text that happens to match
+  /// the stored address.
+  bool _edited = false;
+
+  Future<void> _save(String address) async {
+    final stored = await widget.onSave(address);
+    // Shows the tidied form Rust stored, unless the user has typed something
+    // else since.
+    if (stored != null && mounted && _address.text == address) {
+      _address.text = stored;
+      _edited = false;
+    }
+  }
+
   @override
   void didUpdateWidget(_CustomAddress oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // Follows a newly saved address, such as the tidied form Rust stores,
-    // unless the user has typed something else since.
-    if (widget.saved != oldWidget.saved && _address.text == oldWidget.saved) {
+    // Follows an address saved elsewhere while the field is untouched.
+    if (widget.saved != oldWidget.saved && !_edited) {
       _address.text = widget.saved;
     }
   }
@@ -204,16 +238,17 @@ class _CustomAddressState extends State<_CustomAddress> {
                 labelText: 'Explorer address',
                 hintText: 'https://mempool.example',
                 helperText:
-                    'An explorer with mempool.space\'s paths, such as one '
-                    'you run at home.',
+                    'Use an explorer with mempool.space\'s paths, such as '
+                    'one you run at home.',
                 errorText: widget.error,
               ),
-              onSubmitted: widget.onSave,
+              onChanged: (_) => _edited = true,
+              onSubmitted: _save,
             ),
           ),
           const SizedBox(width: 8),
           FilledButton(
-            onPressed: () => widget.onSave(_address.text),
+            onPressed: () => _save(_address.text),
             child: const Text('Save'),
           ),
         ],

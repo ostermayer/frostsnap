@@ -54,7 +54,7 @@ class SettingsContext extends InheritedWidget {
 
   /// Holds the latest value, so a row built later can start from it.
   late final BehaviorSubject<DeveloperSettings> developerSettings;
-  late final Stream<ElectrumSettings> electrumSettings;
+  late final BehaviorSubject<ElectrumSettings> electrumSettings;
   late final Stream<DisplaySettings> displaySettings;
   late final List<(BitcoinNetwork, Stream<ChainStatus>)> chainStatuses;
 
@@ -78,6 +78,46 @@ class SettingsContext extends InheritedWidget {
   late final ElectrumServerCheck serverCheck = settings.electrumServerCheck();
 
   final _explorerWrites = _InOrder();
+
+  final _serverWrites = _InOrder();
+
+  /// Turns [network]'s servers on or off once every earlier change to them
+  /// is stored, so two quick switches land in the order made.
+  Future<void> setElectrumEnabled(
+    BitcoinNetwork network,
+    ElectrumEnabled enabled,
+  ) => _serverWrites.run(
+    () => settings.setElectrumEnabled(network: network, enabled: enabled),
+  );
+
+  /// Stores [url] as [network]'s primary or backup server, in order with the
+  /// other server changes, so a change made earlier can't land later and
+  /// replace the address.
+  Future<void> setElectrumServer(
+    BitcoinNetwork network, {
+    required String url,
+    required bool isBackup,
+  }) => _serverWrites.run(
+    () => settings.setElectrumServer(
+      network: network,
+      url: url,
+      isBackup: isBackup,
+    ),
+  );
+
+  /// Stores [network]'s primary and backup servers, in order with the other
+  /// server changes.
+  Future<void> setElectrumServers(
+    BitcoinNetwork network, {
+    required String primary,
+    required String backup,
+  }) => _serverWrites.run(
+    () => settings.setElectrumServers(
+      network: network,
+      primary: primary,
+      backup: backup,
+    ),
+  );
 
   /// Stores [explorer] for [network] once every earlier pick is stored, like
   /// [setAppearance], so the last pick is the one saved.

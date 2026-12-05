@@ -110,6 +110,31 @@ class ServerSettings extends FakeSettings {
   /// What Change… saved, as (network, url, backup).
   final saved = <(BitcoinNetwork, String, bool)>[];
 
+  /// Switch writes, in the order they land.
+  final switched = <ElectrumEnabled>[];
+
+  /// Switch and swap writes wait on these, one per write, while any are
+  /// left.
+  final writeGates = <Completer<void>>[];
+
+  /// Every server write, in the order the writes land.
+  final serverWrites = <String>[];
+
+  /// Saving a server waits on this, while it's set.
+  Completer<void>? saveGate;
+
+  /// Switch and swap writes fail, as a locked database would.
+  bool serverWritesFail = false;
+
+  /// Sends the stored servers back after a write, as Rust does.
+  void _echo(ElectrumServer Function(ElectrumServer) change) => electrum.add(
+    ElectrumSettings(
+      electrumServers: [
+        for (final s in electrum.value.electrumServers) change(s),
+      ],
+    ),
+  );
+
   @override
   Future<void> setElectrumServer({
     required BitcoinNetwork network,
@@ -118,14 +143,57 @@ class ServerSettings extends FakeSettings {
   }) async {
     await saveGate?.future;
     saved.add((network, url, isBackup));
+    serverWrites.add('save $url');
   }
 
-  /// Saving a server waits on this, while it's set.
-  Completer<void>? saveGate;
+  @override
+  Future<void> setElectrumServers({
+    required BitcoinNetwork network,
+    required String primary,
+    required String backup,
+  }) async {
+    if (writeGates.isNotEmpty) await writeGates.removeAt(0).future;
+    if (serverWritesFail) throw AnyhowException('database is locked');
+    serverWrites.add('swap $primary $backup');
+    _echo(
+      (s) => s.network == network
+          ? ElectrumServer(
+              network: network,
+              url: primary,
+              backupUrl: backup,
+              enabled: s.enabled,
+            )
+          : s,
+    );
+  }
+
+  @override
+  Future<void> setElectrumEnabled({
+    required BitcoinNetwork network,
+    required ElectrumEnabled enabled,
+  }) async {
+    if (writeGates.isNotEmpty) await writeGates.removeAt(0).future;
+    if (serverWritesFail) throw AnyhowException('database is locked');
+    switched.add(enabled);
+    serverWrites.add('switch ${enabled.name}');
+    _echo(
+      (s) => s.network == network
+          ? ElectrumServer(
+              network: network,
+              url: s.url,
+              backupUrl: s.backupUrl,
+              enabled: enabled,
+            )
+          : s,
+    );
+  }
 
   /// Explorer writes wait on these, one per write, while any are left.
   final explorerGates = <Completer<void>>[];
   bool explorerWritesFail = false;
+
+  /// Stores a custom address tidied, as Rust does.
+  bool tidyCustom = false;
 
   ServerSettings()
     : super(
@@ -162,7 +230,12 @@ class ServerSettings extends FakeSettings {
   ElectrumServerCheck electrumServerCheck() => check;
 
   @override
-  ExplorerSettings explorerSettings() => explorers.value;
+  ExplorerSettings explorerSettings() => _unechoed ?? explorers.value;
+
+  /// While set, a stored explorer reaches the stream only once this
+  /// completes, as a slow stream would deliver the explorer.
+  Completer<void>? echoGate;
+  ExplorerSettings? _unechoed;
 
   @override
   Stream<ExplorerSettings> subExplorerSettings() => explorers;
@@ -174,6 +247,15 @@ class ServerSettings extends FakeSettings {
     required BitcoinNetwork network,
     required BlockExplorer explorer,
   }) async {
+    if (tidyCustom) {
+      if (explorer case BlockExplorer_Custom(:final field0)) {
+        final trimmed = field0.trim();
+        final rest = trimmed.substring(trimmed.indexOf('://') + 3);
+        explorer = BlockExplorer.custom(
+          'http://${rest.replaceAll(RegExp(r'/+$'), '')}',
+        );
+      }
+    }
     picked.add((network, explorer));
     if (explorerGates.isNotEmpty) await explorerGates.removeAt(0).future;
     if (explorerWritesFail) throw AnyhowException('database is locked');
@@ -183,20 +265,27 @@ class ServerSettings extends FakeSettings {
       picked.removeLast();
       throw AnyhowException('The address must start with https:// or http://.');
     }
-    explorers.add(
-      ExplorerSettings(
-        explorers: [
-          for (final e in explorers.value.explorers)
-            e.network == network
-                ? NetworkExplorer(
-                    network: network,
-                    explorer: explorer,
-                    txUrlBase: explorer is BlockExplorer_None ? null : 'x/',
-                  )
-                : e,
-        ],
-      ),
+    final stored = ExplorerSettings(
+      explorers: [
+        for (final e in explorerSettings().explorers)
+          e.network == network
+              ? NetworkExplorer(
+                  network: network,
+                  explorer: explorer,
+                  txUrlBase: explorer is BlockExplorer_None ? null : 'x/',
+                )
+              : e,
+      ],
     );
+    if (echoGate case final gate?) {
+      _unechoed = stored;
+      gate.future.then((_) {
+        _unechoed = null;
+        explorers.add(stored);
+      });
+    } else {
+      explorers.add(stored);
+    }
   }
 }
 
@@ -248,13 +337,13 @@ void main() {
     expect(find.text(plain), findsOneWidget);
     expect(
       find.text(
-        'Encrypted. Frostsnap accepts only the certificate pinned on '
-        'Thursday, December 3, 2026.',
+        'This connection is encrypted, and Frostsnap accepts only the '
+        'certificate pinned on Thursday, December 3, 2026.',
       ),
       findsOneWidget,
     );
     expect(find.textContaining('SHA-256 AB:12:AB:12'), findsOneWidget);
-    expect(find.textContaining('Not encrypted.'), findsOneWidget);
+    expect(find.textContaining('isn\'t encrypted.'), findsOneWidget);
 
     // Test networks wait for developer mode, as on the phone.
     expect(find.text('Signet'), findsNothing);
@@ -270,7 +359,7 @@ void main() {
     await tester.tap(bitcoinButton('Test connection'));
     await tester.pump();
     expect(settings.check.tests, [(BitcoinNetwork.bitcoin, pinned)]);
-    expect(find.text('Testing…'), findsOneWidget);
+    expect(find.text('Frostsnap is testing the server…'), findsOneWidget);
     // One test at a time per server: each holds a worker until it ends.
     expect(testButton(tester).onPressed, isNull);
 
@@ -285,10 +374,7 @@ void main() {
       );
     await tester.tap(bitcoinButton('Test connection'));
     await tester.pumpAndSettle();
-    expect(
-      find.text('The test failed. connecting to $pinned: refused'),
-      findsOneWidget,
-    );
+    expect(find.text('connecting to $pinned: refused'), findsOneWidget);
     expect(find.text('The server answered on Bitcoin.'), findsNothing);
   });
 
@@ -333,6 +419,27 @@ void main() {
     await tester.pumpAndSettle();
     final field = tester.widget<TextField>(find.byType(TextField));
     expect(field.controller!.text, 'ssl://electrum.acinq.co:50002');
+  });
+
+  testWidgets('a public servers tap held until the server is saved opens '
+      'no menu', (tester) async {
+    final settings = ServerSettings();
+    settings.check.queued.add(const ConnectionResult.success());
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+
+    final menu = await tester.startGesture(
+      tester.getCenter(find.byTooltip('Public servers')),
+    );
+    await tester.showKeyboard(find.byType(TextField));
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(find.text('Server saved'), findsOneWidget);
+    await menu.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Server saved'), findsOneWidget);
+    expect(find.text('Blockstream'), findsNothing);
   });
 
   testWidgets('the phone server dialog keeps its plain field', (tester) async {
@@ -528,7 +635,7 @@ void main() {
     final settings = ServerSettings();
     await pumpServer(tester, settings);
     expect(find.textContaining('accepts only the certificate'), findsOneWidget);
-    expect(find.textContaining('Not encrypted'), findsOneWidget);
+    expect(find.textContaining('isn\'t encrypted'), findsOneWidget);
 
     // Swapped, with neither new read finished yet.
     settings.check.stalled.addAll([pinned, plain]);
@@ -536,7 +643,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.textContaining('accepts only the certificate'), findsNothing);
-    expect(find.textContaining('Not encrypted'), findsNothing);
+    expect(find.textContaining('isn\'t encrypted'), findsNothing);
   });
 
   testWidgets('a trust read that fails says so', (tester) async {
@@ -726,6 +833,87 @@ void main() {
     expect(find.byType(EditServerDialog), findsNothing);
   });
 
+  testWidgets('a new address frees Test connection from an old test', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await tester.tap(bitcoinButton('Test connection'));
+    await tester.pump();
+    expect(testButton(tester).onPressed, isNull);
+
+    settings.electrum.add(ServerSettings.servers(plain, pinned));
+    await tester.pumpAndSettle();
+    expect(testButton(tester).onPressed, isNotNull);
+  });
+
+  testWidgets('the section shows its servers from its first frame', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    final shown = ValueNotifier(false);
+    tester.view.physicalSize = const Size(860, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      SettingsContext(
+        settings: settings,
+        child: MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder(
+              valueListenable: shown,
+              builder: (context, shown, _) =>
+                  shown ? const ServerPreferences() : const SizedBox(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    shown.value = true;
+    await tester.pump();
+    expect(find.text('Bitcoin'), findsOneWidget);
+  });
+
+  testWidgets('screen readers hear which server a switch turns off', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    await pumpServer(tester, ServerSettings());
+    expect(
+      tester.getSemantics(find.byType(Switch).first).label,
+      contains('Primary server'),
+    );
+    expect(tester.getSemantics(explorerMenu).label, contains('Block explorer'));
+    semantics.dispose();
+  });
+
+  testWidgets('a quick off and on lands in order and ends on', (tester) async {
+    final settings = ServerSettings();
+    final first = Completer<void>();
+    settings.writeGates.add(first);
+    await pumpServer(tester, settings);
+
+    final backup = find.byType(Switch).at(1);
+    bool backupOn() => tester.widget<Switch>(backup).value;
+    await tester.tap(backup);
+    await tester.pump();
+    expect(backupOn(), isFalse);
+    await tester.tap(backup);
+    await tester.pump();
+    expect(backupOn(), isTrue);
+    expect(settings.switched, isEmpty);
+
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(settings.switched, [
+      ElectrumEnabled.primaryOnly,
+      ElectrumEnabled.all,
+    ]);
+    expect(backupOn(), isTrue);
+  });
+
   testWidgets('a Cancel tap just after the save starts waits for the save', (
     tester,
   ) async {
@@ -902,27 +1090,6 @@ void main() {
     expect(settings.check.calls, ['test $pinned']);
   });
 
-  testWidgets('a public servers tap held until the server is saved opens '
-      'no menu', (tester) async {
-    final settings = ServerSettings();
-    settings.check.queued.add(const ConnectionResult.success());
-    await pumpServer(tester, settings);
-    await tester.tap(bitcoinButton('Change…'));
-    await tester.pumpAndSettle();
-
-    final menu = await tester.startGesture(
-      tester.getCenter(find.byTooltip('Public servers')),
-    );
-    await tester.showKeyboard(find.byType(TextField));
-    await tester.testTextInput.receiveAction(TextInputAction.done);
-    await tester.pump();
-    expect(find.text('Server saved'), findsOneWidget);
-    await menu.up();
-    await tester.pumpAndSettle();
-    expect(find.text('Server saved'), findsOneWidget);
-    expect(find.text('Blockstream'), findsNothing);
-  });
-
   testWidgets('a Reject tap that started before the trust waits for the '
       'trust', (tester) async {
     final settings = ServerSettings();
@@ -1003,4 +1170,247 @@ void main() {
     expect(settings.saved, [(BitcoinNetwork.bitcoin, pinned, false)]);
   });
 
+  testWidgets('a saved server lands after an earlier switch, and Cancel '
+      'waits for the save', (tester) async {
+    final settings = ServerSettings();
+    final switchGate = Completer<void>();
+    settings.writeGates.add(switchGate);
+    settings.check.queued.add(const ConnectionResult.success());
+    await pumpServer(tester, settings);
+    await tester.tap(find.byType(Switch).at(1));
+    await tester.pump();
+    await tester.tap(bitcoinButton('Change…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect & Save'));
+    await tester.pump();
+
+    // The save waits behind the switch, and Cancel waits for the save.
+    expect(settings.saved, isEmpty);
+    expect(cancelButton(tester).onPressed, isNull);
+    switchGate.complete();
+    await tester.pumpAndSettle();
+    expect(settings.serverWrites, ['switch primaryOnly', 'save $pinned']);
+    expect(find.text('Server saved'), findsOneWidget);
+  });
+
+  testWidgets('the address field shows the address Rust stored', (
+    tester,
+  ) async {
+    final settings = ServerSettings()..tidyCustom = true;
+    await pumpServer(tester, settings);
+    await pick(tester, 'Custom…');
+    await tester.enterText(addressField, '  HTTP://Umbrel.local:3006/  ');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.text('http://Umbrel.local:3006'), findsOneWidget);
+  });
+
+  testWidgets('the field tidies an address Rust already stored', (
+    tester,
+  ) async {
+    final settings = ServerSettings()..tidyCustom = true;
+    await pumpServer(tester, settings);
+    await pick(tester, 'Custom…');
+    for (final typed in [
+      'http://Umbrel.local:3006',
+      'HTTP://Umbrel.local:3006/',
+    ]) {
+      await tester.enterText(addressField, typed);
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('http://Umbrel.local:3006'), findsOneWidget);
+  });
+
+  testWidgets('typing the stored address again during a save keeps the '
+      'typing', (tester) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await pick(tester, 'Custom…');
+    await tester.enterText(addressField, 'https://a.example');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    final gate = Completer<void>();
+    settings.explorerGates.add(gate);
+    await tester.enterText(addressField, 'https://b.example');
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+    await tester.enterText(addressField, 'https://a.example');
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('https://a.example'), findsOneWidget);
+  });
+
+  testWidgets('the address field stays open until the stored choice arrives', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    await pick(tester, 'Custom…');
+    final echo = settings.echoGate = Completer();
+    await tester.enterText(addressField, 'https://a.example');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    // The save landed, but the menu still has the old choice.
+    expect(addressField, findsOneWidget);
+    await tester.enterText(addressField, 'https://b.example');
+    echo.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('https://b.example'), findsOneWidget);
+  });
+
+  testWidgets('a swap just after the last one landed builds on the stored '
+      'order', (tester) async {
+    final settings = ServerSettings();
+    await pumpServer(tester, settings);
+    final swap = find.text('Swap primary and backup').first;
+    await tester.tap(swap);
+    // The write lands and the stored order comes back, but no frame has
+    // been drawn yet.
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.value();
+    }
+    expect(settings.electrum.value.electrumServers.first.url, plain);
+    await tester.tap(swap);
+    await tester.pumpAndSettle();
+    expect(settings.serverWrites, [
+      'swap $plain $pinned',
+      'swap $pinned $plain',
+    ]);
+
+    // Once the writes land, the section follows the stored order again.
+    String primary() =>
+        tester.widget<ServerSlot>(find.byType(ServerSlot).first).url;
+    expect(primary(), pinned);
+    settings.electrum.add(ServerSettings.servers(plain, pinned));
+    await tester.pumpAndSettle();
+    expect(primary(), plain);
+  });
+
+  testWidgets('a switch that fails to save says so and switches back', (
+    tester,
+  ) async {
+    final settings = ServerSettings()..serverWritesFail = true;
+    tester.view.physicalSize = const Size(860, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    // Error messages show on the root navigator's overlay, as in the app.
+    await tester.pumpWidget(
+      SettingsContext(
+        settings: settings,
+        child: MaterialApp(
+          navigatorKey: rootNavKey,
+          home: const Scaffold(body: ServerPreferences()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final backup = find.byType(Switch).at(1);
+    await tester.tap(backup);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Frostsnap couldn\'t save the change.\ndatabase is locked'),
+      findsOneWidget,
+    );
+    expect(tester.widget<Switch>(backup).value, isTrue);
+  });
+
+  testWidgets('a quick swap and swap back ends where it started', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    final first = Completer<void>();
+    settings.writeGates.add(first);
+    await pumpServer(tester, settings);
+
+    final swap = find.text('Swap primary and backup').first;
+    await tester.tap(swap);
+    await tester.pump();
+    await tester.tap(swap);
+    await tester.pump();
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(settings.serverWrites, [
+      'swap $plain $pinned',
+      'swap $pinned $plain',
+    ]);
+  });
+
+  testWidgets('an earlier save leaves a newer address and its error alone', (
+    tester,
+  ) async {
+    final settings = ServerSettings();
+    final first = Completer<void>();
+    settings.explorerGates.add(first);
+    await pumpServer(tester, settings);
+    await pick(tester, 'Custom…');
+    await tester.enterText(addressField, 'https://a.example');
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+    await tester.enterText(addressField, 'ftp://b.example');
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('ftp://b.example'), findsOneWidget);
+    expect(
+      find.text('The address must start with https:// or http://.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('the tables drop the explorer item as soon as None is picked', (
+    tester,
+  ) async {
+    await loadAppFonts(tester);
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final updates = BehaviorSubject.seeded(mempoolExplorers);
+    await tester.pumpWidget(
+      fakeHome(
+        [
+          FakeHomeWallet(
+            'Family savings',
+            txState: TxState(
+              txs: [FakeTx('ab' * 32, delta: 5000)],
+              balance: 5000,
+              untrustedPendingBalance: 0,
+            ),
+          ),
+        ],
+        theme: appTheme(darkColorScheme()),
+        explorers: mempoolExplorers,
+        explorerUpdates: updates,
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> openMenu() async {
+      await tester.tap(find.text('Received').first, buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+    }
+
+    await openMenu();
+    expect(find.text('View in block explorer'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+
+    updates.add(
+      ExplorerSettings(
+        explorers: [
+          NetworkExplorer(
+            network: BitcoinNetwork.bitcoin,
+            explorer: const BlockExplorer.none(),
+            txUrlBase: null,
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    await openMenu();
+    expect(find.text('View in block explorer'), findsNothing);
+  }, variant: macOS);
 }

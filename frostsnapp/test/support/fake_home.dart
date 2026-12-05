@@ -508,19 +508,24 @@ class _FakePsbtManager implements PsbtManager {
 class _HomeSettings extends FakeSettings {
   final List<FakeHomeWallet> wallets;
   final ExplorerSettings? explorers;
+  final Stream<ExplorerSettings>? explorerUpdates;
 
-  _HomeSettings(this.wallets, {super.displaySettings, this.explorers})
-    : super(
-        chainStatus: (_) => Stream.value(
-          const ChainStatus(
-            // The longest default server.
-            primaryUrl: 'ssl://bitcoin-mainnet.blockstream.info:50002',
-            backupUrl: 'ssl://electrum.acinq.co:50002',
-            onBackup: false,
-            state: ChainStatusState.connected,
-          ),
-        ),
-      );
+  _HomeSettings(
+    this.wallets, {
+    super.displaySettings,
+    this.explorers,
+    this.explorerUpdates,
+  }) : super(
+         chainStatus: (_) => Stream.value(
+           const ChainStatus(
+             // The longest default server.
+             primaryUrl: 'ssl://bitcoin-mainnet.blockstream.info:50002',
+             backupUrl: 'ssl://electrum.acinq.co:50002',
+             onBackup: false,
+             state: ChainStatusState.connected,
+           ),
+         ),
+       );
 
   @override
   SuperWallet getSuperWallet({required BitcoinNetwork network}) =>
@@ -531,6 +536,10 @@ class _HomeSettings extends FakeSettings {
 
   @override
   ExplorerSettings explorerSettings() => explorers ?? super.explorerSettings();
+
+  @override
+  Stream<ExplorerSettings> subExplorerSettings() =>
+      explorerUpdates ?? super.subExplorerSettings();
 }
 
 /// The real home screen over [wallets], with the first one selected.
@@ -542,12 +551,14 @@ Widget fakeHome(
   ThemeData? theme,
   Stream<DisplaySettings>? displaySettings,
   ExplorerSettings? explorers,
+  Stream<ExplorerSettings>? explorerUpdates,
 }) {
   coord = _FakeCoordinator(wallets);
   final settings = _HomeSettings(
     wallets,
     displaySettings: displaySettings,
     explorers: explorers,
+    explorerUpdates: explorerUpdates,
   );
   final appCtx = AppCtx(settings: settings, psbtManager: _FakePsbtManager());
   final controller = WalletListController(
