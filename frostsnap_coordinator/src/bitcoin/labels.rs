@@ -494,8 +494,9 @@ impl CoordSuperWallet {
     /// gets a label of its own instead of inheriting the transaction's, so relabelling the send
     /// later leaves the change as it was.
     ///
-    /// The label is mandatory, so one with nothing visible in it is refused, the same as one
-    /// past the limit.
+    /// A send the wallet has already seen on the network or recorded as signed keeps whatever
+    /// labels or intentional clears it already has. The label is mandatory, so one with nothing
+    /// visible in it is refused, the same as one past the limit.
     pub fn label_send(
         &mut self,
         master_appkey: MasterAppkey,
@@ -505,6 +506,10 @@ impl CoordSuperWallet {
         let Some(label) = stored_label(label)? else {
             return Err(anyhow!("A label needs at least one visible character."));
         };
+        self.finish_gone_deletion(master_appkey)?;
+        if self.send_known(master_appkey, template) {
+            return Ok(());
+        }
         let mutations = send_records(master_appkey, template)
             .map(|r| LabelsMutation::Set {
                 key: master_appkey,
@@ -524,8 +529,8 @@ impl CoordSuperWallet {
         master_appkey: MasterAppkey,
         template: &TransactionTemplate,
     ) -> Result<()> {
-        let txid = template.txid();
-        if self.get_tx(txid).is_some() || self.labels.send_signed(master_appkey, txid) {
+        self.finish_gone_deletion(master_appkey)?;
+        if self.send_known(master_appkey, template) {
             return Ok(());
         }
         let mutations = send_records(master_appkey, template)
@@ -535,6 +540,16 @@ impl CoordSuperWallet {
             })
             .collect();
         self.apply_label_mutations(mutations)
+    }
+
+    /// Whether the wallet already holds `template` on the network, by one of its change outputs,
+    /// or as a recorded signed send.
+    fn send_known(&self, master_appkey: MasterAppkey, template: &TransactionTemplate) -> bool {
+        let txid = template.txid();
+        self.get_tx(txid).is_some()
+            || self.send_signed(master_appkey, txid)
+            || send_change_vouts(master_appkey, template)
+                .any(|vout| self.get_txout(OutPoint::new(txid, vout)).is_some())
     }
 
     /// Record that a signing session of `template` finished, before the session can be
@@ -1271,5 +1286,53 @@ mod test {
         let tx = f.wallet.get_tx(coin.txid).unwrap();
         assert!(f.wallet.is_send(f.master_appkey, &tx));
         assert_eq!(f.wallet.tx_label(f.master_appkey, coin.txid), None);
+    }
+
+    /// Re-labelling a send that is already broadcast or recorded as signed keeps its existing
+    /// transaction label, custom change label, and any cleared change label intact.
+    #[test]
+    fn label_send_preserves_existing_labels_of_known_or_signed_sends() {
+        let mut f = Fixture::on_disk();
+        let key = f.master_appkey;
+        f.fund(0, 100_000, 100);
+        let plan_a = f.plan(30_000);
+        let broadcast_send = f.wallet.commit_send(&plan_a, []).unwrap();
+        let broadcast_change = change_of(&f, &broadcast_send);
+        f.wallet
+            .label_send(key, &broadcast_send, "April Rent")
+            .unwrap();
+        set(&mut f, &LabelRef::Output(broadcast_change), "Savings");
+        f.wallet
+            .broadcast_success(broadcast_send.to_rust_bitcoin_tx());
+
+        f.wallet
+            .label_send(key, &broadcast_send, "May Rent")
+            .unwrap();
+        assert_eq!(
+            get(&f, &LabelRef::Tx(broadcast_send.txid())).as_deref(),
+            Some("April Rent")
+        );
+        assert_eq!(
+            get(&f, &LabelRef::Output(broadcast_change)).as_deref(),
+            Some("Savings")
+        );
+
+        f.fund(1, 100_000, 101);
+        let plan_b = f.plan(30_000);
+        let signed_send = f.wallet.commit_send(&plan_b, []).unwrap();
+        let signed_change = change_of(&f, &signed_send);
+        f.wallet
+            .label_send(key, &signed_send, "April Rent")
+            .unwrap();
+        set(&mut f, &LabelRef::Output(signed_change), "");
+        f.wallet.note_send_signed(key, &signed_send).unwrap();
+        f.restart();
+
+        f.wallet.label_send(key, &signed_send, "May Rent").unwrap();
+        assert_eq!(
+            get(&f, &LabelRef::Tx(signed_send.txid())).as_deref(),
+            Some("April Rent")
+        );
+        assert_eq!(get(&f, &LabelRef::Output(signed_change)), None);
     }
 }

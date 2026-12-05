@@ -834,7 +834,7 @@ fn finished_send(
 
 /// Whether a session `coord` holds, being signed or signed and not yet broadcast, signs `txid`
 /// for the key `key_id`.
-fn signs_tx(coord: &FrostCoordinator, key_id: KeyId, txid: bitcoin::Txid) -> bool {
+pub(super) fn signs_tx(coord: &FrostCoordinator, key_id: KeyId, txid: bitcoin::Txid) -> bool {
     let signs = |task: &WireSignTask| matches!(task, WireSignTask::BitcoinTransaction(template) if template.txid() == txid);
     coord
         .active_signing_sessions()

@@ -141,6 +141,7 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
   ) async {
     try {
       widget.wallet.superWallet.labelUnsignedTx(
+        coord: coord,
         masterAppkey: widget.wallet.masterAppkey,
         unsignedTx: unsignedTx,
         label: labelController.text.trim(),

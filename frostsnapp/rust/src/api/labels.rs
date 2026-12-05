@@ -16,7 +16,7 @@ use std::str::FromStr;
 
 use super::bitcoin::Transaction;
 use super::coordinator::Coordinator;
-use super::signing::UnsignedTx;
+use super::signing::{signs_tx, UnsignedTx};
 use super::super_wallet::SuperWallet;
 use crate::frb_generated::RustAutoOpaque;
 
@@ -212,14 +212,31 @@ impl SuperWallet {
     /// Label a send signed from a PSBT, the way a send built here is labelled when it commits:
     /// the label goes on the transaction and the wallet's change. Done before signing starts,
     /// since a PSBT has no commit of its own. A label with nothing visible is refused.
+    ///
+    /// A transaction already being signed by `coord`, recorded as signed, or seen by the wallet
+    /// keeps whatever labels it already has, so loading the same PSBT again never overwrites
+    /// existing transaction or change labels.
     #[frb(sync)]
     pub fn label_unsigned_tx(
         &self,
+        coord: RustAutoOpaque<Coordinator>,
         master_appkey: MasterAppkey,
         unsigned_tx: &UnsignedTx,
         label: String,
     ) -> Result<()> {
+        if stored_label(&label)?.is_none() {
+            return Err(anyhow!(NOTHING_VISIBLE));
+        }
+        let coord = coord.blocking_read();
+        let coord_inner = coord.0.inner();
         let mut inner = self.inner.lock().unwrap();
+        if signs_tx(
+            &coord_inner,
+            master_appkey.key_id(),
+            unsigned_tx.template().txid(),
+        ) {
+            return Ok(());
+        }
         inner.label_send(master_appkey, unsigned_tx.template(), &label)?;
         self.push_tx_state(&mut inner, master_appkey);
         Ok(())
@@ -814,7 +831,7 @@ mod test {
             )
             .unwrap();
         w.super_wallet
-            .label_unsigned_tx(w.master_appkey, &unsigned, "Rent".into())
+            .label_unsigned_tx(coord.clone(), w.master_appkey, &unsigned, "Rent".into())
             .unwrap();
         let _signing = coord
             .blocking_read()
@@ -842,7 +859,7 @@ mod test {
     fn a_psbt_that_spends_our_coin_keeps_its_label_whatever_the_balance() {
         use bitcoin::hashes::Hash;
         use bitcoin::{Amount, TxIn, TxOut};
-        let w = TestWallet::new();
+        let Signed { w, coord, .. } = signed_wallet();
         let coin = w.fund(3, 500_000);
         let mut psbt = w.psbt_spending(coin, 3, 500_000);
         psbt.unsigned_tx.input.push(TxIn {
@@ -874,7 +891,7 @@ mod test {
             "the wallet's balance grows"
         );
         w.super_wallet
-            .label_unsigned_tx(w.master_appkey, &unsigned, "Payjoin".into())
+            .label_unsigned_tx(coord, w.master_appkey, &unsigned, "Payjoin".into())
             .unwrap();
         assert!(w
             .super_wallet
@@ -890,7 +907,7 @@ mod test {
     /// on the transaction, and one of nothing visible is refused.
     #[test]
     fn a_psbt_send_takes_its_label_before_signing() {
-        let w = TestWallet::new();
+        let Signed { w, coord, .. } = signed_wallet();
         let coin = w.fund(3, 500_000);
         let unsigned = w
             .super_wallet
@@ -902,10 +919,10 @@ mod test {
             .unwrap();
         assert!(w
             .super_wallet
-            .label_unsigned_tx(w.master_appkey, &unsigned, "\u{200b}".into())
+            .label_unsigned_tx(coord.clone(), w.master_appkey, &unsigned, "\u{200b}".into())
             .is_err());
         w.super_wallet
-            .label_unsigned_tx(w.master_appkey, &unsigned, "Rent".into())
+            .label_unsigned_tx(coord, w.master_appkey, &unsigned, "Rent".into())
             .unwrap();
         assert_eq!(
             label(&w, LabelRefFfi::Tx(unsigned.details().txid)).as_deref(),
@@ -945,7 +962,7 @@ mod test {
     #[test]
     fn a_broadcast_psbt_with_unsynced_inputs_keeps_its_label() {
         use bitcoin::hashes::Hash;
-        let w = TestWallet::new();
+        let Signed { w, coord, .. } = signed_wallet();
         let unsynced_coin = OutPoint::new(Txid::from_byte_array([0x99; 32]), 0);
         let psbt = w.psbt_spending(unsynced_coin, 3, 500_000);
         let unsigned = w
@@ -953,7 +970,7 @@ mod test {
             .psbt_to_unsigned_tx(&psbt, w.master_appkey, &mut TestWallet::no_signers())
             .unwrap();
         w.super_wallet
-            .label_unsigned_tx(w.master_appkey, &unsigned, "Rent".into())
+            .label_unsigned_tx(coord, w.master_appkey, &unsigned, "Rent".into())
             .unwrap();
         let raw = unsigned.template().to_rust_bitcoin_tx();
         let txid = raw.compute_txid();
@@ -1145,5 +1162,112 @@ mod test {
             label(&w, LabelRefFfi::Addr(addr)).as_deref(),
             Some("Payroll")
         );
+    }
+
+    /// Loading a PSBT a second time while a session is already signing the transaction, or after
+    /// it was signed or broadcast, preserves the transaction label, custom change label, and any
+    /// cleared change label even if the second load fails on a frozen coin.
+    #[test]
+    fn reloading_a_psbt_preserves_existing_labels_and_cleared_change() {
+        let Signed {
+            w,
+            coord,
+            access_structure_ref,
+            device_id,
+        } = signed_wallet();
+        let coin = w.fund(3, 100_000);
+        let recipient = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .require_network(NETWORK)
+            .unwrap();
+        let plan = SendPlan(
+            w.super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .plan_send(
+                    w.master_appkey,
+                    SendRequest {
+                        recipients: vec![(recipient, 30_000)],
+                        drain: None,
+                        coins: CoinChoice::Automatic,
+                    },
+                    1.0,
+                    None,
+                )
+                .unwrap(),
+        );
+        let unsigned = w
+            .super_wallet
+            .commit_send(coord.clone(), &plan, "April Rent".into())
+            .unwrap();
+        let txid = unsigned.details().txid;
+        let change_vout = unsigned
+            .template()
+            .outputs()
+            .iter()
+            .position(|output| {
+                output.local_owner().is_some_and(|owner| {
+                    owner.bip32_path.account_keychain.keychain == Keychain::Internal
+                })
+            })
+            .unwrap();
+        let change = format!("{txid}:{change_vout}");
+        w.super_wallet
+            .set_label(
+                w.master_appkey,
+                LabelRefFfi::Output(change.clone()),
+                "Savings".into(),
+            )
+            .unwrap();
+        let _signing = coord
+            .blocking_read()
+            .start_signing_tx(
+                access_structure_ref,
+                &unsigned,
+                &w.super_wallet,
+                vec![device_id],
+            )
+            .unwrap();
+
+        // Reload the same PSBT with a different label, then let start_signing_tx fail on a freeze.
+        w.set_frozen(coin, true);
+        w.super_wallet
+            .label_unsigned_tx(coord.clone(), w.master_appkey, &unsigned, "May Rent".into())
+            .unwrap();
+        assert!(coord
+            .blocking_read()
+            .start_signing_tx(
+                access_structure_ref,
+                &unsigned,
+                &w.super_wallet,
+                vec![device_id],
+            )
+            .is_err());
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(txid.clone())).as_deref(),
+            Some("April Rent")
+        );
+        assert_eq!(
+            label(&w, LabelRefFfi::Output(change.clone())).as_deref(),
+            Some("Savings")
+        );
+
+        // An intentionally cleared change label also stays cleared when the PSBT is reloaded.
+        w.super_wallet
+            .set_label(
+                w.master_appkey,
+                LabelRefFfi::Output(change.clone()),
+                "".into(),
+            )
+            .unwrap();
+        w.super_wallet
+            .label_unsigned_tx(coord, w.master_appkey, &unsigned, "June Rent".into())
+            .unwrap();
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(txid)).as_deref(),
+            Some("April Rent")
+        );
+        assert_eq!(label(&w, LabelRefFfi::Output(change)), None);
     }
 }

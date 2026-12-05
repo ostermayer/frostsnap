@@ -114,6 +114,7 @@ class _FakeSuperWallet implements SuperWallet {
 
   @override
   void labelUnsignedTx({
+    required Coordinator coord,
     required MasterAppkey masterAppkey,
     required UnsignedTx unsignedTx,
     required String label,

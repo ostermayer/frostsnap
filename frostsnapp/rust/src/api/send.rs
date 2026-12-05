@@ -8,7 +8,7 @@ use frostsnap_coordinator::bitcoin::{labels::stored_label, send as coord_send};
 use frostsnap_coordinator::frostsnap_core::tweak::BitcoinAccount;
 
 use super::coordinator::Coordinator;
-use super::signing::UnsignedTx;
+use super::signing::{signs_tx, UnsignedTx};
 use super::super_wallet::SuperWallet;
 use crate::frb_generated::RustAutoOpaque;
 
@@ -126,14 +126,19 @@ impl SuperWallet {
         }
         // The wallet only has the default account today; naming it here keeps that assumption
         // at one visible call site.
-        let reserved = coord
-            .blocking_read()
-            .0
-            .inner()
-            .reserved_change_indices(plan.0.master_appkey(), BitcoinAccount::default());
+        let coord = coord.blocking_read();
+        let coord_inner = coord.0.inner();
+        let reserved =
+            coord_inner.reserved_change_indices(plan.0.master_appkey(), BitcoinAccount::default());
         let mut inner = self.inner.lock().unwrap();
         let template_tx = inner.commit_send(&plan.0, reserved)?;
-        inner.label_send(plan.0.master_appkey(), &template_tx, &label)?;
+        if !signs_tx(
+            &coord_inner,
+            plan.0.master_appkey().key_id(),
+            template_tx.txid(),
+        ) {
+            inner.label_send(plan.0.master_appkey(), &template_tx, &label)?;
+        }
         UnsignedTx::new(template_tx, plan.0.master_appkey())
             .ok_or_else(|| anyhow::anyhow!("the committed transaction spends none of our coins"))
     }
@@ -394,7 +399,7 @@ mod test {
             .unwrap();
         first.cancel();
         w.super_wallet
-            .label_unsigned_tx(master_appkey, &unsigned, "Rent".into())
+            .label_unsigned_tx(coord.clone(), master_appkey, &unsigned, "Rent".into())
             .unwrap();
         let mut second = coord
             .blocking_read()
