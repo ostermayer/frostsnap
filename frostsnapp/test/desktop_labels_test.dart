@@ -504,6 +504,81 @@ void main() {
       );
     }, variant: macOS);
 
+    testWidgets(
+      'copying a coin\'s address asks about unfinished backups first',
+      (tester) async {
+        final clipboard = _Clipboard(tester);
+        final wallet = labelsWallet(backupsUnfinished: true)
+          ..labels[_receive0] = 'Rent';
+        await pumpWallet(tester, wallet);
+        await press(tester, LogicalKeyboardKey.digit2);
+
+        await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
+        expect(find.text('Secure your wallet'), findsOneWidget);
+        expect(clipboard.text, isNull);
+        expect(wallet.shared, isEmpty);
+        expect(find.byType(ReceivePage), findsNothing);
+
+        // Backing out of the reminder leaves the address unshared and uncopied.
+        Navigator.of(tester.element(find.text('Secure your wallet'))).pop();
+        await tester.pumpAndSettle();
+        expect(clipboard.text, isNull);
+        expect(wallet.shared, isEmpty);
+
+        // Choosing Later goes ahead and copies the labelled coin's address.
+        await pickFromRowMenu(tester, find.text('Receive #24'), 'Copy address');
+        await tester.tap(find.text('Later'));
+        await tester.pumpAndSettle();
+        expect(wallet.shared, [24]);
+        expect(clipboard.text, _receive0);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'copying a change address asks about unfinished backups first',
+      (tester) async {
+        final clipboard = _Clipboard(tester);
+        final wallet = labelsWallet(backupsUnfinished: true)
+          ..labels[_change0] = 'Refund to Kim';
+        await pumpWallet(tester, wallet);
+        await press(tester, LogicalKeyboardKey.digit3);
+        await tester.tap(find.text('Change'));
+        await tester.pumpAndSettle();
+
+        await pickFromRowMenu(
+          tester,
+          find.text(_change0),
+          'Copy change address…',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
+        await tester.pumpAndSettle();
+        expect(find.text('Secure your wallet'), findsOneWidget);
+        expect(clipboard.text, isNull);
+        expect(wallet.sharedChange, isEmpty);
+
+        // Backing out keeps the change address unused and uncopied.
+        Navigator.of(tester.element(find.text('Secure your wallet'))).pop();
+        await tester.pumpAndSettle();
+        expect(clipboard.text, isNull);
+        expect(wallet.sharedChange, isEmpty);
+
+        // Choosing Later marks the change address used and copies the text.
+        await pickFromRowMenu(
+          tester,
+          find.text(_change0),
+          'Copy change address…',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Later'));
+        await tester.pumpAndSettle();
+        expect(wallet.sharedChange, [0]);
+        expect(clipboard.text, _change0);
+      },
+      variant: macOS,
+    );
+
     testWidgets('Verify on device waits for a label', (tester) async {
       final wallet = labelsWallet();
       await pumpWallet(tester, wallet);
@@ -581,6 +656,58 @@ void main() {
         find.widgetWithText(TextButton, 'Save'),
       );
       expect(save.onPressed, isNull, reason: 'a send keeps its label');
+    }, variant: macOS);
+
+    testWidgets(
+      'labelling the next receive address marks the address shared before saving',
+      (tester) async {
+        final wallet = labelsWallet();
+        await pumpWallet(tester, wallet);
+        await press(tester, LogicalKeyboardKey.digit3);
+
+        await pickFromRowMenu(tester, find.text(_receive2), 'Edit label…');
+        await saveLabel(tester, 'Invoice from Sam');
+
+        expect(wallet.shared, [25]);
+        expect(wallet.labels, {_receive2: 'Invoice from Sam'});
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'labelling an unused change address marks the address used before saving',
+      (tester) async {
+        final wallet = labelsWallet();
+        await pumpWallet(tester, wallet);
+        await press(tester, LogicalKeyboardKey.digit3);
+        await tester.tap(find.text('Change'));
+        await tester.pumpAndSettle();
+
+        await pickFromRowMenu(tester, find.text(_change0), 'Edit label…');
+        await saveLabel(tester, 'Refund to Kim');
+
+        expect(wallet.sharedChange, [0]);
+        expect(wallet.labels, {_change0: 'Refund to Kim'});
+      },
+      variant: macOS,
+    );
+
+    testWidgets('an unshared address whose hand-out fails saves no label', (
+      tester,
+    ) async {
+      final wallet = labelsWallet()
+        ..sharingFails = StateError('the database is locked');
+      await pumpWallet(tester, wallet);
+      await press(tester, LogicalKeyboardKey.digit3);
+
+      await pickFromRowMenu(tester, find.text(_receive2), 'Edit label…');
+      await saveLabel(tester, 'Invoice from Sam');
+
+      expect(wallet.labels, isEmpty);
+      expect(
+        find.textContaining('Handing out the address failed.'),
+        findsOneWidget,
+      );
     }, variant: macOS);
   });
 }

@@ -5,13 +5,15 @@ import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
+import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_receive.dart';
 
 /// Copy `address`, one of the wallet's own at `index` on its keychain, for someone to pay. It
-/// goes through the same Label gate as Copy in Receive. An address with a label is marked handed
-/// out first, and reaches the clipboard only once the wallet has written the mark, so the wallet
-/// never offers the address again. An address without a label opens in Receive instead, where
-/// Copy waits for a label. Returns whether the address was copied.
+/// offers to finish unfinished backups first and goes through the same Label gate as Copy in
+/// Receive. An address with a label is marked handed out first, and reaches the clipboard only
+/// once the wallet has written the mark, so the wallet never offers the address again. An address
+/// without a label opens in Receive instead, where Copy waits for a label. Returns whether the
+/// address was copied.
 Future<bool> copyOwnedAddress(
   BuildContext context,
   WalletContext walletCtx, {
@@ -19,6 +21,7 @@ Future<bool> copyOwnedAddress(
   required int index,
   required bool change,
 }) async {
+  if (!await readyToReceive(context, walletCtx)) return false;
   if (!context.mounted) return false;
   final label = walletCtx.superWallet.label(
     masterAppkey: walletCtx.masterAppkey,
@@ -76,13 +79,16 @@ AddressInfo? _changeAddressInfo(WalletContext walletCtx, String address) {
 }
 
 /// Label one of the wallet's addresses, or change its label. Receive asks for an address label
-/// before handing the address out, so the label can change but never go.
+/// before handing the address out, so the label can change but never go. Labelling an unshared
+/// next receive address or an unused change address marks the address handed out first, so
+/// Receive never offers the address again and no send takes the address for change.
 Future<void> editAddressLabel(
   BuildContext context,
   WalletContext walletCtx,
-  String address,
+  AddressRow row,
 ) {
-  final ref = LabelRefFfi.addr(address);
+  final ref = LabelRefFfi.addr(row.address);
+  final needsHandOut = row.isNext || (row.isChange && !row.used);
   return editLabel(
     context,
     title: 'Address',
@@ -91,10 +97,21 @@ Future<void> editAddressLabel(
       r: ref,
     ),
     required: true,
-    save: (label) => walletCtx.superWallet.setLabel(
-      masterAppkey: walletCtx.masterAppkey,
-      r: ref,
-      label: label,
-    ),
+    save: (label) async {
+      if (needsHandOut) {
+        final marked = await markHandedOut(
+          context,
+          walletCtx.wallet,
+          index: row.index,
+          receive: !row.isChange,
+        );
+        if (!marked || !context.mounted) return;
+      }
+      walletCtx.superWallet.setLabel(
+        masterAppkey: walletCtx.masterAppkey,
+        r: ref,
+        label: label,
+      );
+    },
   );
 }

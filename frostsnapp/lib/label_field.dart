@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -118,7 +120,7 @@ Future<void> editLabel(
   String? current,
   String? inherited,
   bool required = false,
-  required void Function(String label) save,
+  required FutureOr<void> Function(String label) save,
 }) async {
   final label = await showDialog<String>(
     context: context,
@@ -131,12 +133,14 @@ Future<void> editLabel(
   );
   if (label == null || !context.mounted) return;
   try {
-    save(label);
+    await save(label);
   } catch (e) {
-    showErrorSnackbar(
-      context,
-      'Saving the label failed. ${displayExceptionMessage(e)}',
-    );
+    if (context.mounted) {
+      showErrorSnackbar(
+        context,
+        'Saving the label failed. ${displayExceptionMessage(e)}',
+      );
+    }
   }
 }
 

@@ -182,13 +182,10 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
       .distinct();
 
   /// Copying an address hands it out, as Copy in Receive does, through the
-  /// same Label gate (see [copyOwnedAddress]). For a receive address the
-  /// unfinished backup comes up first, and the device checks the address
-  /// right after the copy. A change address is only copied: the table has
-  /// already warned.
+  /// unfinished-backup check and Label gate (see [copyOwnedAddress]). For a
+  /// receive address the device checks the address right after the copy. A
+  /// change address is only copied: the table has already warned.
   Future<void> _copy(BuildContext context, AddressRow row) async {
-    if (!row.isChange && !await readyToReceive(context, walletCtx)) return;
-    if (!context.mounted) return;
     final copied = await copyOwnedAddress(
       context,
       walletCtx,
@@ -252,8 +249,7 @@ class _WalletAddressesTableState extends State<_WalletAddressesTable> {
           ),
           scanAhead: superWallet.addressScanAhead(),
           onCopy: (row) => _copy(context, row),
-          onEditLabel: (row) =>
-              editAddressLabel(context, walletCtx, row.address),
+          onEditLabel: (row) => editAddressLabel(context, walletCtx, row),
           onVerify: (row) => _openInReceive(context, row, verify: true),
           onShowInReceive: (row) => _openInReceive(context, row, verify: false),
         ),
