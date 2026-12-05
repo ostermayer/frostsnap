@@ -113,7 +113,7 @@ pub fn one_line(text: &str) -> String {
 /// ignorable character. A label needs one, or it reads as no label at all. Right-to-left marks,
 /// variation selectors and the like inside a label stay with the label, they just don't count as
 /// content.
-fn is_visible(c: char) -> bool {
+pub(super) fn is_visible(c: char) -> bool {
     !c.is_whitespace() && !c.is_control() && !is_default_ignorable(c)
 }
 

@@ -289,6 +289,7 @@ class _FakeSuperWallet implements SuperWallet {
       addressesRevealed: 0,
       skippedAmbiguous: 0,
       keptSendLabels: 0,
+      keptAddressLabels: 0,
     );
   }
 

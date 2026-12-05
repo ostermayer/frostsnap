@@ -19,6 +19,13 @@ const exportWarning =
     'Anyone who opens the file can see this wallet\'s addresses, '
     'transactions, labels and frozen coins.';
 
+/// Largest BIP-329 file opened for import, in bytes. Checking the file size before reading keeps
+/// a huge file out of memory.
+const maxImportFileBytes = 10 * 1024 * 1024;
+
+/// Shown when the chosen file exceeds [maxImportFileBytes].
+const fileTooLarge = 'This file is larger than 10 MB, so nothing was imported.';
+
 /// Shown for a file that is not UTF-8, which BIP-329 requires. Decoding it anyway would replace
 /// the bytes it cannot read, and the import would overwrite good labels with the damaged text.
 const notUtf8 = 'This file isn\'t UTF-8 text, so nothing was imported.';
@@ -98,6 +105,10 @@ String importSummaryText(ImportSummaryFfi summary) {
       '${_records(summary.keptSendLabels, 'would have', 'would have')} '
           'cleared a send\'s label, which a send keeps'
           '${_soSkipped(summary.keptSendLabels)}',
+    if (summary.keptAddressLabels > 0)
+      '${_records(summary.keptAddressLabels, 'would have', 'would have')} '
+          'cleared an address\'s label, which an address keeps'
+          '${_soSkipped(summary.keptAddressLabels)}',
     if (summary.skippedOtherWallet > 0)
       '${_records(summary.skippedOtherWallet, 'belongs', 'belong')} '
           'to another wallet${_soSkipped(summary.skippedOtherWallet)}',
@@ -119,6 +130,7 @@ String importSummaryText(ImportSummaryFfi summary) {
 /// only keeps Receive from offering them and sends from paying their change there, so no message
 /// says the file changed nothing.
 String importErrorText(ImportLabelsError error) => switch (error) {
+  ImportLabelsError.fileTooLarge => fileTooLarge,
   ImportLabelsError.otherWallet =>
     'This file belongs to another wallet, so nothing was imported.',
   ImportLabelsError.walletDeleted =>
@@ -329,7 +341,8 @@ Future<void> importLabels(
   WalletContext? walletCtx,
 }) async {
   walletCtx ??= WalletContext.of(context)!;
-  final String? text;
+  String? text;
+  var tooLarge = false;
   try {
     final picked = await FilePicker.platform.pickFiles(
       dialogTitle: 'Import labels',
@@ -339,7 +352,11 @@ Future<void> importLabels(
     final file = File(path);
     try {
       if (!context.mounted) return;
-      text = decodeLabelsFile(await file.readAsBytes());
+      if (await file.length() > maxImportFileBytes) {
+        tooLarge = true;
+      } else {
+        text = decodeLabelsFile(await file.readAsBytes());
+      }
     } finally {
       // A phone's picker hands over its own copy of the file, in the app's storage, and
       // nothing needs the copy once the file is read.
@@ -356,6 +373,8 @@ Future<void> importLabels(
   String message;
   if (!_stillShowing(context, walletCtx)) {
     message = walletChanged;
+  } else if (tooLarge) {
+    message = fileTooLarge;
   } else if (text == null) {
     message = notUtf8;
   } else {

@@ -14,6 +14,7 @@ ImportSummaryFfi _summary({
   int addressesRevealed = 0,
   int skippedAmbiguous = 0,
   int keptSendLabels = 0,
+  int keptAddressLabels = 0,
 }) => ImportSummaryFfi(
   labelsSet: labelsSet,
   freezesChanged: freezesChanged,
@@ -26,6 +27,7 @@ ImportSummaryFfi _summary({
   addressesRevealed: addressesRevealed,
   skippedAmbiguous: skippedAmbiguous,
   keptSendLabels: keptSendLabels,
+  keptAddressLabels: keptAddressLabels,
 );
 
 void main() {
@@ -81,16 +83,23 @@ void main() {
       );
     });
 
-    test('says why a transaction or a send\'s label was left alone', () {
+    test('says why a transaction, send or address label was left alone', () {
       expect(
         importSummaryText(
-          _summary(labelsSet: 1, skippedAmbiguous: 2, keptSendLabels: 1),
+          _summary(
+            labelsSet: 1,
+            skippedAmbiguous: 2,
+            keptSendLabels: 1,
+            keptAddressLabels: 2,
+          ),
         ),
         'The file updated 1 label. '
         '2 records name transactions another wallet here holds too, and the '
         'file doesn\'t show which wallet wrote them, so they were skipped. '
         '1 record would have cleared a send\'s label, which a send keeps, so '
-        'the record was skipped.',
+        'the record was skipped. '
+        '2 records would have cleared an address\'s label, which an address '
+        'keeps, so they were skipped.',
       );
     });
 
@@ -122,6 +131,7 @@ void main() {
           addressesRevealed: 2,
           skippedAmbiguous: 2,
           keptSendLabels: 2,
+          keptAddressLabels: 2,
         ),
       );
       final weakEnding = RegExp(
@@ -133,6 +143,13 @@ void main() {
   });
 
   group('importErrorText', () {
+    test('says the file is larger than the cap', () {
+      expect(
+        importErrorText(ImportLabelsError.fileTooLarge),
+        'This file is larger than 10 MB, so nothing was imported.',
+      );
+    });
+
     test('says the file belongs to another wallet', () {
       expect(
         importErrorText(ImportLabelsError.otherWallet),

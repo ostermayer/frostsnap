@@ -72,6 +72,7 @@ class _FakeSuperWallet extends _Stub implements SuperWallet {
       addressesRevealed: 0,
       skippedAmbiguous: 0,
       keptSendLabels: 0,
+      keptAddressLabels: 0,
     );
   }
 }
@@ -499,6 +500,29 @@ void main() {
 
       expect(run.superWallet.imported, isEmpty);
       expect(find.text(notUtf8), findsOneWidget);
+    });
+
+    testWidgets('refuses a file larger than 10 MB before reading its bytes', (
+      tester,
+    ) async {
+      final huge = _inFolder('huge.jsonl');
+      final raf = huge.openSync(mode: FileMode.write);
+      raf.setPositionSync(10 * 1024 * 1024);
+      raf.writeByteSync(0x20);
+      raf.closeSync();
+      FilePicker.platform = _FakePicker(
+        folder: _folder,
+        picked: Future.value(huge.path),
+      );
+      final run = _Run();
+      await run.start(tester, importLabels);
+      await run.settle(tester, () => find.text('Done').evaluate().isNotEmpty);
+
+      expect(run.superWallet.imported.length, 0);
+      expect(
+        find.text('This file is larger than 10 MB, so nothing was imported.'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('says plainly when the import fails for any other reason', (

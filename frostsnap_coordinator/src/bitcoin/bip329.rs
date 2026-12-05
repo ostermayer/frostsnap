@@ -25,7 +25,7 @@
 
 use super::{
     coins::FrozenCoinsMutation,
-    labels::{one_line, stored_label, LabelRef, LabelsMutation, MAX_LABEL_CHARS},
+    labels::{is_visible, one_line, stored_label, LabelRef, LabelsMutation, MAX_LABEL_CHARS},
     wallet::CoordSuperWallet,
 };
 use crate::persist::Persist;
@@ -34,7 +34,7 @@ use bdk_chain::{
         self,
         bip32::DerivationPath,
         hashes::{hash160, ripemd160, sha256},
-        OutPoint, Txid,
+        OutPoint, ScriptBuf, Txid,
     },
     miniscript::{hash256, Descriptor, DescriptorPublicKey, TranslatePk, Translator},
 };
@@ -42,7 +42,7 @@ use frostsnap_core::{
     tweak::{BitcoinAccount, BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex},
     MasterAppkey,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     convert::Infallible,
@@ -51,6 +51,144 @@ use std::{
     sync::Arc,
 };
 use tracing::{event, Level};
+
+/// Largest BIP-329 file read on import, in bytes. A wallet's label history stays well under this,
+/// while a hostile multi-hundred-megabyte file is refused before its lines are parsed.
+pub const MAX_IMPORT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Most distinct `keypath` derivations checked on a single import before falling back to the
+/// wallet's own script index and bounded search.
+const MAX_KEYPATH_DERIVATIONS: usize = 8_000;
+
+/// What a record's `heights` field holds for an import: only whether it names any payment.
+/// Consuming the array without building a JSON tree keeps large nested fields bounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Heights {
+    non_empty: bool,
+}
+
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalString;
+
+    impl<'de> de::Visitor<'de> for OptionalString {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptionalString)
+}
+
+fn deserialize_heights<'de, D>(deserializer: D) -> Result<Option<Heights>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct HeightsVisitor;
+
+    impl<'de> de::Visitor<'de> for HeightsVisitor {
+        type Value = Option<Heights>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut non_empty = false;
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {
+                non_empty = true;
+            }
+            Ok(Some(Heights { non_empty }))
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(Heights { non_empty: false }))
+        }
+    }
+
+    deserializer.deserialize_any(HeightsVisitor)
+}
 
 /// One line of a BIP-329 file. The fields BIP-329 adds for other purposes, such as `height` or
 /// `value`, are ignored on import and not written on export.
@@ -68,14 +206,18 @@ struct Record {
     spendable: Option<bool>,
     /// Where an `addr` record's address sits, such as `/0/5`, as Sparrow and this app write it.
     /// It finds an address past the wallet's lookahead, and is trusted only when it derives the
-    /// address. Kept as whatever JSON the file has, so an odd value never costs the record its
-    /// label.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    keypath: Option<serde_json::Value>,
-    /// The heights of the payments Sparrow saw to an `addr` record's address. Any at all means
-    /// the address was handed out.
-    #[serde(default, skip_serializing)]
-    heights: Option<serde_json::Value>,
+    /// address. Non-string values are ignored without building a JSON tree, so an odd value never
+    /// costs the record its label.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string"
+    )]
+    keypath: Option<String>,
+    /// Whether Sparrow recorded payments to an `addr` record's address. Any payment marks the
+    /// address as used.
+    #[serde(default, skip_serializing, deserialize_with = "deserialize_heights")]
+    heights: Option<Heights>,
 }
 
 /// What an import did, for the sentence the app shows afterwards. The counts are of net changes
@@ -114,6 +256,9 @@ pub struct ImportSummary {
     pub skipped_ambiguous: usize,
     /// Empty labels skipped because they would have cleared a send's label, which a send keeps.
     pub kept_send_labels: usize,
+    /// Empty labels skipped because they would have cleared an address's label, which an address
+    /// keeps.
+    pub kept_address_labels: usize,
 }
 
 /// Why an import saved none of the file's labels or frozen coins. The labels and freezes are
@@ -124,6 +269,8 @@ pub struct ImportSummary {
 /// wallet's labels and freezes can be gone even when the import fails.
 #[derive(Debug)]
 pub enum ImportError {
+    /// The file exceeds [`MAX_IMPORT_BYTES`], so nothing was parsed or imported.
+    TooLarge,
     /// The file names other wallets and never this one. It carries no origin from the file, so
     /// no log of the error can hold another wallet's key origin.
     OtherWallet,
@@ -143,6 +290,12 @@ pub enum ImportError {
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let failed = match self {
+            ImportError::TooLarge => {
+                return write!(
+                    f,
+                    "This file is larger than 10 MB, so nothing was imported."
+                )
+            }
             ImportError::OtherWallet => {
                 return write!(
                     f,
@@ -216,22 +369,26 @@ impl Translator<DescriptorPublicKey, String, Infallible> for KeyOrigins {
     }
 }
 
-/// An `origin` as Sparrow compares one: the script type, and the set of key origins as
-/// (fingerprint, path) pairs. The keys written after an origin, the order of the keys, the case of
-/// a fingerprint and how a hardened step is written don't change which wallet an origin names.
+/// An `origin` as Sparrow compares one: the script type, the set of key origins as
+/// (fingerprint, path) pairs, and whether a taproot origin includes a tapscript tree. The keys
+/// written after an origin, the order of the keys, the case of a fingerprint and how a hardened
+/// step is written don't change which wallet an origin names.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Origin {
     script: Vec<String>,
     keys: BTreeSet<(String, Vec<String>)>,
+    has_tapscript: bool,
 }
 
 impl Origin {
-    fn parse(origin: &str) -> Self {
+    fn parse(origin: &str) -> Option<Self> {
         let origin = origin.trim().to_ascii_lowercase();
+        if origin.is_empty() {
+            return None;
+        }
         let mut parts = origin.split('[');
-        let script = parts
-            .next()
-            .unwrap_or_default()
+        let script: Vec<String> = parts
+            .next()?
             .split('(')
             .map(str::trim)
             .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic()))
@@ -239,25 +396,57 @@ impl Origin {
             .filter(|name| !matches!(*name, "multi" | "sortedmulti"))
             .map(str::to_owned)
             .collect();
-        let keys = parts
-            .filter_map(|key| {
-                let mut steps = key.split(']').next()?.split('/');
-                let fingerprint = steps.next()?.to_owned();
-                let path = steps
-                    .filter(|step| !step.is_empty())
-                    .map(|step| step.replace(['h', '\''], "'"))
-                    .collect();
-                Some((fingerprint, path))
-            })
-            .collect();
-        Self { script, keys }
+        if script.is_empty() {
+            return None;
+        }
+        let mut keys = BTreeSet::new();
+        for part in parts {
+            let (inside, _) = part.split_once(']')?;
+            let mut steps = inside.split('/');
+            let fingerprint = steps.next()?;
+            if fingerprint.len() != 8 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let mut path = Vec::new();
+            for step in steps {
+                if step.is_empty() {
+                    return None;
+                }
+                let normalized = step.replace(['h', '\''], "'");
+                let digits = normalized.strip_suffix('\'').unwrap_or(&normalized);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                path.push(normalized);
+            }
+            keys.insert((fingerprint.to_owned(), path));
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        // A key-path-only taproot descriptor has no comma, while any comma introduces a script tree.
+        let has_tapscript = script.len() == 1 && script[0] == "tr" && origin.contains(',');
+        Some(Self {
+            script,
+            keys,
+            has_tapscript,
+        })
+    }
+
+    /// Whether this origin describes a single-key taproot wallet with no tapscript tree, the only
+    /// kind of descriptor a Frostsnap wallet or its recovery backup has.
+    fn is_single_key_tr(&self) -> bool {
+        self.script.len() == 1
+            && self.script[0] == "tr"
+            && self.keys.len() == 1
+            && !self.has_tapscript
     }
 }
 
 /// Whether two origins name the same wallet. See [`Origin`].
 #[cfg(test)]
 fn origins_match(a: &str, b: &str) -> bool {
-    Origin::parse(a) == Origin::parse(b)
+    matches!((Origin::parse(a), Origin::parse(b)), (Some(a), Some(b)) if a == b)
 }
 
 fn wallet_origin(wallet: &CoordSuperWallet, key: MasterAppkey) -> String {
@@ -341,7 +530,7 @@ pub fn export_labels(
         let address = parse_address(wallet.network, address)?;
         let path = wallet.spk_path(key, address.script_pubkey())?;
         let keychain = path.account_keychain.keychain as u32;
-        Some(format!("/{keychain}/{}", path.index.to_u32()).into())
+        Some(format!("/{keychain}/{}", path.index.to_u32()))
     };
     let record = |r: &LabelRef, label: Option<String>, spendable: Option<bool>| Record {
         kind: r.kind().to_owned(),
@@ -364,8 +553,8 @@ pub fn export_labels(
             .into_iter()
             .map(|outpoint| record(&LabelRef::Output(outpoint), None, Some(false))),
     );
-    // Every address the wallet revealed, labelled or not, so a restore marks each one used and
-    // never offers one again, hand-outs from before labels were required included.
+    // Every receive address the wallet revealed, and every change address used by a payment or
+    // handed out, so a restore skips them without marking unused cancelled-send change as used.
     records.extend(
         revealed_addresses(wallet, key)
             .filter(|r| !labels.contains_key(r))
@@ -380,7 +569,9 @@ pub fn export_labels(
         .collect()
 }
 
-/// Every address of the wallet `key` revealed so far, receive then change, in index order.
+/// Every receive address the wallet `key` revealed so far, followed by every change address marked
+/// used (paid or handed out), in index order. A revealed change address that has never been used
+/// stays out, because cancelling a send reveals a change address without marking it used.
 fn revealed_addresses(
     wallet: &CoordSuperWallet,
     key: MasterAppkey,
@@ -395,6 +586,10 @@ fn revealed_addresses(
             .tx_graph
             .index
             .revealed_keychain_spks((key, keychain))
+            .filter(move |(index, _)| {
+                keychain == BitcoinAccountKeychain::external()
+                    || wallet.tx_graph.index.is_used((key, keychain), *index)
+            })
     })
     .filter_map(|(_, spk)| bitcoin::Address::from_script(&spk, wallet.network).ok())
     .map(|address| LabelRef::Addr(address.to_string()))
@@ -402,6 +597,92 @@ fn revealed_addresses(
 
 fn by_txid(txs: &[bitcoin::Transaction]) -> HashMap<Txid, &bitcoin::Transaction> {
     txs.iter().map(|tx| (tx.compute_txid(), tx)).collect()
+}
+
+/// The two keychain descriptors of `key` (external, then internal), built once so deriving scripts
+/// during an import never rebuilds the account xpub.
+struct KeychainDescriptors {
+    external: Descriptor<DescriptorPublicKey>,
+    internal: Descriptor<DescriptorPublicKey>,
+}
+
+impl KeychainDescriptors {
+    fn for_key(key: MasterAppkey, network: bitcoin::Network) -> Self {
+        let mut descriptors =
+            super::multi_x_descriptor_for_account(key, BitcoinAccount::default(), network.into())
+                .into_single_descriptors()
+                .expect("account descriptor splits into external and internal")
+                .into_iter();
+        let external = descriptors.next().expect("external descriptor");
+        let internal = descriptors.next().expect("internal descriptor");
+        Self { external, internal }
+    }
+
+    fn spk(&self, path: BitcoinBip32Path) -> ScriptBuf {
+        let descriptor = if path.account_keychain == BitcoinAccountKeychain::external() {
+            &self.external
+        } else {
+            &self.internal
+        };
+        descriptor
+            .at_derivation_index(path.index.to_u32())
+            .expect("normal index derives")
+            .script_pubkey()
+    }
+}
+
+/// A BIP-329 file already parsed and checked against the `keypath` hints its `addr` records carry.
+/// Building this before taking coordinator or wallet locks keeps file parsing and key derivation
+/// off the shared locks.
+pub struct ParsedImport {
+    records: Vec<Option<Record>>,
+    descriptors: KeychainDescriptors,
+    keypath_matches: HashMap<String, BitcoinBip32Path>,
+}
+
+/// Parse `text` as a BIP-329 file for `key` on `network` and verify any `keypath` hints up to
+/// [`MAX_KEYPATH_DERIVATIONS`] distinct paths. Refuses files larger than [`MAX_IMPORT_BYTES`].
+pub fn parse_import(
+    key: MasterAppkey,
+    network: bitcoin::Network,
+    text: &str,
+) -> Result<ParsedImport, ImportError> {
+    if text.len() > MAX_IMPORT_BYTES {
+        return Err(ImportError::TooLarge);
+    }
+    let records = records(text).collect::<Vec<_>>();
+    let descriptors = KeychainDescriptors::for_key(key, network);
+    let mut spk_cache = HashMap::<BitcoinBip32Path, ScriptBuf>::new();
+    let mut keypath_matches = HashMap::new();
+    for record in records.iter().flatten().filter(|r| r.kind == "addr") {
+        let Some(path) = record.keypath() else {
+            continue;
+        };
+        let Some(address) = parse_address(network, &record.reference) else {
+            continue;
+        };
+        let normalized = address.to_string();
+        if keypath_matches.contains_key(&normalized) {
+            continue;
+        }
+        let derived = if let Some(spk) = spk_cache.get(&path) {
+            spk
+        } else if spk_cache.len() < MAX_KEYPATH_DERIVATIONS {
+            spk_cache
+                .entry(path)
+                .or_insert_with(|| descriptors.spk(path))
+        } else {
+            continue;
+        };
+        if *derived == address.script_pubkey() {
+            keypath_matches.insert(normalized, path);
+        }
+    }
+    Ok(ParsedImport {
+        records,
+        descriptors,
+        keypath_matches,
+    })
 }
 
 /// Apply a BIP-329 file to the wallet `key`, as [the module](self) describes.
@@ -427,12 +708,40 @@ pub fn import_labels(
     text: &str,
     unbroadcast: &[bitcoin::Transaction],
 ) -> Result<ImportSummary, ImportError> {
-    let records = records(text).collect::<Vec<_>>();
+    let parsed = parse_import(key, wallet.network, text)?;
+    import_parsed_labels(wallet, key, parsed, unbroadcast)
+}
+
+/// Apply a [`ParsedImport`] from [`parse_import`] to `wallet`. Separating parsing from writing
+/// lets callers parse and pre-check keypaths before locking the coordinator and wallet.
+pub fn import_parsed_labels(
+    wallet: &mut CoordSuperWallet,
+    key: MasterAppkey,
+    parsed: ParsedImport,
+    unbroadcast: &[bitcoin::Transaction],
+) -> Result<ImportSummary, ImportError> {
+    let ParsedImport {
+        records,
+        descriptors,
+        keypath_matches,
+    } = parsed;
     // Whether a record is this wallet's is read from the key's scripts, which tracking derives.
     wallet.lazily_initialize_key(key);
     let unbroadcast = by_txid(unbroadcast);
-    let addresses = Addresses::find(wallet, key, records.iter().flatten());
-    let origins = OurOrigins::new(wallet, key, records.iter().flatten(), &addresses);
+    let addresses = Addresses::find(
+        wallet,
+        key,
+        &descriptors,
+        keypath_matches,
+        records.iter().flatten(),
+    );
+    let origins = OurOrigins::new(
+        wallet,
+        key,
+        &unbroadcast,
+        records.iter().flatten(),
+        &addresses,
+    );
     if !origins.is_our_file(wallet, &unbroadcast, records.iter().flatten(), &addresses) {
         return Err(ImportError::OtherWallet);
     }
@@ -447,12 +756,19 @@ pub fn import_labels(
             .as_deref()
             .is_some_and(|origin| !origins.names(origin))
     };
-    // A file names its wallet by origin, or else by one of this wallet's addresses or coins.
-    let file_names_us = records
-        .iter()
-        .flatten()
-        .any(|record| record.origin.is_some())
-        || evidence(wallet, &unbroadcast, records.iter().flatten(), &addresses).contains(&true);
+    // An un-origined record is disambiguated only when un-origined addresses or coins in the file
+    // show the un-origined half belongs to this wallet. An origined record elsewhere in the file
+    // speaks only for itself.
+    let unorigined_names_us = evidence(
+        wallet,
+        &unbroadcast,
+        records
+            .iter()
+            .flatten()
+            .filter(|record| record.origin.is_none()),
+        &addresses,
+    )
+    .contains(&true);
 
     let mut summary = ImportSummary::default();
     // The addresses go first, so the file's coins and what they inherit are read with every
@@ -500,7 +816,8 @@ pub fn import_labels(
             }
         };
         if let LabelRef::Tx(txid) = r {
-            if ambiguous(wallet, key, txid, file_names_us) {
+            let record_names_us = record.origin.is_some() || unorigined_names_us;
+            if ambiguous(wallet, key, txid, record_names_us) {
                 summary.skipped_ambiguous += 1;
                 continue;
             }
@@ -514,12 +831,17 @@ pub fn import_labels(
     }
 
     summary.labels_truncated = labels.values().filter(|(_, truncated)| *truncated).count();
-    let targets = label_targets(
-        wallet,
-        key,
-        &unbroadcast,
-        labels.into_iter().map(|(r, (label, _))| (r, label)),
-    );
+    // An address label is replace-only, like a send's. Drop empty clears before computing
+    // inherited targets so payments and coins keep inheriting the address's existing label.
+    let mut kept_labels = Vec::with_capacity(labels.len());
+    for (r, (label, _)) in labels {
+        if matches!(r, LabelRef::Addr(_)) && label.is_none() && wallet.label(key, &r).is_some() {
+            summary.kept_address_labels += 1;
+            continue;
+        }
+        kept_labels.push((r, label));
+    }
+    let targets = label_targets(wallet, key, &unbroadcast, kept_labels.into_iter());
     let mut changes = vec![];
     for (r, target) in targets {
         if clears_a_send(wallet, key, &unbroadcast, &r, &target) {
@@ -547,25 +869,24 @@ impl Record {
         self.label.is_some() || (self.kind == "output" && self.spendable.is_some())
     }
 
-    /// Whether an `addr` record shows its address was handed out: it gives the address a label,
-    /// names payments to it in `heights`, or comes from this app's own export, which writes every
-    /// address the wallet revealed with a `keypath` and no `heights`. Sparrow writes `heights` on
-    /// every address, so an unused address of its export reveals nothing.
-    fn shows_handed_out(&self) -> bool {
+    /// Whether an `addr` record at `path` shows its address was handed out: it gives the address a
+    /// label, names payments to it in `heights`, or comes from this app's own export, which writes
+    /// the address's matching `keypath` and no `heights`. Sparrow writes `heights` on every
+    /// address, so an unused address of its export reveals nothing.
+    fn shows_handed_out(&self, path: BitcoinBip32Path) -> bool {
         let labelled = self
             .label
             .as_deref()
             .is_some_and(|label| imported_label(label).0.is_some());
-        let heights = self.heights.as_ref().and_then(serde_json::Value::as_array);
-        let paid = heights.is_some_and(|heights| !heights.is_empty());
-        let revealed_here = self.keypath.is_some() && self.heights.is_none();
+        let paid = self.heights.is_some_and(|heights| heights.non_empty);
+        let revealed_here = self.keypath() == Some(path) && self.heights.is_none();
         self.kind == "addr" && (labelled || paid || revealed_here)
     }
 
     /// The path the record's `keypath` names, such as `/0/5` for receive address 5, if it names
     /// one.
     fn keypath(&self) -> Option<BitcoinBip32Path> {
-        let keypath = self.keypath.as_ref()?.as_str()?;
+        let keypath = self.keypath.as_deref()?;
         let mut steps = keypath.strip_prefix('/')?.split('/');
         let account_keychain = match steps.next()? {
             "0" => BitcoinAccountKeychain::external(),
@@ -591,23 +912,23 @@ struct Addresses {
 /// How far past the last address the wallet revealed an import searches for the wallet's
 /// addresses blind, in lookaheads. A `keypath` that derives its address needs no search, at any
 /// depth.
-const SEARCH_LOOKAHEADS: u32 = 10;
+const SEARCH_LOOKAHEADS: u32 = 2;
 
 /// How far past the last address the wallet revealed an import reveals, in lookaheads.
-/// Revealing an address derives every address before it, so an address at the far end of the
-/// keychain would keep the wallet deriving for hours. An address further out keeps its label
-/// and stays unrevealed, which costs nothing, since Receive never gets that far.
-const REVEAL_LOOKAHEADS: u32 = 100;
+/// Revealing an address derives every address before it and expands what the wallet watches and
+/// lists, so an address further out keeps no reveal and stays out of the address table.
+const REVEAL_LOOKAHEADS: u32 = 3;
 
 impl Addresses {
-    /// Find the wallet's addresses among the `addr` records. An address is found by its
-    /// `keypath` when that derives it, else within the wallet's lookahead, else further out:
-    /// each address found widens the search by another lookahead, so a run of addresses handed
-    /// out past the lookahead is found to its end. The search stops [`SEARCH_LOOKAHEADS`] past the
-    /// last revealed address.
+    /// Find the wallet's addresses among the `addr` records. An address is found by a verified
+    /// `keypath`, else within the wallet's script index, else by a bounded blind search past the
+    /// scripts already indexed: each address found within the search window widens the search by
+    /// another lookahead, stopping at [`SEARCH_LOOKAHEADS`] past the last revealed address.
     fn find<'a>(
         wallet: &CoordSuperWallet,
         key: MasterAppkey,
+        descriptors: &KeychainDescriptors,
+        keypath_matches: HashMap<String, BitcoinBip32Path>,
         records: impl Iterator<Item = &'a Record>,
     ) -> Self {
         let mut found = HashMap::new();
@@ -616,17 +937,21 @@ impl Addresses {
             let Some(address) = parse_address(wallet.network, &record.reference) else {
                 continue;
             };
+            let normalized = address.to_string();
+            if found.contains_key(&normalized) {
+                continue;
+            }
             let spk = address.script_pubkey();
-            let path = record
-                .keypath()
-                .filter(|path| super::peek_spk(key, *path) == spk)
+            let path = keypath_matches
+                .get(&normalized)
+                .copied()
                 .or_else(|| wallet.spk_path(key, spk.clone()));
             match path {
                 Some(path) => {
-                    found.insert(address.to_string(), path);
+                    found.insert(normalized, path);
                 }
                 None => {
-                    unknown.insert(spk, address.to_string());
+                    unknown.insert(spk, normalized);
                 }
             }
         }
@@ -634,21 +959,31 @@ impl Addresses {
             BitcoinAccountKeychain::external(),
             BitcoinAccountKeychain::internal(),
         ] {
-            let last = wallet
-                .tx_graph
-                .index
-                .last_revealed_index((key, account_keychain));
+            let keychain = (key, account_keychain);
+            let last = wallet.tx_graph.index.last_revealed_index(keychain);
+            let end = search_end(wallet, key, account_keychain);
             let mut limit = found
                 .values()
-                .filter(|path| path.account_keychain == account_keychain)
+                .filter(|path| {
+                    path.account_keychain == account_keychain && path.index.to_u32() <= end
+                })
                 .map(|path| path.index.to_u32())
                 .chain(last)
                 .max()
                 .unwrap_or(0)
                 .saturating_add(wallet.lookahead());
-            let end = search_end(wallet, key, account_keychain);
             let mut index = last.map_or(0, |last| last + 1);
             while index <= limit.min(end) && !unknown.is_empty() {
+                // Every script already in the wallet's index was checked via `spk_path` above.
+                if wallet
+                    .tx_graph
+                    .index
+                    .spk_at_index(keychain, index)
+                    .is_some()
+                {
+                    index += 1;
+                    continue;
+                }
                 let Some(normal) = NormalIndex::new(index) else {
                     break;
                 };
@@ -656,7 +991,7 @@ impl Addresses {
                     account_keychain,
                     index: normal,
                 };
-                if let Some(address) = unknown.remove(&super::peek_spk(key, path)) {
+                if let Some(address) = unknown.remove(&descriptors.spk(path)) {
                     found.insert(address, path);
                     limit = limit.max(index.saturating_add(wallet.lookahead()));
                 }
@@ -801,22 +1136,68 @@ impl OurOrigins {
     fn new<'a>(
         wallet: &CoordSuperWallet,
         key: MasterAppkey,
+        unbroadcast: &HashMap<Txid, &bitcoin::Transaction>,
         records: impl Iterator<Item = &'a Record>,
         addresses: &Addresses,
     ) -> Self {
-        let vouched = records
-            .filter(|record| record.kind == "addr" && addresses.get(&record.reference).is_some())
-            .filter_map(|record| record.origin.as_deref())
-            .map(Origin::parse)
+        let own = Origin::parse(&wallet_origin(wallet, key))
+            .expect("the wallet's own descriptor has a valid origin");
+        let mut disqualified: BTreeSet<Origin> = wallet
+            .tx_graph
+            .index
+            .keychains()
+            .map(|((other, _), _)| other)
+            .filter(|other| *other != key)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|other| Origin::parse(&wallet_origin(wallet, other)))
             .collect();
-        Self {
-            own: Origin::parse(&wallet_origin(wallet, key)),
-            vouched,
+        let mut candidates = BTreeSet::new();
+        for record in records {
+            let Some(origin) = record.origin.as_deref().and_then(Origin::parse) else {
+                continue;
+            };
+            match record.kind.as_str() {
+                "addr" => {
+                    if bitcoin::Address::from_str(&record.reference).is_err() {
+                        continue;
+                    }
+                    if addresses.get(&record.reference).is_some() {
+                        if origin.is_single_key_tr() {
+                            candidates.insert(origin);
+                        }
+                    } else {
+                        disqualified.insert(origin);
+                    }
+                }
+                "output" => {
+                    let Ok(outpoint) = OutPoint::from_str(&record.reference) else {
+                        continue;
+                    };
+                    let Some(txout) = wallet.get_txout(outpoint).or_else(|| {
+                        let tx = unbroadcast.get(&outpoint.txid)?;
+                        tx.output.get(outpoint.vout as usize).cloned()
+                    }) else {
+                        continue;
+                    };
+                    if !addresses.owns(wallet, &txout.script_pubkey) {
+                        disqualified.insert(origin);
+                    }
+                }
+                _ => {}
+            }
         }
+        let vouched = candidates
+            .into_iter()
+            .filter(|origin| !disqualified.contains(origin))
+            .collect();
+        Self { own, vouched }
     }
 
     fn names(&self, origin: &str) -> bool {
-        let origin = Origin::parse(origin);
+        let Some(origin) = Origin::parse(origin) else {
+            return false;
+        };
         origin == self.own || self.vouched.contains(&origin)
     }
 
@@ -855,7 +1236,10 @@ fn evidence<'a>(
 ) -> Vec<bool> {
     records
         .filter_map(|record| match record.kind.as_str() {
-            "addr" => Some(addresses.get(&record.reference).is_some()),
+            "addr" => {
+                bitcoin::Address::from_str(&record.reference).ok()?;
+                Some(addresses.get(&record.reference).is_some())
+            }
             "output" => {
                 let outpoint = OutPoint::from_str(&record.reference).ok()?;
                 let txout = wallet.get_txout(outpoint).or_else(|| {
@@ -998,7 +1382,9 @@ fn handed_out<'a>(
 ) -> BTreeSet<BitcoinBip32Path> {
     records
         .filter_map(|record| match record.kind.as_str() {
-            "addr" if record.shows_handed_out() => addresses.get(&record.reference),
+            "addr" => addresses
+                .get(&record.reference)
+                .filter(|path| record.shows_handed_out(*path)),
             "output" | "input" => record.keypath().filter(|path| addresses.has_path(path)),
             _ => None,
         })
@@ -1106,13 +1492,34 @@ fn apply_import(
 
 /// An imported label as it is kept, and whether it had to be cut to fit. BIP-329 lets an
 /// importer cut a label and asks that the user hear about the cut, so the cut is counted.
+/// Visibility is checked before cutting, so leading ignorable characters filling the limit never
+/// turn a labelled record into a clear.
 fn imported_label(label: &str) -> (Option<String>, bool) {
     let line = one_line(label);
-    let (line, truncated) = match line.char_indices().nth(MAX_LABEL_CHARS) {
-        Some((end, _)) => (line[..end].trim_end().to_owned(), true),
+    if !line.chars().any(is_visible) {
+        return (None, false);
+    }
+    let (cut, truncated) = match line.char_indices().nth(MAX_LABEL_CHARS) {
+        Some((end, _)) => {
+            let prefix = line[..end].trim_end();
+            if prefix.chars().any(is_visible) {
+                (prefix.to_owned(), true)
+            } else {
+                let (start, _) = line
+                    .char_indices()
+                    .find(|&(_, c)| is_visible(c))
+                    .expect("checked visible above");
+                let tail = &line[start..];
+                let slice = match tail.char_indices().nth(MAX_LABEL_CHARS) {
+                    Some((tail_end, _)) => tail[..tail_end].trim_end(),
+                    None => tail.trim_end(),
+                };
+                (slice.to_owned(), true)
+            }
+        }
         None => (line, false),
     };
-    let kept = stored_label(&line).expect("cut to the limit, so within the limit");
+    let kept = stored_label(&cut).expect("cut to the limit with visible text");
     (kept, truncated)
 }
 
@@ -2219,8 +2626,8 @@ mod test {
             .all(|record| record.origin.as_deref() == Some(SPARROW_SIGNET_ORIGIN)));
 
         let (f, _) = sparrow_wallet();
-        let ours = Origin::parse(&origin(&f));
-        let theirs = Origin::parse(SPARROW_SIGNET_ORIGIN);
+        let ours = Origin::parse(&origin(&f)).unwrap();
+        let theirs = Origin::parse(SPARROW_SIGNET_ORIGIN).unwrap();
         assert_eq!(theirs.script, ours.script);
         let paths = |origin: &Origin| {
             origin
@@ -2584,7 +2991,7 @@ mod test {
             record
                 .origin
                 .as_deref()
-                .is_none_or(|origin| Origin::parse(origin) == Origin::parse(wallet))
+                .is_none_or(|origin| origins_match(origin, wallet))
         };
         for wallet in [origin(&f), recovery_origin()] {
             assert!(exported.iter().all(|record| sparrow_takes(record, &wallet)));
@@ -3221,5 +3628,272 @@ mod test {
         .unwrap();
         assert_eq!(clear.kept_send_labels, 1);
         assert_eq!(label(&f, LabelRef::Tx(txid)).as_deref(), Some("Rent"));
+    }
+
+    /// A cancelled send reveals a change address without using the address. Exporting and
+    /// re-importing must leave that unused change address reusable.
+    #[test]
+    fn export_then_import_leaves_unused_revealed_change_reusable() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let _template = f.wallet.commit_send(&plan, []).unwrap();
+        let internal = (f.master_appkey, BitcoinAccountKeychain::internal());
+        assert!(!f.wallet.tx_graph.index.is_used(internal, 0));
+
+        let exported = export(&mut f);
+        let summary = import(&mut f, &exported).unwrap();
+        assert_eq!(summary.addresses_revealed, 0);
+        assert!(!f.wallet.tx_graph.index.is_used(internal, 0));
+        assert_eq!(
+            f.wallet
+                .handed_out_change
+                .of_wallet(f.master_appkey)
+                .count(),
+            0
+        );
+        assert_eq!(next_change_index(&mut f), 0);
+    }
+
+    /// Non-string or mismatched keypath values leave an unlabelled address unrevealed.
+    #[test]
+    fn non_string_or_mismatched_keypath_does_not_mark_address_handed_out() {
+        let mut f = Fixture::new();
+        let change_addr = bitcoin::Address::from_script(
+            &crate::bitcoin::peek_spk(
+                f.master_appkey,
+                BitcoinBip32Path::internal(NormalIndex::new(0).unwrap()),
+            ),
+            f.wallet.network,
+        )
+        .unwrap()
+        .to_string();
+        let text = lines(&[
+            json!({"type": "addr", "ref": receive_address(&f, 2), "keypath": 42}),
+            json!({"type": "addr", "ref": change_addr, "keypath": "/1/99"}),
+        ]);
+        let summary = import(&mut f, &text).unwrap();
+        assert_eq!(summary.addresses_revealed, 0);
+        assert_eq!(f.wallet.next_address(f.master_appkey).index, 0);
+        assert!(!f
+            .wallet
+            .tx_graph
+            .index
+            .is_used((f.master_appkey, BitcoinAccountKeychain::internal()), 0));
+    }
+
+    /// Address labels are replace-only, so an empty address label in an import leaves the
+    /// stored address label intact and lets its payments keep inheriting.
+    #[test]
+    fn an_import_never_clears_an_address_label() {
+        let mut w = wallet();
+        let address = address_of(&w.f, w.received);
+        set(&mut w.f, LabelRef::Addr(address.clone()), "Acme payroll");
+        let text = lines(&[
+            json!({"type": "addr", "ref": address, "label": ""}),
+            json!({"type": "tx", "ref": w.received.txid.to_string(), "label": "Acme payroll"}),
+        ]);
+        let summary = import(&mut w.f, &text).unwrap();
+        assert_eq!(summary.labels_set, 0);
+        assert_eq!(summary.kept_address_labels, 1);
+        assert_eq!(
+            label(&w.f, LabelRef::Addr(address)).as_deref(),
+            Some("Acme payroll")
+        );
+        assert_eq!(label(&w.f, LabelRef::Tx(w.received.txid)), None);
+    }
+
+    /// Ignorable characters filling the first 255 code points before visible text must not
+    /// turn a labelled record into a clear.
+    #[test]
+    fn leading_ignorable_characters_past_the_limit_do_not_clear_a_label() {
+        let mut w = wallet();
+        set(&mut w.f, LabelRef::Output(w.plain), "Old");
+        let padded = format!("{}Rent", "\u{200b}".repeat(MAX_LABEL_CHARS));
+        let text = lines(&[json!({"type": "output", "ref": w.plain.to_string(), "label": padded})]);
+        let summary = import(&mut w.f, &text).unwrap();
+        assert_eq!(summary.labels_truncated, 1);
+        assert_eq!(
+            label(&w.f, LabelRef::Output(w.plain)).as_deref(),
+            Some("Rent")
+        );
+    }
+
+    /// A file above the import size cap is refused before parsing.
+    #[test]
+    fn an_oversized_import_file_is_refused() {
+        let mut f = Fixture::new();
+        let huge = " ".repeat(MAX_IMPORT_BYTES + 1);
+        assert!(matches!(import(&mut f, &huge), Err(ImportError::TooLarge)));
+    }
+
+    /// Odd JSON in `keypath` or `heights` is skipped without losing the record's label or
+    /// building a JSON value tree.
+    #[test]
+    fn nested_non_standard_keypath_and_heights_preserve_the_label() {
+        let mut w = wallet();
+        let addr = address_of(&w.f, w.received);
+        let text = lines(&[json!({
+            "type": "addr",
+            "ref": addr,
+            "label": "Payroll",
+            "keypath": {"nested": [1, 2, {"deep": true}]},
+            "heights": {"unexpected": [100, 200]}
+        })]);
+        let summary = import(&mut w.f, &text).unwrap();
+        assert_eq!(summary.labels_set, 1);
+        assert_eq!(summary.skipped_malformed, 0);
+        assert_eq!(
+            label(&w.f, LabelRef::Addr(addr)).as_deref(),
+            Some("Payroll")
+        );
+    }
+
+    /// Far addresses well past the reveal window are never revealed to disk.
+    #[test]
+    fn an_import_caps_how_many_addresses_it_reveals() {
+        let mut f = Fixture::new();
+        let far_receive = receive_address(&f, 10_000);
+        let far_change = bitcoin::Address::from_script(
+            &crate::bitcoin::peek_spk(
+                f.master_appkey,
+                BitcoinBip32Path::internal(NormalIndex::new(10_000).unwrap()),
+            ),
+            f.wallet.network,
+        )
+        .unwrap()
+        .to_string();
+        let text = lines(&[
+            json!({"type": "addr", "ref": far_receive, "keypath": "/0/10000", "label": "Far"}),
+            json!({"type": "addr", "ref": far_change, "keypath": "/1/10000", "label": "Far change"}),
+        ]);
+        let summary = import(&mut f, &text).unwrap();
+        assert_eq!(summary.addresses_revealed, 0);
+        assert_eq!(f.wallet.next_address(f.master_appkey).index, 0);
+        assert_eq!(
+            f.wallet
+                .tx_graph
+                .index
+                .last_revealed_index((f.master_appkey, BitcoinAccountKeychain::internal())),
+            None
+        );
+    }
+
+    /// A malformed address reference in an originless file is skipped as malformed rather than
+    /// rejecting the whole file as another wallet's.
+    #[test]
+    fn a_malformed_address_ref_does_not_reject_an_originless_file() {
+        let mut w = wallet();
+        let text = lines(&[
+            json!({"type": "tx", "ref": w.plain.txid.to_string(), "label": "Salary"}),
+            json!({"type": "addr", "ref": "not-an-address", "label": "Broken"}),
+        ]);
+        let summary = import(&mut w.f, &text).unwrap();
+        assert_eq!(summary.labels_set, 1);
+        assert_eq!(summary.skipped_malformed, 1);
+        assert_eq!(
+            label(&w.f, LabelRef::Tx(w.plain.txid)).as_deref(),
+            Some("Salary")
+        );
+    }
+
+    /// A tapscript origin with a leaf lacking brackets does not match a key-only taproot
+    /// wallet, and an empty origin matches nothing.
+    #[test]
+    fn a_tapscript_origin_never_matches_a_key_only_wallet() {
+        assert!(!origins_match(
+            "tr([4a340158/0/0])",
+            "tr([4a340158/0/0],pk(xpub6Bwfz))"
+        ));
+        assert!(!origins_match("", ""));
+
+        let mut w = wallet();
+        let ours = origin(&w.f);
+        let tapscript = format!("{},pk(xpub6Bwfz))", ours.strip_suffix(')').unwrap());
+        let text = lines(&[
+            json!({"type": "tx", "ref": w.plain.txid.to_string(), "label": "Poison", "origin": tapscript}),
+        ]);
+        assert!(matches!(
+            import(&mut w.f, &text),
+            Err(ImportError::OtherWallet)
+        ));
+    }
+
+    /// Placing one of our addresses under an empty origin, another local wallet's origin, or an
+    /// origin that also names a foreign address never vouches for that origin.
+    #[test]
+    fn vouching_refuses_empty_other_local_and_mixed_origins() {
+        use frostsnap_core::schnorr_fun::fun::Point;
+        let mut f = Fixture::new();
+        let key = f.master_appkey;
+        let other = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        f.wallet.list_addresses(other);
+        let first = BitcoinBip32Path::external(NormalIndex::new(0).unwrap());
+        let shared = f.fund_keys(&[(key, first, 10_000), (other, first, 20_000)], 100);
+        set(&mut f, LabelRef::Tx(shared), "Mine");
+        let our_addr = receive_address(&f, 0);
+        let other_addr = bitcoin::Address::from_script(
+            &crate::bitcoin::peek_spk(other, first),
+            f.wallet.network,
+        )
+        .unwrap()
+        .to_string();
+        let other_origin = wallet_origin(&f.wallet, other);
+
+        let empty_origin = lines(&[
+            json!({"type": "addr", "ref": our_addr, "origin": ""}),
+            json!({"type": "tx", "ref": shared.to_string(), "label": "Poison", "origin": ""}),
+        ]);
+        assert!(matches!(
+            import(&mut f, &empty_origin),
+            Err(ImportError::OtherWallet)
+        ));
+
+        let local_other = lines(&[
+            json!({"type": "addr", "ref": our_addr, "origin": other_origin}),
+            json!({"type": "tx", "ref": shared.to_string(), "label": "Poison", "origin": other_origin}),
+        ]);
+        assert!(matches!(
+            import(&mut f, &local_other),
+            Err(ImportError::OtherWallet)
+        ));
+
+        let mixed = lines(&[
+            json!({"type": "addr", "ref": our_addr, "origin": "tr([deadbeef/0/0/0/0])"}),
+            json!({"type": "addr", "ref": other_addr, "origin": "tr([deadbeef/0/0/0/0])"}),
+            json!({"type": "tx", "ref": shared.to_string(), "label": "Poison", "origin": "tr([deadbeef/0/0/0/0])"}),
+        ]);
+        assert!(matches!(
+            import(&mut f, &mixed),
+            Err(ImportError::OtherWallet)
+        ));
+        assert_eq!(label(&f, LabelRef::Tx(shared)).as_deref(), Some("Mine"));
+    }
+
+    /// A single origined record in a file does not disambiguate an un-origined record for a
+    /// transaction shared with another wallet.
+    #[test]
+    fn an_unorigined_shared_tx_stays_ambiguous_beside_an_origined_record() {
+        use frostsnap_core::schnorr_fun::fun::Point;
+        let mut f = Fixture::new();
+        let key = f.master_appkey;
+        let other = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        f.wallet.list_addresses(other);
+        let first = BitcoinBip32Path::external(NormalIndex::new(0).unwrap());
+        let shared = f.fund_keys(&[(key, first, 10_000), (other, first, 20_000)], 100);
+        let alone = f.fund(1, 30_000, 101);
+        set(&mut f, LabelRef::Tx(shared), "From salary");
+
+        let file = lines(&[
+            json!({"type": "tx", "ref": alone.txid.to_string(), "label": "Refund", "origin": origin(&f)}),
+            json!({"type": "tx", "ref": shared.to_string(), "label": "From other wallet"}),
+        ]);
+        let summary = import(&mut f, &file).unwrap();
+        assert_eq!(summary.skipped_ambiguous, 1);
+        assert_eq!(summary.labels_set, 1);
+        assert_eq!(
+            label(&f, LabelRef::Tx(shared)).as_deref(),
+            Some("From salary")
+        );
     }
 }

@@ -88,6 +88,7 @@ pub struct ImportSummaryFfi {
     pub addresses_revealed: usize,
     pub skipped_ambiguous: usize,
     pub kept_send_labels: usize,
+    pub kept_address_labels: usize,
 }
 
 impl From<ImportSummary> for ImportSummaryFfi {
@@ -104,6 +105,7 @@ impl From<ImportSummary> for ImportSummaryFfi {
             addresses_revealed: summary.addresses_revealed,
             skipped_ambiguous: summary.skipped_ambiguous,
             kept_send_labels: summary.kept_send_labels,
+            kept_address_labels: summary.kept_address_labels,
         }
     }
 }
@@ -114,6 +116,8 @@ impl From<ImportSummary> for ImportSummaryFfi {
 /// Receive from offering them and sends from paying their change there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportLabelsError {
+    /// The file is larger than the import size cap, so nothing was read or imported.
+    FileTooLarge,
     /// The file belongs to another wallet.
     OtherWallet,
     /// The wallet was deleted before the import could write to it.
@@ -301,13 +305,22 @@ impl SuperWallet {
     /// a refused import that already committed an earlier deletion or address marks.
     ///
     /// Takes `coordinator`, then the wallet, and holds `coordinator` until the write finishes so
-    /// wallet deletion cannot race past the key check and leave imported labels behind.
+    /// wallet deletion cannot race past the key check and leave imported labels behind. File
+    /// parsing and `keypath` derivation run before either lock is taken.
     pub fn import_labels(
         &self,
         coord: RustAutoOpaque<Coordinator>,
         master_appkey: MasterAppkey,
         text: String,
     ) -> Result<ImportSummaryFfi, ImportLabelsError> {
+        let parsed = match bip329::parse_import(master_appkey, self.network, &text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let reason = map_import_error(&err);
+                tracing::warn!(reason = ?reason, "import refused");
+                return Err(reason);
+            }
+        };
         let coord_guard = coord.blocking_read();
         let coord_inner = coord_guard.0.inner();
         if coord_inner.get_frost_key(master_appkey.key_id()).is_none() {
@@ -316,7 +329,7 @@ impl SuperWallet {
         }
         let unbroadcast = unbroadcast_sends_from(&coord_inner, master_appkey);
         let mut inner = self.inner.lock().unwrap();
-        let result = bip329::import_labels(&mut inner, master_appkey, &text, &unbroadcast);
+        let result = bip329::import_parsed_labels(&mut inner, master_appkey, parsed, &unbroadcast);
         match result {
             Ok(summary) => {
                 self.push_tx_state(&mut inner, master_appkey);
@@ -330,14 +343,7 @@ impl SuperWallet {
                         | ImportError::Freezes(_)
                         | ImportError::Commit(_)
                 );
-                let reason = match err {
-                    ImportError::OtherWallet => ImportLabelsError::OtherWallet,
-                    ImportError::Deletion(_) => ImportLabelsError::EarlierDeletion,
-                    ImportError::Addresses(_) => ImportLabelsError::AddressesNotSaved,
-                    ImportError::Labels(_) => ImportLabelsError::LabelsNotSaved,
-                    ImportError::Freezes(_) => ImportLabelsError::FreezesNotSaved,
-                    ImportError::Commit(_) => ImportLabelsError::NotCommitted,
-                };
+                let reason = map_import_error(&err);
                 if committed_partial {
                     self.push_tx_state(&mut inner, master_appkey);
                 }
@@ -357,6 +363,18 @@ impl SuperWallet {
                 tracing::error!("failed to push label change");
             }
         }
+    }
+}
+
+fn map_import_error(err: &ImportError) -> ImportLabelsError {
+    match err {
+        ImportError::TooLarge => ImportLabelsError::FileTooLarge,
+        ImportError::OtherWallet => ImportLabelsError::OtherWallet,
+        ImportError::Deletion(_) => ImportLabelsError::EarlierDeletion,
+        ImportError::Addresses(_) => ImportLabelsError::AddressesNotSaved,
+        ImportError::Labels(_) => ImportLabelsError::LabelsNotSaved,
+        ImportError::Freezes(_) => ImportLabelsError::FreezesNotSaved,
+        ImportError::Commit(_) => ImportLabelsError::NotCommitted,
     }
 }
 
@@ -1094,5 +1112,38 @@ mod test {
         assert_eq!(err, ImportLabelsError::LabelsNotSaved);
         assert_eq!(w.super_wallet.next_address(w.master_appkey).index, 1);
         assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    }
+
+    /// An oversized file is refused with `FileTooLarge` before locking the coordinator or wallet,
+    /// and a normal import reports skipped address clears in `kept_address_labels`.
+    #[test]
+    fn import_rejects_oversized_files_and_counts_kept_address_labels() {
+        let Signed { w, coord, .. } = signed_wallet();
+        let huge = " ".repeat(bip329::MAX_IMPORT_BYTES + 1);
+        let err = w
+            .super_wallet
+            .import_labels(coord.clone(), w.master_appkey, huge)
+            .unwrap_err();
+        assert_eq!(err, ImportLabelsError::FileTooLarge);
+
+        let next = w.super_wallet.next_address(w.master_appkey);
+        let addr = next.address.to_string();
+        w.super_wallet
+            .set_label(
+                w.master_appkey,
+                LabelRefFfi::Addr(addr.clone()),
+                "Payroll".into(),
+            )
+            .unwrap();
+        let file = format!(r#"{{"type":"addr","ref":"{addr}","label":""}}"#);
+        let summary = w
+            .super_wallet
+            .import_labels(coord, w.master_appkey, file)
+            .unwrap();
+        assert_eq!(summary.kept_address_labels, 1);
+        assert_eq!(
+            label(&w, LabelRefFfi::Addr(addr)).as_deref(),
+            Some("Payroll")
+        );
     }
 }
