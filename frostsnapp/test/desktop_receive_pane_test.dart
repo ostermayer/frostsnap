@@ -199,6 +199,78 @@ void main() {
     expect(find.byType(PrettyQrView), findsOneWidget);
   }, variant: macOS);
 
+  testWidgets(
+    'editing or clearing the label hides the QR code until the change is saved',
+    (tester) async {
+      final wallet = await _pumpHome(tester);
+      await _openReceive(tester);
+      await tester.enterText(_label, 'Rent');
+      await tester.pump();
+      await tester.tap(find.text('Show QR code'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PrettyQrView), findsOneWidget);
+
+      // Editing hides the QR code so the updated label is saved before scanning.
+      await tester.enterText(_label, 'Invoice #42');
+      await tester.pump();
+      expect(find.byType(PrettyQrView), findsNothing);
+      expect(_button(tester, 'Show QR code').enabled, isTrue);
+
+      await tester.tap(find.text('Show QR code'));
+      await tester.pumpAndSettle();
+      expect(wallet.labels[_address24], 'Invoice #42');
+      expect(find.byType(PrettyQrView), findsOneWidget);
+
+      // Clearing hides the QR code too, matching the status line below.
+      await tester.enterText(_label, '');
+      await tester.pump();
+      expect(find.byType(PrettyQrView), findsNothing);
+      expect(_button(tester, 'Show QR code').enabled, isFalse);
+      expect(
+        find.text('Copy, the QR code and Verify on device wait for a label.'),
+        findsOneWidget,
+      );
+    },
+    variant: macOS,
+  );
+
+  testWidgets(
+    'a wallet update refreshes an unedited label and keeps an unsaved edit',
+    (tester) async {
+      final wallet = await _pumpHome(tester);
+      await _openReceive(tester);
+      expect(tester.widget<TextField>(_label).controller!.text, isEmpty);
+
+      // Importing a label for an unlabelled address fills the empty field.
+      wallet.labels[_address24] = 'Alice';
+      wallet.pushUpdate();
+      await tester.pump();
+      expect(tester.widget<TextField>(_label).controller!.text, 'Alice');
+
+      // Updating that label in the wallet updates the unedited field as well.
+      wallet.labels[_address24] = 'Acme';
+      wallet.pushUpdate();
+      await tester.pump();
+      expect(tester.widget<TextField>(_label).controller!.text, 'Acme');
+
+      // An in-progress edit survives an external update, and handing out still
+      // writes the displayed label back even if it matches the pre-import text.
+      await tester.enterText(_label, 'Rent');
+      await tester.pump();
+      wallet.labels[_address24] = 'Other';
+      wallet.pushUpdate();
+      await tester.pump();
+      expect(tester.widget<TextField>(_label).controller!.text, 'Rent');
+
+      await tester.enterText(_label, 'Acme');
+      await tester.pump();
+      await tester.tap(find.text('Show QR code'));
+      await tester.pumpAndSettle();
+      expect(wallet.labels[_address24], 'Acme');
+    },
+    variant: macOS,
+  );
+
   testWidgets('an address the wallet can\'t mark shared shows no QR code', (
     tester,
   ) async {

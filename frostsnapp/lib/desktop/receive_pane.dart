@@ -107,6 +107,15 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
       setState(() {
         _txs = state.txs;
         _address = wallet.getAddressInfo(_address.index) ?? _address;
+        final current = wallet.superWallet.label(
+          masterAppkey: wallet.masterAppkey,
+          r: _labelRef,
+        );
+        if (current != _savedLabel) {
+          final unedited = _label.text.trim() == (_savedLabel ?? '');
+          _savedLabel = current;
+          if (unedited) _label.text = current ?? '';
+        }
       });
     });
     if (widget.task.verify && !_missing) {
@@ -161,6 +170,9 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
   }
 
   bool get _hasLabel => hasVisibleText(_label.text);
+
+  /// Whether the field holds the non-empty label saved in the wallet.
+  bool get _labelSaved => _hasLabel && _label.text.trim() == _savedLabel;
 
   /// Whether the pane still shows `address`.
   bool _isShowing(AddressInfo address) => _address.index == address.index;
@@ -331,7 +343,7 @@ class _DesktopReceivePaneState extends State<DesktopReceivePane> {
         label: LabelField(controller: _label, autofocus: true),
         qr: ReceiveQr(
           address: _address,
-          shown: _handedOut,
+          shown: _handedOut && _labelSaved,
           onShow: busy || !_hasLabel ? null : _showQr,
         ),
       ),

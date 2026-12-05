@@ -75,6 +75,9 @@ class FakeHomeWallet {
   /// it lists changes without a transaction.
   final _updates = StreamController<TxState>.broadcast();
 
+  /// Pushes a wallet update, like a label import or a chain sync.
+  void pushUpdate([TxState? state]) => _updates.add(state ?? txState);
+
   /// Signing sessions starting or ending, as the coordinator signals them.
   final signingSignals = StreamController<void>.broadcast();
 
