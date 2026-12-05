@@ -31,7 +31,30 @@ class FakeSettings implements Settings {
   bool hideBalance() => false;
 
   @override
+  ElectrumServerCheck electrumServerCheck() => FakeServerCheck();
+
+
+  @override
   bool isInDeveloperMode() => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Server tests and trust without a network: every server answers, and
+/// every certificate is checked against the public authorities.
+class FakeServerCheck implements ElectrumServerCheck {
+  @override
+  Future<ConnectionResult> test({
+    required BitcoinNetwork network,
+    required String url,
+  }) async => const ConnectionResult.success();
+
+  @override
+  Future<ServerTrust> trust({
+    required BitcoinNetwork network,
+    required String url,
+  }) async => const ServerTrust.publicAuthorities();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

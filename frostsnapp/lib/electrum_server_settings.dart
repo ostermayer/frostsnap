@@ -9,6 +9,41 @@ import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/tofu_certificate_dialog.dart';
 import 'package:rxdart/rxdart.dart';
 
+/// The state of one of a network's servers, primary or backup, given the
+/// network's status. Only the server in use shows as connected.
+ChainStatusState? serverStatus(
+  ChainStatus? chainStatus, {
+  required bool isBackup,
+}) {
+  if (chainStatus == null) return null;
+  final state = chainStatus.state;
+  if (state == ChainStatusState.idle) return ChainStatusState.idle;
+  if (state == ChainStatusState.connected) {
+    return chainStatus.onBackup == isBackup
+        ? ChainStatusState.connected
+        : ChainStatusState.idle;
+  }
+  if (state == ChainStatusState.connecting) {
+    return ChainStatusState.connecting;
+  }
+  return state;
+}
+
+/// The colour of a server's status dot. A switched-off server is grey.
+Color serverStatusColor(
+  ThemeData theme,
+  ChainStatusState? status, {
+  required bool enabled,
+}) {
+  if (!enabled) return theme.colorScheme.outline;
+  return switch (status) {
+    ChainStatusState.connected => theme.colorScheme.primary,
+    ChainStatusState.connecting => theme.colorScheme.tertiary,
+    ChainStatusState.disconnected => theme.colorScheme.error,
+    ChainStatusState.idle || null => theme.colorScheme.outline,
+  };
+}
+
 class ElectrumServerSettingsPage extends StatelessWidget {
   const ElectrumServerSettingsPage({super.key});
 
@@ -68,21 +103,6 @@ class _NetworkServerCard extends StatelessWidget {
     required this.enabled,
   });
 
-  ChainStatusState? _getServerStatus(ChainStatus? chainStatus, bool isBackup) {
-    if (chainStatus == null) return null;
-    final state = chainStatus.state;
-    if (state == ChainStatusState.idle) return ChainStatusState.idle;
-    if (state == ChainStatusState.connected) {
-      return chainStatus.onBackup == isBackup
-          ? ChainStatusState.connected
-          : ChainStatusState.idle;
-    }
-    if (state == ChainStatusState.connecting) {
-      return ChainStatusState.connecting;
-    }
-    return state;
-  }
-
   @override
   Widget build(BuildContext context) {
     final settings = SettingsContext.of(context)!;
@@ -113,7 +133,7 @@ class _NetworkServerCard extends StatelessWidget {
                 network: network,
                 url: primaryUrl,
                 isBackup: false,
-                status: _getServerStatus(chainStatus, false),
+                status: serverStatus(chainStatus, isBackup: false),
                 enabled: primaryEnabled,
                 onEnabledChanged: (value) async {
                   final newEnabled = value
@@ -142,7 +162,7 @@ class _NetworkServerCard extends StatelessWidget {
                 network: network,
                 url: backupUrl,
                 isBackup: true,
-                status: _getServerStatus(chainStatus, true),
+                status: serverStatus(chainStatus, isBackup: true),
                 enabled: backupEnabled,
                 onEnabledChanged: primaryEnabled
                     ? (value) async {
@@ -185,27 +205,7 @@ class ServerListTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-
-    final Color statusColor;
-    if (!enabled) {
-      statusColor = theme.colorScheme.outline;
-    } else {
-      switch (status) {
-        case ChainStatusState.connected:
-          statusColor = theme.colorScheme.primary;
-          break;
-        case ChainStatusState.connecting:
-          statusColor = theme.colorScheme.tertiary;
-          break;
-        case ChainStatusState.disconnected:
-          statusColor = theme.colorScheme.error;
-          break;
-        case ChainStatusState.idle:
-        case null:
-          statusColor = theme.colorScheme.outline;
-          break;
-      }
-    }
+    final statusColor = serverStatusColor(theme, status, enabled: enabled);
 
     return ListTile(
       leading: Container(
@@ -245,11 +245,16 @@ class EditServerDialog extends StatefulWidget {
   final String initialUrl;
   final bool isBackup;
 
+  /// Servers to pick from instead of typing an address. The desktop window
+  /// offers the network's public servers here.
+  final List<PublicElectrumServer> publicServers;
+
   const EditServerDialog({
     super.key,
     required this.network,
     required this.initialUrl,
     required this.isBackup,
+    this.publicServers = const [],
   });
 
   @override
@@ -423,9 +428,15 @@ class _EditServerDialogState extends State<EditServerDialog> {
       key: const ValueKey(_EditServerState.input),
       content: TextField(
         controller: _controller,
-        decoration: const InputDecoration(
-          border: OutlineInputBorder(),
+        decoration: InputDecoration(
+          border: const OutlineInputBorder(),
           labelText: 'Server URL',
+          suffixIcon: widget.publicServers.isEmpty
+              ? null
+              : _PublicServerMenu(
+                  servers: widget.publicServers,
+                  onPicked: (url) => setState(() => _controller.text = url),
+                ),
         ),
         onSubmitted: (_) => _connect(),
       ),
@@ -535,6 +546,34 @@ class _EditServerDialogState extends State<EditServerDialog> {
       ),
       actions: [
         FilledButton(onPressed: _tryAgain, child: const Text('Try Again')),
+      ],
+    );
+  }
+}
+
+/// Fills the server field with a public server, listed by who runs it.
+class _PublicServerMenu extends StatelessWidget {
+  final List<PublicElectrumServer> servers;
+  final ValueChanged<String> onPicked;
+
+  const _PublicServerMenu({required this.servers, required this.onPicked});
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<String>(
+      tooltip: 'Public servers',
+      icon: const Icon(Icons.arrow_drop_down),
+      onSelected: onPicked,
+      itemBuilder: (context) => [
+        for (final server in servers)
+          PopupMenuItem(
+            value: server.url,
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(server.name),
+              subtitle: Text(server.url),
+            ),
+          ),
       ],
     );
   }

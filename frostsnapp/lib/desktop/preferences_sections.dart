@@ -2,7 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/preferences_window.dart';
-import 'package:frostsnap/electrum_server_settings.dart';
+import 'package:frostsnap/desktop/preferences_server.dart';
 import 'package:frostsnap/logs.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/settings_tiles.dart';
@@ -13,7 +13,7 @@ import 'package:frostsnap/udev_setup.dart';
 /// What the preferences window shows for [section].
 Widget preferencesSectionBody(PreferencesSection section) => switch (section) {
   PreferencesSection.general => const _GeneralPreferences(),
-  PreferencesSection.server => const _ServerPreferences(),
+  PreferencesSection.server => const ServerPreferences(),
   PreferencesSection.privacy => const _PrivacyPreferences(),
   PreferencesSection.devices => const _DevicesPreferences(),
 };
@@ -149,32 +149,6 @@ class _GeneralPreferences extends StatelessWidget {
           ],
         ),
         const PreferenceGroup(title: 'About', children: [AboutPage()]),
-      ],
-    );
-  }
-}
-
-/// The phone's server page for now; desktop gets its own once the public
-/// server list lands.
-class _ServerPreferences extends StatelessWidget {
-  const _ServerPreferences();
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
-          child: Semantics(
-            header: true,
-            child: Text(
-              PreferencesSection.server.label,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-          ),
-        ),
-        const Expanded(child: ElectrumServerSettingsPage()),
       ],
     );
   }

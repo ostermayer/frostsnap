@@ -73,6 +73,10 @@ class SettingsContext extends InheritedWidget {
 
   final _appearanceWrites = _InOrder();
 
+  /// Tests servers and reads their certificate trust without holding up the
+  /// other settings while a test waits on the network.
+  late final ElectrumServerCheck serverCheck = settings.electrumServerCheck();
+
   /// Stores [value] once every earlier pick is stored. The bridge runs each
   /// call on a worker thread, so two quick picks could otherwise land in
   /// either order and leave the earlier one saved.

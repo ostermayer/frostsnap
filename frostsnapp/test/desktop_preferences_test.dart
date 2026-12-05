@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/desktop/preferences_server.dart';
 import 'package:frostsnap/desktop/preferences_window.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
@@ -542,12 +543,13 @@ void main() {
     expect(find.text('Erase multiple devices'), findsNothing);
   }, variant: phones);
 
-  testWidgets('the server page stays the phone one inside the window', (
+  testWidgets('Server shows the desktop server settings, not the phone page', (
     tester,
   ) async {
     await setWindow(tester, const Size(1280, 800));
     await openPreferences(tester, PrefsSettings());
     await openSection(tester, 'Server');
-    expect(find.byType(ElectrumServerSettingsPage), findsOneWidget);
+    expect(find.byType(ServerPreferences), findsOneWidget);
+    expect(find.byType(ElectrumServerSettingsPage), findsNothing);
   }, variant: macOS);
 }
