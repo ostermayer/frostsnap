@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use bitcoin::{Address, OutPoint};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::coin_select::SelectCoinsError;
+use frostsnap_coordinator::bitcoin::payments_csv::MAX_PAYMENTS;
 use frostsnap_coordinator::bitcoin::send::{CoinChoice, SendRequest, UnspendableCoin};
 use frostsnap_core::{AccessStructureId, MasterAppkey};
 
@@ -533,6 +534,11 @@ impl BuildTxState {
     pub fn try_finish(&self, max_inputs: u32) -> Result<SendPlan, TryFinishTxError> {
         let (request, feerate, places) = {
             let inner = self.inner.read().unwrap();
+            // Every device shows each payment for the user to check, so a send makes no more
+            // than this, however its recipients were added.
+            if inner.recipients.len() > MAX_PAYMENTS {
+                return Err(TryFinishTxError::TooManyPayments);
+            }
             let feerate = inner.feerate().ok_or(TryFinishTxError::MissingFeerate)?;
             let recipients = inner
                 .recipients
@@ -866,6 +872,8 @@ pub enum TryFinishTxError {
     SelectedCoinsUnavailable,
     /// A fixed amount is below the dust limit of the address it pays.
     AmountBelowDust,
+    /// More recipients than one send pays.
+    TooManyPayments,
 }
 
 impl TryFinishTxError {
@@ -1273,6 +1281,30 @@ mod test {
         let address = second_address();
         state.set_address(0, &address);
         assert!(state.try_finish(100).is_ok());
+    }
+
+    /// Every device shows each payment of a send, so planning refuses a form of more than a send
+    /// makes, however its recipients came to be there.
+    #[test]
+    fn a_form_of_more_payments_than_a_send_makes_does_not_plan() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 1_000_000);
+        let state = send_form(signer, &w);
+        state.set_amount(0, 1_000);
+        for _ in 1..MAX_PAYMENTS {
+            let index = state.add_recipient();
+            state.set_address(index, &second_address());
+            state.set_amount(index, 1_000);
+        }
+        assert!(state.try_finish(100).is_ok(), "the most a send makes plans");
+        state.add_recipient();
+        assert!(matches!(
+            state.try_finish(100),
+            Err(TryFinishTxError::TooManyPayments)
+        ));
     }
 
     /// A second address the form can pay beside [`send_form`]'s.

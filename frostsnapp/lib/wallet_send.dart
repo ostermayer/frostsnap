@@ -115,6 +115,7 @@ String planErrorText(
   },
   TryFinishTxError.selectedCoinsUnavailable => selectedCoinsGoneMessage,
   TryFinishTxError.amountBelowDust => 'Amount below the minimum',
+  TryFinishTxError.tooManyPayments => 'More payments than one send makes',
 };
 
 /// Opens the coin picker on the send's current choice and applies what comes back: the chosen

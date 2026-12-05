@@ -13,6 +13,7 @@ pub mod labels;
 pub mod log;
 pub mod name;
 pub mod nonce_replenish;
+pub mod payments_table;
 pub mod port;
 pub mod psbt_manager;
 pub mod qr;
