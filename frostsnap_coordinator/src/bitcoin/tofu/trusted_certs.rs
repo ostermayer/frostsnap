@@ -125,6 +125,11 @@ impl TrustedCertificates {
         self.certificates.get(server_url).map(|tc| &tc.certificate)
     }
 
+    /// The network these certificates are trusted on.
+    pub fn network(&self) -> bitcoin::Network {
+        self.network
+    }
+
     /// The certificate trusted for `server`, with when it was trusted.
     pub fn trusted_certificate_for_server(&self, server: &str) -> Option<&TrustedCertificate> {
         self.certificates.get(server)

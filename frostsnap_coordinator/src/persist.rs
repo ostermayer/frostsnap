@@ -76,6 +76,14 @@ impl<T> Persisted<T> {
         T: Persist<C>,
     {
         T::migrate(db)?;
+        Self::load(db, params)
+    }
+
+    /// Read the value again from a database that [`Persisted::new`] has already migrated.
+    pub fn load<C>(db: &mut C, params: T::LoadParams) -> Result<Self>
+    where
+        T: Persist<C>,
+    {
         Ok(Persisted(T::load(db, params)?))
     }
 }

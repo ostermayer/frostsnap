@@ -185,10 +185,24 @@ impl HandlerState {
         self.prefer_backup = !was_on_backup;
     }
 
+    /// Read the pins from the database again. ElectrumServerCheck stores a pin the user trusts
+    /// there at once, while the TrustCertificate message that brings the pin to this handler can
+    /// wait behind a connection attempt, so a server saved straight after trusting its
+    /// certificate would otherwise be checked against the old pins.
+    fn reload_trusted_certificates(&mut self) {
+        let network = self.trusted_certificates.network();
+        let mut db = self.db.lock().unwrap();
+        match Persisted::load(&mut *db, network) {
+            Ok(fresh) => self.trusted_certificates = fresh,
+            Err(e) => tracing::error!("Failed to read the trusted certificates: {e:#}"),
+        }
+    }
+
     /// Try to establish a new connection.
     /// Returns Some((connection, server)) if successful, None if all servers fail.
     pub(super) async fn try_connect(&mut self) -> Option<(Conn, ConnectedTo)> {
         let prefer_backup = std::mem::take(&mut self.prefer_backup);
+        self.reload_trusted_certificates();
         // Copy the config out so we don't hold the watch borrow across awaits.
         let config = self.config_rx.borrow().clone();
 
@@ -374,6 +388,67 @@ pub(super) mod tests {
             HandlerState::new(genesis, rx.clone(), certs, Arc::new(sync::Mutex::new(db)));
         handler.started = true;
         (handler, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn a_connection_attempt_sees_a_pin_another_handle_stored() {
+        let (mut handler, _tx, _rx) = make_handler(ElectrumConfig {
+            enabled: ElectrumEnabled::PrimaryOnly,
+            primary: refused_url().await,
+            backup: refused_url().await,
+        });
+        // ElectrumServerCheck stores a pin in the same database, apart from the handler.
+        {
+            let mut db = handler.db.lock().unwrap();
+            let mut store =
+                Persisted::<TrustedCertificates>::new(&mut *db, Network::Signet).unwrap();
+            store
+                .mutate2(&mut *db, |store, update| {
+                    store.add_certificate(vec![1, 2, 3].into(), "pinned.example".into(), update);
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        handler.try_connect().await;
+        assert!(handler
+            .trusted_certificates
+            .trusted_certificate_for_server("pinned.example")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_connection_attempt_keeps_a_pin_the_user_removed_removed() {
+        // Migrating the store pins electrum.frostsn.app on mainnet when it has no pin, so
+        // a reload that migrated again would bring back a pin the user removed.
+        let genesis = genesis_block(Params::new(Network::Bitcoin)).block_hash();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut certs = Persisted::<TrustedCertificates>::new(&mut db, Network::Bitcoin).unwrap();
+        assert!(certs
+            .trusted_certificate_for_server("electrum.frostsn.app")
+            .is_some());
+        certs
+            .mutate2(&mut db, |store, update| {
+                store.remove_certificate("electrum.frostsn.app".into(), update);
+                Ok(())
+            })
+            .unwrap();
+        assert!(certs
+            .trusted_certificate_for_server("electrum.frostsn.app")
+            .is_none());
+        let (_tx, rx) = watch::channel(ElectrumConfig {
+            enabled: ElectrumEnabled::PrimaryOnly,
+            primary: refused_url().await,
+            backup: refused_url().await,
+        });
+        let mut handler = HandlerState::new(genesis, rx, certs, Arc::new(sync::Mutex::new(db)));
+        handler.started = true;
+
+        handler.try_connect().await;
+        assert!(handler
+            .trusted_certificates
+            .trusted_certificate_for_server("electrum.frostsn.app")
+            .is_none());
     }
 
     /// A url that always refuses fast (a port we bound then immediately freed).
