@@ -13,7 +13,10 @@ use crate::settings::ElectrumEnabled;
 use super::{
     chain_sync::{ConnectionResult, ElectrumConfig, Message},
     status_tracker::{ConnPhase, StatusTracker},
-    tofu::{connection::Conn, trusted_certs::TrustedCertificates, verifier::TofuError},
+    tofu::{
+        connection::Conn, trust::certificate_host, trusted_certs::TrustedCertificates,
+        verifier::TofuError,
+    },
 };
 
 /// Identifies the server a live connection is on. Carried by the connection state so failover
@@ -286,18 +289,7 @@ impl HandlerState {
                 tracing::info!(msg = "TrustCertificate", server_url = server_url);
                 let cert = certificate_der.into();
 
-                let hostname = match server_url.split_once("://") {
-                    Some((_, addr)) => addr
-                        .split_once(':')
-                        .map(|(host, _)| host)
-                        .unwrap_or(addr)
-                        .to_string(),
-                    None => server_url
-                        .split_once(':')
-                        .map(|(host, _)| host)
-                        .unwrap_or(&server_url)
-                        .to_string(),
-                };
+                let hostname = certificate_host(&server_url).to_string();
 
                 tracing::info!("Storing certificate for hostname: {}", hostname);
 

@@ -1,6 +1,7 @@
 //! How the app decides to trust an Electrum server's connection, for showing the user.
 use super::trusted_certs::TrustedCertificates;
 use super::verifier::CertificateExt;
+use rustls_pki_types::ServerName;
 
 /// How a connection to a server url is protected, as [`super::connection::Conn::new`] decides.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,20 +24,28 @@ pub enum ServerTrust {
     },
 }
 
+/// The host a certificate for `url` is kept under: the url's host, as the TLS handshake names
+/// the server, without the scheme or port.
+pub fn certificate_host(url: &str) -> &str {
+    let address = url.split_once("://").map_or(url, |(_, address)| address);
+    address.split_once(':').map_or(address, |(host, _)| host)
+}
+
 /// How a connection to `url` is protected, given the certificates the user trusted for the
 /// url's network.
 pub fn server_trust(url: &str, trusted_certificates: &TrustedCertificates) -> ServerTrust {
-    let address = match url.split_once("://") {
-        Some(("ssl", address)) => address,
+    match url.split_once("://") {
+        Some(("ssl", _)) => {}
         Some(("tcp", _)) | None => return ServerTrust::Unencrypted,
         Some(_) => return ServerTrust::Unsupported,
+    }
+    let host = certificate_host(url);
+    // The host as the TLS handshake names it, which is what a trusted certificate is kept under.
+    // A host the handshake can't name can't connect at all.
+    let Ok(server_name) = ServerName::try_from(host) else {
+        return ServerTrust::Unsupported;
     };
-    // The same host the TLS handshake names, which is what a trusted certificate is kept under.
-    let host = address
-        .split_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(address);
-    match trusted_certificates.trusted_certificate_for_server(host) {
+    match trusted_certificates.trusted_certificate_for_server(server_name.to_str().as_ref()) {
         Some(trusted) => ServerTrust::TrustedOnFirstUse {
             fingerprint: trusted.certificate.sha256_fingerprint(),
             trusted_since: trusted.added_at,
@@ -61,6 +70,18 @@ mod test {
     }
 
     #[test]
+    fn a_certificate_is_kept_under_the_urls_host() {
+        for (url, host) in [
+            ("ssl://electrum.example:50002", "electrum.example"),
+            ("tcp://electrum.example:50001", "electrum.example"),
+            ("electrum.example:50002", "electrum.example"),
+            ("electrum.example", "electrum.example"),
+        ] {
+            assert_eq!(certificate_host(url), host, "{url}");
+        }
+    }
+
+    #[test]
     fn tcp_and_bare_urls_are_unencrypted() {
         let (store, _) = store_trusting("electrum.example");
         for url in [
@@ -73,11 +94,14 @@ mod test {
     }
 
     #[test]
-    fn a_scheme_the_client_refuses_is_unsupported() {
+    fn a_scheme_or_host_the_client_refuses_is_unsupported() {
         let (store, _) = store_trusting("electrum.example");
         for url in [
             "https://electrum.example:443",
             "SSL://electrum.example:50002",
+            "ssl://",
+            "ssl://:50002",
+            "ssl://[::1]:50002",
         ] {
             assert_eq!(server_trust(url, &store), ServerTrust::Unsupported, "{url}");
         }

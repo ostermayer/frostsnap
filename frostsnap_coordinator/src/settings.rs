@@ -163,16 +163,32 @@ fn valid_authority(authority: &str) -> bool {
     host_is_valid && port_is_valid
 }
 
-/// Dot-separated labels of ASCII letters, digits and inner hyphens, which an IPv4 address also
-/// is.
+/// Dot-separated labels of ASCII letters, digits and inner hyphens. A browser reads a host whose
+/// last label is a number as an IPv4 address, in octal or hex too, so such a host must be an
+/// address in its plain form, four numbers from 0 to 255 without leading zeros. Otherwise
+/// `192.168.1.010` would open 192.168.1.8.
 fn valid_host_name(host: &str) -> bool {
-    !host.is_empty()
-        && host.split('.').all(|label| {
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid_labels = !host.is_empty()
+        && labels.iter().all(|label| {
             !label.is_empty()
                 && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    let last = labels.last().copied().unwrap_or_default();
+    let looks_numeric =
+        last.chars().all(|c| c.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x");
+    valid_labels && (!looks_numeric || plain_ipv4(&labels))
+}
+
+fn plain_ipv4(labels: &[&str]) -> bool {
+    labels.len() == 4
+        && labels.iter().all(|label| {
+            label.chars().all(|c| c.is_ascii_digit())
+                && (label == &"0" || !label.starts_with('0'))
+                && label.parse::<u8>().is_ok()
         })
 }
 
@@ -741,6 +757,13 @@ mod test {
             "https://ex.example/\u{202e}tx",
             "https://ex.ample-/",
             "https://bücher.example",
+            "http://192.168.1.010",
+            "http://0127.0.0.1",
+            "http://0x7f000001",
+            "http://127.1",
+            "http://256.1.1.1",
+            "http://1.2.3.4.5",
+            "http://example.123",
         ] {
             assert!(BlockExplorer::custom(bad).is_err(), "{bad:?} passed");
         }
@@ -749,6 +772,8 @@ mod test {
             ("HTTP://Umbrel.local:3006/", "http://Umbrel.local:3006"),
             ("https://[::1]:3006/btc", "https://[::1]:3006/btc"),
             ("http://192.168.1.20:3006", "http://192.168.1.20:3006"),
+            ("http://10.0.0.1", "http://10.0.0.1"),
+            ("http://0x.example", "http://0x.example"),
             (
                 "https://ex.example/my%20explorer/",
                 "https://ex.example/my%20explorer",
