@@ -31,7 +31,11 @@ final class SendTask extends WalletTask {
   /// null.
   final List<OutPoint>? coins;
 
-  const SendTask({this.coins});
+  /// Whether the payments open as a table, one line each, as Send to Many
+  /// opens them.
+  final bool table;
+
+  const SendTask({this.coins, this.table = false});
 }
 
 /// Which view each wallet is on, so switching wallets and back returns to

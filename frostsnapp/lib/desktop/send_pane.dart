@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/send_checks.dart';
 import 'package:frostsnap/desktop/send_pane_parts.dart';
-import 'package:frostsnap/desktop/send_payment.dart';
+import 'package:frostsnap/desktop/send_payments_editor.dart';
 import 'package:frostsnap/desktop/send_recipient.dart';
 import 'package:frostsnap/desktop/task_pane.dart';
 import 'package:frostsnap/desktop/wallet_views.dart';
@@ -25,13 +25,15 @@ Future<void> openSendPane(
   BuildContext context,
   WalletContext walletCtx, {
   List<OutPoint>? coins,
+  bool table = false,
 }) {
   final views = HomeContext.of(context)!.walletViews;
   return showPickOutgoingTxDialog(
     context,
     walletCtx,
     coins: coins,
-    startNewSend: () => views.open(walletCtx.keyId, SendTask(coins: coins)),
+    startNewSend: () =>
+        views.open(walletCtx.keyId, SendTask(coins: coins, table: table)),
   );
 }
 
@@ -116,8 +118,13 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
     if (mounted) setState(() {});
   }
 
+  /// Whether the form changed since the plan was made. Planning waits for
+  /// the next build, so a table of payments added at once plans once rather
+  /// than once for each payment.
+  var _planStale = false;
+
   void _changed() {
-    if (mounted) setState(_replan);
+    if (mounted) setState(() => _planStale = true);
   }
 
   void _replan() {
@@ -228,6 +235,10 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
 
   @override
   Widget build(BuildContext context) {
+    if (_planStale) {
+      _planStale = false;
+      _replan();
+    }
     final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
     final blocked = checks.blocked(plan, planError);
     return TaskPane(
@@ -248,29 +259,13 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 16,
         children: [
-          for (final draft in payments.all)
-            PaymentCard(
-              key: ObjectKey(draft),
-              state: state,
-              draft: draft,
-              payments: payments.length,
-              maxInputs: selection.maxSignableInputs(),
-              coinsGone: _coinsGone,
-              ownedLabel: _ownedLabel(draft),
-              // The first payment's address has focus as the pane opens.
-              autofocus: draft.index == 0,
-              onToggleSendMax: () => payments.toggleSendMax(draft),
-              onRemove: payments.length == 1
-                  ? null
-                  : () => payments.remove(draft),
-            ),
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: TextButton.icon(
-              onPressed: _addPayment,
-              icon: const Icon(Icons.add_rounded),
-              label: const Text('Add payment'),
-            ),
+          PaymentsEditor(
+            state: state,
+            payments: payments,
+            maxInputs: selection.maxSignableInputs(),
+            coinsGone: _coinsGone,
+            ownedLabel: _ownedLabel,
+            table: widget.task.table,
           ),
           SpendingCard(
             state: state,
@@ -287,15 +282,6 @@ class _DesktopSendPaneState extends State<DesktopSendPane> {
         ],
       ),
     );
-  }
-
-  /// Add a payment, with focus in its address field once the field is
-  /// there.
-  void _addPayment() {
-    final draft = payments.add();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) draft.addressFocus.requestFocus();
-    });
   }
 
   Future<void> _pickCoins() async {

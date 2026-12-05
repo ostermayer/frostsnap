@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart'
     show Address, BitcoinNetwork, OutPoint;
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/payments_table.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
@@ -329,6 +331,36 @@ class FakeSendForm implements BuildTxState {
       places: [for (final place in places) place < 0 ? fixed.length : place],
       inputs: inputs,
     );
+  }
+
+  /// What reading a table gives, and each table read with its unit and the
+  /// payments the form said it keeps.
+  PaymentsTable tableRead = const PaymentsTable(payments: [], problems: []);
+  final tablesRead = <(String, AmountDenomination)>[];
+  final keptCounts = <int>[];
+
+  @override
+  PaymentsTable readPaymentsTable({
+    required List<int> table,
+    required AmountDenomination unit,
+    required int kept,
+  }) {
+    tablesRead.add((utf8.decode(table), unit));
+    keptCounts.add(kept);
+    return tableRead;
+  }
+
+  @override
+  void setSendMax({required int recipient}) {
+    for (final row in rows) {
+      if (row.sendMax) {
+        row
+          ..sendMax = false
+          ..typed = null;
+      }
+    }
+    _row(recipient).sendMax = true;
+    _announce();
   }
 
   @override

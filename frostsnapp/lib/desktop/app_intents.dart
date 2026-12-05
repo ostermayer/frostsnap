@@ -45,8 +45,16 @@ class ImportLabelsIntent extends Intent {
   const ImportLabelsIntent();
 }
 
+class SendToManyIntent extends Intent {
+  const SendToManyIntent();
+}
+
 /// Commands the menu bar offers without a key of their own.
-const menuOnlyIntents = <Intent>[ExportLabelsIntent(), ImportLabelsIntent()];
+const menuOnlyIntents = <Intent>[
+  ExportLabelsIntent(),
+  ImportLabelsIntent(),
+  SendToManyIntent(),
+];
 
 /// Every app command and the key that runs it. The keyboard and the menu bar
 /// both read this, so a key is defined once.

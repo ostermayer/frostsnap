@@ -46,6 +46,7 @@ List<AppMenu> appMenus(
   ]),
   const AppMenu('Wallet', [
     AppMenuItem('Send…', SendIntent()),
+    AppMenuItem('Send to Many…', SendToManyIntent()),
     AppMenuItem('Receive…', ReceiveIntent()),
   ]),
 ];

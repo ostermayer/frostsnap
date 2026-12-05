@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/label_field.dart';
+import 'package:frostsnap/src/rust/api/payments_table.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
@@ -64,6 +65,30 @@ class RecipientDraft extends ChangeNotifier {
       address.text.trim().isNotEmpty && _addressError == null;
 
   bool get hasLabel => hasVisibleText(label.text);
+
+  /// Whether the user has put nothing into this payment yet. Amount text that doesn't parse
+  /// is still something the user typed.
+  bool get isBlank =>
+      address.text.trim().isEmpty &&
+      (amount.textEditingController as TextEditingController).text
+          .trim()
+          .isEmpty &&
+      label.text.trim().isEmpty &&
+      !state.isSendMax(recipient: index);
+
+  /// Fill the payment in from a line of a table the wallet checked.
+  void fill({
+    required String address,
+    required int sats,
+    required String label,
+  }) {
+    this.address.text = address;
+    _addressChecked = true;
+    amount.amount = sats;
+    // The field passes an amount on only when its text changes.
+    state.setAmount(recipient: index, amount: sats);
+    this.label.text = label;
+  }
 
   /// Whether the amount field shows the amount the form pays. After text that doesn't parse,
   /// the field keeps the last amount that did, so the form would pay an amount the field no
@@ -136,6 +161,35 @@ class PaymentDrafts extends ChangeNotifier {
 
   List<RecipientDraft> get all => List.unmodifiable(_drafts);
   int get length => _drafts.length;
+
+  /// Whether one more payment fits in a send.
+  bool get canAdd => _drafts.length < maxPayments();
+
+  /// How many payments stay when a table's payments take the place of the
+  /// blank ones. The wallet counts them against the most a send makes.
+  int get kept => _drafts.where((draft) => !draft.isBlank).length;
+
+  /// Add the payments a table holds, in place of payments left blank, so
+  /// importing into a new send leaves no empty payment behind. Every one
+  /// shows its amount in `unit`, the unit the table was read in.
+  void addFromTable(List<TablePayment> table, {required AmountUnit unit}) {
+    for (final blank in _drafts.where((d) => d.isBlank).toList()) {
+      if (_drafts.length > 1) remove(blank);
+    }
+    for (final payment in table) {
+      final reuse = _drafts.length == 1 && _drafts.single.isBlank;
+      // The wallet checked the count. This only keeps the form whole if
+      // that ever slips.
+      if (!reuse && !canAdd) return;
+      final draft = reuse ? _drafts.single : add();
+      draft.amount.unit = unit;
+      draft.fill(
+        address: payment.address,
+        sats: payment.amount,
+        label: payment.label,
+      );
+    }
+  }
 
   /// Add an empty payment at the end.
   RecipientDraft add() {

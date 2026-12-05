@@ -69,12 +69,17 @@ class LabelField extends StatelessWidget {
   /// own.
   final String? hint;
 
+  /// One line high and titled by its column, as in a table of payments, rather than by a title
+  /// of its own.
+  final bool dense;
+
   const LabelField({
     super.key,
     required this.controller,
     this.onChanged,
     this.autofocus = false,
     this.hint,
+    this.dense = false,
   });
 
   @override
@@ -96,8 +101,9 @@ class LabelField extends StatelessWidget {
       textCapitalization: TextCapitalization.sentences,
       inputFormatters: [_oneLine, _withinLimit],
       decoration: InputDecoration(
-        labelText: 'Label',
-        hintText: hint,
+        labelText: dense ? null : 'Label',
+        hintText: hint ?? (dense ? 'Label' : null),
+        isDense: dense,
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(8.0)),
       ),
     );

@@ -18,6 +18,7 @@ class AppCommands {
   final VoidCallback? toggleHideBalance;
   final VoidCallback? exportLabels;
   final VoidCallback? importLabels;
+  final VoidCallback? sendToMany;
 
   /// Whether the balance is hidden now, which names the toggle in the menu.
   final bool balanceHidden;
@@ -34,6 +35,7 @@ class AppCommands {
     this.toggleHideBalance,
     this.exportLabels,
     this.importLabels,
+    this.sendToMany,
     this.balanceHidden = false,
   });
 
@@ -49,6 +51,7 @@ class AppCommands {
     ToggleHideBalanceIntent() => toggleHideBalance,
     ExportLabelsIntent() => exportLabels,
     ImportLabelsIntent() => importLabels,
+    SendToManyIntent() => sendToMany,
     _ => null,
   };
 }

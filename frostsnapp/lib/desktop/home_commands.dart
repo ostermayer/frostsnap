@@ -55,6 +55,9 @@ AppCommands homeCommands(
     send: walletCtx == null || sending
         ? null
         : () => openSendPane(context, walletCtx),
+    sendToMany: walletCtx == null || sending
+        ? null
+        : () => openSendPane(context, walletCtx, table: true),
     receive: walletCtx == null ? null : () => showReceive(context, walletCtx),
     exportLabels: walletCtx == null
         ? null
