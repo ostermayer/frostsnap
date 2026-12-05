@@ -233,8 +233,9 @@ impl FfiCoordinator {
 
                 // NOTE: Never hold locks on anything over poll_ports because poll ports makes
                 // blocking calls up to flutter. If flutter is blocked on something else we'll
-                // be deadlocked.
-                let device_changes = usb_manager.poll_ports();
+                // be deadlocked. Boot changes are published below under `ui_stack` so a save
+                // queued in the gap before that lock can't reach a newly booted device.
+                let device_changes = usb_manager.poll_ports_without_publishing_boots();
                 let mut coordinator = coordinator_loop.lock().unwrap();
                 let mut coordinator_outbox = VecDeque::default();
                 let mut messages_from_devices = vec![];
@@ -246,6 +247,7 @@ impl FfiCoordinator {
                 {
                     let mut device_list = device_list.lock().unwrap();
                     for change in device_changes {
+                        usb_manager.apply_boot_change(&change);
                         device_list.consume_manager_event(change.clone());
                         match change {
                             DeviceChange::Connected {

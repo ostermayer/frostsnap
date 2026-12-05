@@ -16,11 +16,9 @@ use frostsnap_comms::{
 use frostsnap_comms::{CoordinatorSendMessage, MAGIC_BYTES_PERIOD};
 use frostsnap_core::message::DeviceToCoordinatorMessage;
 use frostsnap_core::{DeviceId, Gist};
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{event, span, Level};
 
@@ -49,17 +47,30 @@ pub struct UsbSerialManager {
     /// Device labels
     device_names: HashMap<DeviceId, String>,
     /// Messages to devices waiting to be sent, in the batches they were queued in
-    port_outbox: std::sync::mpsc::Receiver<Vec<CoordinatorSendMessage>>,
+    port_outbox: std::sync::mpsc::Receiver<OutboxBatch>,
     /// sometimes we need to put things in the outbox internally
-    outbox_sender: std::sync::mpsc::Sender<Vec<CoordinatorSendMessage>>,
+    outbox_sender: std::sync::mpsc::Sender<OutboxBatch>,
+    /// Next boot generation assigned to an announcing device. The counter only grows, so a queued
+    /// message never matches a later boot of the same device.
+    next_boot: u64,
+    /// Each device's boot generation as known to senders.
+    visible_boots: Arc<Mutex<HashMap<DeviceId, u64>>>,
+    /// Boot updates collected during a poll that haven't been published to `visible_boots` yet.
+    pending_boot_events: VecDeque<(DeviceId, Option<u64>)>,
     /// The firmware binary provided to devices who are doing an upgrade
     firmware_bin: Option<ValidatedFirmwareBin>,
     usb_enabled: Arc<AtomicBool>,
 }
 
+struct OutboxBatch {
+    messages: Vec<CoordinatorSendMessage>,
+    known_boots: HashMap<DeviceId, u64>,
+}
+
 pub struct DevicePort {
     port: String,
     firmware_digest: Sha256Digest,
+    boot: u64,
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -92,6 +103,9 @@ impl UsbSerialManager {
             device_names: Default::default(),
             port_outbox: receiver,
             outbox_sender: sender,
+            next_boot: 1,
+            visible_boots: Default::default(),
+            pending_boot_events: Default::default(),
             firmware_bin: None,
             usb_enabled: Arc::new(AtomicBool::new(true)),
         }
@@ -106,6 +120,18 @@ impl UsbSerialManager {
         UsbSender {
             sender: self.outbox_sender.clone(),
             usb_enabled: self.usb_enabled.clone(),
+            visible_boots: self.visible_boots.clone(),
+        }
+    }
+
+    fn drop_queued_messages_for(&mut self, device_id: DeviceId) {
+        for (port_name, port) in &mut self.ready {
+            let still_on_port = self
+                .reverse_device_ports
+                .get(port_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            port.drop_queued_messages_for(device_id, still_on_port);
         }
     }
 
@@ -121,6 +147,7 @@ impl UsbSerialManager {
             for device_id in device_ids {
                 if self.device_ports.remove(&device_id).is_some() {
                     changes.push(DeviceChange::Disconnected { id: device_id });
+                    self.pending_boot_events.push_back((device_id, None));
                 }
                 self.registered_devices.remove(&device_id);
                 event!(
@@ -146,6 +173,16 @@ impl UsbSerialManager {
     }
 
     pub fn poll_ports(&mut self) -> Vec<DeviceChange> {
+        let changes = self.poll_ports_without_publishing_boots();
+        self.publish_boots();
+        changes
+    }
+
+    /// Polls every port without updating the boot generations that senders see. Call
+    /// [`Self::apply_boot_change`] for each returned change under the same lock that delivers
+    /// disconnects to the UI protocols, so a message queued before that lock can't reach a
+    /// device's later boot.
+    pub fn poll_ports_without_publishing_boots(&mut self) -> Vec<DeviceChange> {
         let span = span!(Level::DEBUG, "poll_ports");
         let _enter = span.enter();
         let mut device_changes = vec![];
@@ -354,6 +391,7 @@ impl UsbSerialManager {
                                 DeviceSendBody::NeedName => device_changes
                                     .push(DeviceChange::NeedsName { id: message.from }),
                                 DeviceSendBody::DisconnectDownstream => {
+                                    let mut disconnected = vec![];
                                     if let Some(device_list) =
                                         self.reverse_device_ports.get_mut(&port_name)
                                     {
@@ -370,8 +408,14 @@ impl UsbSerialManager {
                                                 device_changes.push(DeviceChange::Disconnected {
                                                     id: device_id,
                                                 });
+                                                self.pending_boot_events
+                                                    .push_back((device_id, None));
+                                                disconnected.push(device_id);
                                             }
                                         }
+                                    }
+                                    for device_id in disconnected {
+                                        self.drop_queued_messages_for(device_id);
                                     }
                                 }
                                 DeviceSendBody::SetName { name } => {
@@ -463,74 +507,83 @@ impl UsbSerialManager {
         }
 
         // Each batch goes onto the port queues whole, so nothing another sender queued lands
-        // between its messages.
-        for mut send in self.port_outbox.try_iter().flatten() {
-            let mut ports_to_send_on = HashSet::new();
-            let wire_destinations = match &mut send.target_destinations {
-                Destination::All => {
-                    ports_to_send_on.extend(
-                        self.device_ports
-                            .values()
-                            .map(|device_port| &device_port.port)
-                            .cloned(),
-                    );
-                    Destination::All
-                }
-                Destination::Particular(devices) => {
-                    // You might be wondering why we bother to narrow down the wire destinations to
-                    // those devices that are actually available. There is no good reason for this
-                    // atm but it used to be necessary and it's nice to have only the devices that
-                    // were actually visible to the coordinator on a particular port receive
-                    // messages for sanity.
-                    let mut destinations_available_now = BTreeSet::default();
-                    devices.retain(|destination| match self.device_ports.get(destination) {
-                        Some(device_port) => {
-                            ports_to_send_on.insert(device_port.port.clone());
-                            destinations_available_now.insert(*destination);
-                            false
+        // between its messages. Each message is only routed to devices still on the boot known
+        // when the batch was queued, so a queued message never reaches a later boot.
+        for batch in self.port_outbox.try_iter() {
+            let OutboxBatch {
+                messages,
+                known_boots,
+            } = batch;
+            for mut send in messages {
+                match &mut send.target_destinations {
+                    Destination::All => {
+                        let mut ports_to_send: HashMap<String, Vec<DeviceId>> = HashMap::new();
+                        for (&device_id, device_port) in &self.device_ports {
+                            if known_boots.get(&device_id) == Some(&device_port.boot) {
+                                ports_to_send
+                                    .entry(device_port.port.clone())
+                                    .or_default()
+                                    .push(device_id);
+                            }
                         }
-                        None => true,
-                    });
-
-                    if !devices.is_empty() {
-                        event!(
-                            Level::DEBUG,
-                            kind = send.gist(),
-                            "message not sent to all intended recipients"
-                        );
+                        for (port_name, eligible) in ports_to_send {
+                            let all_on_port_eligible = self
+                                .reverse_device_ports
+                                .get(&port_name)
+                                .is_some_and(|on_port| on_port.len() == eligible.len());
+                            let mut message = send.clone();
+                            message.target_destinations = if all_on_port_eligible {
+                                Destination::All
+                            } else {
+                                Destination::Particular(eligible.into_iter().collect())
+                            };
+                            let dest_span = tracing::span!(
+                                Level::DEBUG,
+                                "",
+                                destinations = message.target_destinations.gist()
+                            );
+                            let _dest_enter = dest_span.enter();
+                            queue_on_port(&mut self.ready, &port_name, message);
+                        }
                     }
+                    Destination::Particular(devices) => {
+                        let mut ports_to_send_on = HashSet::new();
+                        let mut destinations_available_now = BTreeSet::default();
+                        devices.retain(|destination| match self.device_ports.get(destination) {
+                            Some(device_port)
+                                if known_boots.get(destination) == Some(&device_port.boot) =>
+                            {
+                                ports_to_send_on.insert(device_port.port.clone());
+                                destinations_available_now.insert(*destination);
+                                false
+                            }
+                            _ => true,
+                        });
 
-                    Destination::Particular(destinations_available_now)
+                        if !devices.is_empty() {
+                            event!(
+                                Level::DEBUG,
+                                kind = send.gist(),
+                                "message not sent to all intended recipients"
+                            );
+                        }
+
+                        if !destinations_available_now.is_empty() {
+                            let mut message = send.clone();
+                            message.target_destinations =
+                                Destination::Particular(destinations_available_now);
+                            let dest_span = tracing::span!(
+                                Level::DEBUG,
+                                "",
+                                destinations = message.target_destinations.gist()
+                            );
+                            let _dest_enter = dest_span.enter();
+                            for port_name in ports_to_send_on {
+                                queue_on_port(&mut self.ready, &port_name, message.clone());
+                            }
+                        }
+                    }
                 }
-            };
-
-            let mut message = send.clone();
-            message.target_destinations = wire_destinations;
-            let dest_span = tracing::span!(
-                Level::DEBUG,
-                "",
-                destinations = message.target_destinations.gist()
-            );
-            let _dest_enter = dest_span.enter();
-
-            let gist = message.gist();
-
-            for port_name in ports_to_send_on {
-                let span =
-                    tracing::span!(Level::INFO, "send on port", port = port_name, gist = gist);
-                let _enter = span.enter();
-                let port = match self.ready.get_mut(&port_name) {
-                    Some(port) => port,
-                    None => {
-                        event!(
-                            Level::DEBUG,
-                            "not sending message because port was disconnected"
-                        );
-                        continue;
-                    }
-                };
-                event!(Level::DEBUG, message = message.gist(), "queueing message");
-                port.queue_send(message.clone().into());
             }
         }
 
@@ -555,6 +608,42 @@ impl UsbSerialManager {
         device_changes
     }
 
+    pub fn apply_boot_change(&mut self, change: &DeviceChange) {
+        if matches!(
+            change,
+            DeviceChange::Connected { .. } | DeviceChange::Disconnected { .. }
+        ) {
+            if let Some((id, boot)) = self.pending_boot_events.pop_front() {
+                let mut visible = self.visible_boots.lock().unwrap();
+                match boot {
+                    Some(boot) => {
+                        visible.insert(id, boot);
+                    }
+                    None => {
+                        visible.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn publish_boots(&mut self) {
+        if self.pending_boot_events.is_empty() {
+            return;
+        }
+        let mut visible = self.visible_boots.lock().unwrap();
+        for (id, boot) in self.pending_boot_events.drain(..) {
+            match boot {
+                Some(boot) => {
+                    visible.insert(id, boot);
+                }
+                None => {
+                    visible.remove(&id);
+                }
+            }
+        }
+    }
+
     fn handle_announce(
         &mut self,
         port_name: &str,
@@ -562,6 +651,8 @@ impl UsbSerialManager {
         firmware_digest: Sha256Digest,
         device_changes: &mut Vec<DeviceChange>,
     ) {
+        let boot = self.next_boot;
+        self.next_boot += 1;
         // A device announces once per handshake, so this is a new connection even under a known
         // id: whatever the old connection proved, this one has to prove again.
         if let Some(old_port) = self.device_ports.insert(
@@ -569,6 +660,7 @@ impl UsbSerialManager {
             DevicePort {
                 port: port_name.to_string(),
                 firmware_digest,
+                boot,
             },
         ) {
             self.reverse_device_ports
@@ -577,19 +669,25 @@ impl UsbSerialManager {
                 .retain(|device_id| *device_id != from);
             self.registered_devices.remove(&from);
             device_changes.push(DeviceChange::Disconnected { id: from });
+            self.pending_boot_events.push_back((from, None));
         }
+        // Scrub any message already on a port's send queue for `from` before queueing AnnounceAck
+        // or listing `from` on `port_name`, so nothing queued for an earlier boot reaches the new
+        // boot.
+        self.drop_queued_messages_for(from);
+
         device_changes.push(DeviceChange::Connected {
             id: from,
             firmware_digest,
             latest_firmware_digest: self.firmware_bin.map(|firmware_bin| firmware_bin.digest()),
         });
+        self.pending_boot_events.push_back((from, Some(boot)));
 
-        self.outbox_sender
-            .send(vec![CoordinatorSendMessage::to(
-                from,
-                CoordinatorSendBody::AnnounceAck,
-            )])
-            .unwrap();
+        if let Some(port) = self.ready.get_mut(port_name) {
+            port.queue_send(
+                CoordinatorSendMessage::to(from, CoordinatorSendBody::AnnounceAck).into(),
+            );
+        }
 
         self.reverse_device_ports
             .entry(port_name.to_string())
@@ -720,10 +818,33 @@ impl UsbSerialManager {
     }
 }
 
+fn queue_on_port(
+    ready: &mut HashMap<String, FramedSerialPort>,
+    port_name: &str,
+    message: CoordinatorSendMessage,
+) {
+    let gist = message.gist();
+    let span = tracing::span!(Level::INFO, "send on port", port = port_name, gist = gist);
+    let _enter = span.enter();
+    let port = match ready.get_mut(port_name) {
+        Some(port) => port,
+        None => {
+            event!(
+                Level::DEBUG,
+                "not sending message because port was disconnected"
+            );
+            return;
+        }
+    };
+    event!(Level::DEBUG, message = message.gist(), "queueing message");
+    port.queue_send(message.into());
+}
+
 #[derive(Clone)]
 pub struct UsbSender {
-    sender: std::sync::mpsc::Sender<Vec<CoordinatorSendMessage>>,
+    sender: std::sync::mpsc::Sender<OutboxBatch>,
     usb_enabled: Arc<AtomicBool>,
+    visible_boots: Arc<Mutex<HashMap<DeviceId, u64>>>,
 }
 
 impl UsbSender {
@@ -765,7 +886,13 @@ impl UsbSender {
     /// landing between them would leave it without the name.
     pub fn send_batch(&self, messages: Vec<CoordinatorSendMessage>) {
         if !messages.is_empty() {
-            self.sender.send(messages).expect("receiver exists");
+            let known_boots = self.visible_boots.lock().unwrap().clone();
+            self.sender
+                .send(OutboxBatch {
+                    messages,
+                    known_boots,
+                })
+                .expect("receiver exists");
         }
     }
 
@@ -922,6 +1049,7 @@ mod test {
             .try_iter()
             .map(|batch| {
                 batch
+                    .messages
                     .into_iter()
                     .map(|message| match message.message_body {
                         CoordinatorSendBody::Naming(frostsnap_comms::NameCommand::Preview(

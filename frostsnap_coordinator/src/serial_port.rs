@@ -1,8 +1,10 @@
 use frostsnap_comms::{
-    DeviceSupportedFeatures, Direction, Downstream, MagicBytes, ReceiveSerial, BINCODE_CONFIG,
+    Destination, DeviceSupportedFeatures, Direction, Downstream, MagicBytes, ReceiveSerial,
+    BINCODE_CONFIG,
 };
+use frostsnap_core::DeviceId;
 pub use serialport;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::marker::PhantomData;
 use tracing::{event, Level};
@@ -199,6 +201,37 @@ impl<D: Direction> FramedSerialPort<D> {
         }
 
         Ok(())
+    }
+}
+
+impl FramedSerialPort<Downstream> {
+    /// Removes `device_id` from every message still waiting on this port's send queue, dropping
+    /// any message that has no remaining recipients. A broadcast message is narrowed to
+    /// `still_on_port` so it cannot reach a later boot of `device_id` on this port.
+    pub fn drop_queued_messages_for(&mut self, device_id: DeviceId, still_on_port: &[DeviceId]) {
+        let mut kept = VecDeque::with_capacity(self.send_queue.len());
+        for mut message in self.send_queue.drain(..) {
+            match &mut message.target_destinations {
+                Destination::Particular(devices) => {
+                    devices.remove(&device_id);
+                    if !devices.is_empty() {
+                        kept.push_back(message);
+                    }
+                }
+                Destination::All => {
+                    let remaining: BTreeSet<DeviceId> = still_on_port
+                        .iter()
+                        .copied()
+                        .filter(|id| *id != device_id)
+                        .collect();
+                    if !remaining.is_empty() {
+                        message.target_destinations = Destination::Particular(remaining);
+                        kept.push_back(message);
+                    }
+                }
+            }
+        }
+        self.send_queue = kept;
     }
 }
 
