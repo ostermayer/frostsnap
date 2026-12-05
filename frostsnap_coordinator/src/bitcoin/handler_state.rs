@@ -72,6 +72,35 @@ fn connection_error_message(err: &TofuError) -> String {
     }
 }
 
+/// Connect to `url` once and check that it serves the chain starting at `genesis_hash`, the
+/// way the handler connects, then drop the connection. Nothing is saved: a certificate nobody
+/// trusted yet comes back for the user to decide on.
+pub(super) async fn probe(
+    genesis_hash: BlockHash,
+    url: &str,
+    trusted_certificates: &TrustedCertificates,
+) -> ConnectionResult {
+    match Conn::new(
+        genesis_hash,
+        url,
+        HandlerState::CONNECT_TIMEOUT,
+        trusted_certificates,
+    )
+    .await
+    {
+        Ok(_conn) => ConnectionResult::Success,
+        Err(TofuError::NotTrusted(cert)) => {
+            tracing::info!("Certificate not trusted for {}: {}", url, cert.fingerprint);
+            ConnectionResult::CertificatePromptNeeded(*cert)
+        }
+        Err(err @ TofuError::Other(_)) => {
+            let err = connection_error_message(&err);
+            tracing::error!("Failed to connect to {}: {}", url, err);
+            ConnectionResult::Failed(err)
+        }
+    }
+}
+
 /// State needed for message handling and connection attempts.
 pub(super) struct HandlerState {
     pub genesis_hash: BlockHash,
@@ -181,7 +210,7 @@ impl HandlerState {
                 self.genesis_hash,
                 &url,
                 Self::CONNECT_TIMEOUT,
-                &mut self.trusted_certificates,
+                &self.trusted_certificates,
             )
             .await
             {
@@ -232,31 +261,9 @@ impl HandlerState {
                 // Probe-only: validate the candidate server here, but the api owns the
                 // config — on success it persists and writes the watch, which triggers a
                 // reconnect via the config-change path. So nothing to reconnect here.
-                match Conn::new(
-                    self.genesis_hash,
-                    &request.url,
-                    Self::CONNECT_TIMEOUT,
-                    &mut self.trusted_certificates,
-                )
-                .await
-                {
-                    Ok(_conn) => {
-                        let _ = response.send(Ok(ConnectionResult::Success));
-                    }
-                    Err(TofuError::NotTrusted(cert)) => {
-                        tracing::info!(
-                            "Certificate not trusted for {}: {}",
-                            request.url,
-                            cert.fingerprint
-                        );
-                        let _ = response.send(Ok(ConnectionResult::CertificatePromptNeeded(*cert)));
-                    }
-                    Err(err @ TofuError::Other(_)) => {
-                        let err = connection_error_message(&err);
-                        tracing::error!("Failed to connect to {}: {}", request.url, err);
-                        let _ = response.send(Ok(ConnectionResult::Failed(err)));
-                    }
-                }
+                let result =
+                    probe(self.genesis_hash, &request.url, &self.trusted_certificates).await;
+                let _ = response.send(Ok(result));
                 false
             }
             Message::SetStatusSink(new_sink) => {
@@ -322,7 +329,7 @@ impl HandlerState {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::bitcoin::chain_sync::ElectrumConfig;
+    use crate::bitcoin::chain_sync::{test_electrum_server, ElectrumConfig};
     use crate::bitcoin::tofu::verifier::UntrustedCertificate;
     use bdk_chain::bitcoin::{consensus, constants::genesis_block, params::Params, Network};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -445,6 +452,61 @@ pub(super) mod tests {
             }
         });
         format!("tcp://{addr}")
+    }
+
+    /// [`spawn_fake_signet_server`] on a thread of its own, for a test that blocks on a runtime
+    /// of its own and so can't host the server.
+    fn fake_signet_server_on_its_own_thread() -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tx.send(spawn_fake_signet_server().await).unwrap();
+                std::future::pending::<()>().await;
+            });
+        });
+        rx.recv().unwrap()
+    }
+
+    fn signet_certs() -> TrustedCertificates {
+        TrustedCertificates::new_for_test(Network::Signet)
+    }
+
+    #[test]
+    fn testing_a_server_on_its_network_succeeds() {
+        let url = fake_signet_server_on_its_own_thread();
+        assert!(matches!(
+            test_electrum_server(Network::Signet, &url, &signet_certs()),
+            ConnectionResult::Success
+        ));
+    }
+
+    #[test]
+    fn testing_a_server_on_another_network_fails() {
+        let url = fake_signet_server_on_its_own_thread();
+        match test_electrum_server(Network::Bitcoin, &url, &signet_certs()) {
+            ConnectionResult::Failed(err) => {
+                assert!(err.contains("different network"), "{err}");
+                assert!(err.contains(&url), "names the server: {err}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn testing_a_server_that_refuses_fails() {
+        let url = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(refused_url());
+        assert!(matches!(
+            test_electrum_server(Network::Signet, &url, &signet_certs()),
+            ConnectionResult::Failed(_)
+        ));
     }
 
     fn cfg(enabled: ElectrumEnabled, primary: &str, backup: &str) -> ElectrumConfig {

@@ -350,6 +350,37 @@ pub const fn default_backup_electrum_server(network: bitcoin::Network) -> &'stat
     }
 }
 
+/// Connect to `url` once, the way the client connects, and report whether it serves
+/// `network`. Nothing is saved, and a certificate nobody trusted yet comes back for the user to
+/// decide on.
+///
+/// The test runs apart from the client's connection loop, which reads its messages only between
+/// connection attempts. While the client retries servers that don't answer, which is when a user
+/// most wants to test one, a test sent through the loop would wait behind each attempt.
+pub fn test_electrum_server(
+    network: bitcoin::Network,
+    url: &str,
+    trusted_certificates: &TrustedCertificates,
+) -> ConnectionResult {
+    let genesis_hash =
+        bitcoin::constants::genesis_block(bitcoin::params::Params::new(network)).block_hash();
+    let probe = super::handler_state::probe(genesis_hash, url, trusted_certificates);
+    run_detached(probe)
+        .unwrap_or_else(|err| ConnectionResult::Failed(format!("couldn't start the test: {err}")))
+}
+
+/// Run `future` to the end on a runtime of its own, then leave behind whatever the runtime's
+/// blocking threads still run. A name lookup runs on one of them, and a resolver that hangs would
+/// otherwise hold the caller long after `future` gave up on the lookup.
+fn run_detached<F: std::future::Future>(future: F) -> std::io::Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_background();
+    Ok(output)
+}
+
 pub struct ConnectionHandler {
     client: KeychainClient,
     client_recv: KeychainClientReceiver,
@@ -843,6 +874,21 @@ mod test {
                 assert!(matches!(answer, ConnectionResult::Success), "{answer:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_stuck_blocking_task_doesnt_hold_up_a_detached_run() {
+        let started = std::time::Instant::now();
+        let output = super::run_detached(async {
+            // Stands in for a name lookup that hangs past the probe's timeout.
+            drop(tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3))
+            }));
+            7
+        })
+        .unwrap();
+        assert_eq!(output, 7);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     use super::*;

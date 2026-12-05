@@ -2,12 +2,15 @@ use anyhow::{anyhow, Result};
 use bitcoin::constants::genesis_block;
 use bitcoin::Network as BitcoinNetwork;
 use flutter_rust_bridge::frb;
-use frostsnap_coordinator::bitcoin::chain_sync::{ChainClient, ElectrumConfig, SUPPORTED_NETWORKS};
+use frostsnap_coordinator::bitcoin::chain_sync::{
+    test_electrum_server, ChainClient, ElectrumConfig, SUPPORTED_NETWORKS,
+};
 pub use frostsnap_coordinator::bitcoin::chain_sync::{
     ChainStatus, ChainStatusState, ConnectionResult,
 };
+use frostsnap_coordinator::bitcoin::tofu::trusted_certs::TrustedCertificates;
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
-use frostsnap_coordinator::persist::Persisted;
+use frostsnap_coordinator::persist::{Persist, Persisted};
 use frostsnap_coordinator::settings::Settings as RSettings;
 pub use frostsnap_coordinator::settings::{Appearance, ElectrumEnabled};
 use std::collections::HashMap;
@@ -344,6 +347,14 @@ impl Settings {
         Ok(())
     }
 
+    /// A handle that tests servers and reads their certificate trust without holding Settings.
+    #[frb(sync)]
+    pub fn electrum_server_check(&self) -> ElectrumServerCheck {
+        ElectrumServerCheck {
+            db: self.db.clone(),
+        }
+    }
+
     pub fn connect_to(&self, network: BitcoinNetwork, use_backup: bool) -> Result<()> {
         let chain_api = self
             .chain_clients
@@ -409,6 +420,31 @@ impl ElectrumSettings {
             })
             .collect::<Vec<_>>();
         ElectrumSettings { electrum_servers }
+    }
+}
+
+/// Tests Electrum servers. It's a handle of its
+/// own because the bridge holds Settings for as long as a call on Settings runs. A test waits on
+/// the network for seconds, and on Settings it would hold up every other setting meanwhile, the
+/// app's synchronous reads included.
+#[frb(opaque)]
+pub struct ElectrumServerCheck {
+    db: Arc<Mutex<rusqlite::Connection>>,
+}
+
+impl ElectrumServerCheck {
+    /// Connect to `url` once to see whether it serves `network`, without saving it or trusting
+    /// a certificate.
+    pub fn test(&self, network: BitcoinNetwork, url: String) -> Result<ConnectionResult> {
+        let trusted_certificates = self.trusted_certificates(network)?;
+        Ok(test_electrum_server(network, &url, &trusted_certificates))
+    }
+
+    /// The certificates the user trusted on `network`, read fresh, since the connection handler
+    /// keeps its own copy and saves each change as it makes the change.
+    fn trusted_certificates(&self, network: BitcoinNetwork) -> Result<TrustedCertificates> {
+        let mut db = self.db.lock().unwrap();
+        TrustedCertificates::load(&mut db, network)
     }
 }
 

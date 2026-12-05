@@ -12,7 +12,6 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 
 use super::trusted_certs::TrustedCertificates;
 use super::verifier::{TofuCertVerifier, TofuError};
-use crate::persist::Persisted;
 
 /// RFC 8305 Happy Eyeballs: try IPv6 first, start IPv4 after CONNECTION_ATTEMPT_DELAY if needed
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
@@ -105,7 +104,7 @@ impl Conn {
         genesis_hash: BlockHash,
         url: &str,
         timeout: Duration,
-        trusted_certificates: &mut Persisted<TrustedCertificates>,
+        trusted_certificates: &TrustedCertificates,
     ) -> Result<Self, TofuError> {
         let connect_fut = async {
             let (is_ssl, socket_addr) = match url.split_once("://") {
@@ -170,7 +169,7 @@ impl Conn {
 async fn connect_with_tofu(
     socket_addr: &str,
     host: &str,
-    trusted_certificates: &mut Persisted<TrustedCertificates>,
+    trusted_certificates: &TrustedCertificates,
 ) -> Result<TlsStream<TcpStream>, TofuError> {
     // webpki roots only. TOFU certs must never go in here: webpki treats every root as an
     // unconstrained CA regardless of its basicConstraints, so a TOFU'd leaf would let whoever
@@ -311,10 +310,10 @@ mod tests {
         let url = std::env::var("SIGNET_URL")
             .unwrap_or_else(|_| "tcp://signet.musdomworks.com:50001".into());
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
-        let mut certs = Persisted::<TrustedCertificates>::new(&mut db, Network::Signet).unwrap();
+        let certs = Persisted::<TrustedCertificates>::new(&mut db, Network::Signet).unwrap();
         let genesis = genesis_block(Params::new(Network::Signet)).block_hash();
 
-        match Conn::new(genesis, &url, Duration::from_secs(10), &mut certs).await {
+        match Conn::new(genesis, &url, Duration::from_secs(10), &certs).await {
             Ok(_) => println!(
                 "OK: {url} connected, PKI-valid cert (no TOFU prompt), signet genesis matched"
             ),
