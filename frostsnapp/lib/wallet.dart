@@ -243,22 +243,29 @@ class WalletHome extends StatelessWidget {
           ? frame!
           : StreamBuilder<DisplaySettings>(
               stream: settingsCtx.displaySettings,
-              builder: (context, display) => DesktopCommandScope(
-                commands: homeCommands(
-                  context,
-                  walletListController,
-                  balanceHidden:
-                      display.data?.hideBalance ??
-                      settingsCtx.settings.hideBalance(),
-                ),
-                child: PaymentNotifier(
+              builder: (context, display) {
+                Widget content = DesktopOpenTarget(
                   wallets: walletListController,
-                  child: DesktopOpenTarget(
+                  child: frame!,
+                );
+                // Only mount the notifier where the runner can show notifications.
+                if (canNotify) {
+                  content = PaymentNotifier(
                     wallets: walletListController,
-                    child: frame!,
+                    child: content,
+                  );
+                }
+                return DesktopCommandScope(
+                  commands: homeCommands(
+                    context,
+                    walletListController,
+                    balanceHidden:
+                        display.data?.hideBalance ??
+                        settingsCtx.settings.hideBalance(),
                   ),
-                ),
-              ),
+                  child: content,
+                );
+              },
             ),
       child: DesktopFrame(
         statusBar: statusBar,

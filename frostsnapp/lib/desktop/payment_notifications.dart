@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/id_ext.dart';
@@ -64,9 +65,10 @@ PaymentNotification paymentNotification(String walletName, int? amount) => (
 String bitcoinText(int sats) =>
     '${sats ~/ 100000000}.${(sats % 100000000).toString().padLeft(8, '0')}';
 
-/// Tells the system about each payment that arrives in any wallet while the app runs, once
-/// the user turns notifications on. Payments already there when the app starts, or when a
-/// wallet appears, say nothing.
+/// Tells the system about each payment that arrives in any wallet while the
+/// app runs, once the user turns notifications on. Payments already present
+/// when watching starts, and older history synced during a restore, say
+/// nothing.
 class PaymentNotifier extends StatefulWidget {
   final WalletListController wallets;
   final Widget child;
@@ -75,6 +77,10 @@ class PaymentNotifier extends StatefulWidget {
   @visibleForTesting
   static Future<void> Function(PaymentNotification notification) show =
       _showNative;
+
+  /// Current time for per-wallet watch baselines. Tests replace it.
+  @visibleForTesting
+  static DateTime Function() clock = DateTime.now;
 
   const PaymentNotifier({
     super.key,
@@ -105,6 +111,7 @@ Future<bool>? _asking;
 /// Asks the system to let the app show notifications, and says whether it may. A payment
 /// that arrives meanwhile waits for the answer, so it shows once allowed.
 Future<bool> askForNotifications() {
+  if (_asking case final pending?) return pending;
   final asked = requestNotifications().catchError((_) => false);
   _asking = asked;
   unawaited(
@@ -147,8 +154,14 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
   /// Hiding the balance takes back notifications that show amounts.
   StreamSubscription<DisplaySettings>? _display;
 
+  /// Starts and stops watching wallets as notifications turn on or off.
+  StreamSubscription<DesktopNotificationSettings>? _notificationSettings;
+
   /// The txids each wallet has had, by wallet, from its first state on.
   final _seen = <String, Set<String>>{};
+
+  /// When watching began for each wallet, less the slack a block's time can have.
+  final _watchedFrom = <String, int>{};
 
   @override
   void initState() {
@@ -158,6 +171,16 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
       _watch();
       _askIfOn();
     });
+  }
+
+  @override
+  void didUpdateWidget(PaymentNotifier oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.wallets != widget.wallets) {
+      oldWidget.wallets.removeListener(_watch);
+      widget.wallets.addListener(_watch);
+      _watch();
+    }
   }
 
   /// Notifications may be on from before, on a system not asked yet, as after a reinstall.
@@ -170,15 +193,15 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
     }
   }
 
-  /// When the app began watching, less the slack a block's time can have.
-  final _watchedFrom =
-      DateTime.now().subtract(_blockTimeSlack).millisecondsSinceEpoch ~/ 1000;
-
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _display ??= SettingsContext.of(context)?.displaySettings.listen((display) {
+    final settingsCtx = SettingsContext.of(context);
+    _display ??= settingsCtx?.displaySettings.listen((display) {
       if (display.hideBalance) unawaited(clearNotifications());
+    });
+    _notificationSettings ??= settingsCtx?.notificationSettings.listen((_) {
+      _watch();
     });
   }
 
@@ -186,15 +209,30 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
   void dispose() {
     widget.wallets.removeListener(_watch);
     _display?.cancel();
-    for (final watching in _watching.values) {
-      watching.cancel();
-    }
+    _notificationSettings?.cancel();
+    _stopWatching();
     super.dispose();
   }
 
-  /// Follows every wallet in the list, and stops following any that left it.
+  void _stopWatching() {
+    for (final watching in _watching.values) {
+      watching.cancel();
+    }
+    _watching.clear();
+    _seen.clear();
+    _watchedFrom.clear();
+  }
+
+  /// Follows every wallet in the list while notifications are enabled, and
+  /// stops following any wallet that left the list or when notifications turn
+  /// off.
   void _watch() {
     if (!mounted) return;
+    final settings = SettingsContext.of(context)?.settings;
+    if (!(settings?.desktopNotifications() ?? false)) {
+      _stopWatching();
+      return;
+    }
     final superWallets = SuperWalletContext.of(context);
     if (superWallets == null) return;
     final keys = {
@@ -202,16 +240,24 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
         if (item is WalletItemKey) item.frostKey,
     };
     final ids = {for (final key in keys) key.keyId().toHex()};
-    for (final gone
-        in _watching.keys.where((id) => !ids.contains(id)).toList()) {
-      _watching.remove(gone)?.cancel();
-      _seen.remove(gone);
+    final gone = _watching.keys.where((id) => !ids.contains(id)).toList();
+    for (final id in gone) {
+      _watching.remove(id)?.cancel();
+      _seen.remove(id);
+      _watchedFrom.remove(id);
     }
+    // Withdraw notifications that may still name a deleted wallet.
+    if (gone.isNotEmpty) unawaited(clearNotifications());
     for (final key in keys) {
       final id = key.keyId().toHex();
       if (_watching.containsKey(id)) continue;
       final stream = superWallets.txStateStream(key.keyId())?.$2;
       if (stream == null) continue;
+      _watchedFrom[id] =
+          PaymentNotifier.clock()
+              .subtract(_blockTimeSlack)
+              .millisecondsSinceEpoch ~/
+          1000;
       _watching[id] = stream.listen((state) => _onState(id, state));
     }
   }
@@ -224,18 +270,25 @@ class _PaymentNotifierState extends State<PaymentNotifier> {
       _seen[id] = {for (final tx in state.txs) tx.txid};
       return;
     }
-    final payments = newPayments(seen, state, notBefore: _watchedFrom);
-    seen.addAll(settledTxids(state));
-    if (payments.isEmpty) return;
-    // A payment that comes while notifications are off stays quiet, whatever comes later.
+    // A payment that comes while notifications are off stays quiet, whatever
+    // prevouts or confirmations arrive later.
     if (!(SettingsContext.of(context)?.settings.desktopNotifications() ??
         false)) {
+      seen.addAll(state.txs.map((tx) => tx.txid));
       return;
     }
+    final payments = newPayments(seen, state, notBefore: _watchedFrom[id]);
+    seen.addAll(settledTxids(state));
+    if (payments.isEmpty) return;
     final asking = _asking;
     if (asking == null) return _tell(id, payments);
-    // A payment that comes while the system is still asking waits for its answer.
-    unawaited(asking.then((_) => _tell(id, payments)));
+    // A payment that comes while the system is still asking waits for its
+    // answer and stays quiet if permission was denied.
+    unawaited(
+      asking.then((allowed) {
+        if (allowed) _tell(id, payments);
+      }),
+    );
   }
 
   /// Shows each of [payments] to the wallet [id], as the settings are now.
@@ -282,9 +335,17 @@ class _NotificationSettingsState extends State<NotificationSettings> {
   late bool _on = _settings.desktopNotifications();
   late bool _amounts = _settings.notificationAmounts();
 
+  static const _blockedMessage =
+      'The system has notifications off for Frostsnap. Turn them on in its '
+      'notification settings.';
+
   /// Whether the system turned notifications off for the app, as seen when the page opened
   /// or the switch went on.
   bool _blocked = false;
+
+  /// Monotonic counters so superseded async writes skip stale side effects.
+  int _onSeq = 0;
+  int _amountsSeq = 0;
 
   @override
   void initState() {
@@ -295,7 +356,19 @@ class _NotificationSettingsState extends State<NotificationSettings> {
 
   Future<void> _checkPermission() async {
     final allowed = await askForNotifications();
-    if (mounted) setState(() => _blocked = _on && !allowed);
+    if (!mounted) return;
+    final blocked = _on && !allowed;
+    final becameBlocked = blocked && !_blocked;
+    setState(() => _blocked = blocked);
+    if (becameBlocked) {
+      unawaited(
+        SemanticsService.sendAnnouncement(
+          View.of(context),
+          _blockedMessage,
+          Directionality.of(context),
+        ),
+      );
+    }
   }
 
   void _saveFailed() {
@@ -316,16 +389,28 @@ class _NotificationSettingsState extends State<NotificationSettings> {
   }
 
   Future<void> _setOn(bool on) async {
-    setState(() => _on = on);
+    final seq = ++_onSeq;
+    final amountsSeq = on ? null : ++_amountsSeq;
+    setState(() {
+      _on = on;
+      if (!on) _amounts = false;
+    });
     if (!await _inOrder(() => _settings.setDesktopNotifications(value: on))) {
+      if (!mounted || seq != _onSeq) return;
       // Shown as the settings hold it.
-      if (mounted) setState(() => _on = _settings.desktopNotifications());
+      setState(() {
+        _on = _settings.desktopNotifications();
+        if (amountsSeq == _amountsSeq) {
+          _amounts = _settings.notificationAmounts();
+        }
+      });
       _saveFailed();
       return;
     }
+    if (!mounted || seq != _onSeq) return;
     if (!on) {
       unawaited(clearNotifications());
-      if (mounted) setState(() => _blocked = false);
+      setState(() => _blocked = false);
       return;
     }
     // The system asks once, as notifications go on, rather than at the first payment.
@@ -333,14 +418,17 @@ class _NotificationSettingsState extends State<NotificationSettings> {
   }
 
   Future<void> _setAmounts(bool amounts) async {
+    final seq = ++_amountsSeq;
     setState(() => _amounts = amounts);
     if (!await _inOrder(
       () => _settings.setNotificationAmounts(value: amounts),
     )) {
-      if (mounted) setState(() => _amounts = _settings.notificationAmounts());
+      if (!mounted || seq != _amountsSeq) return;
+      setState(() => _amounts = _settings.notificationAmounts());
       _saveFailed();
       return;
     }
+    if (!mounted || seq != _amountsSeq) return;
     // Amounts already on screen go with the choice.
     if (!amounts) unawaited(clearNotifications());
   }
@@ -350,17 +438,18 @@ class _NotificationSettingsState extends State<NotificationSettings> {
     mainAxisSize: MainAxisSize.min,
     children: [
       SwitchListTile(
+        contentPadding: EdgeInsets.zero,
         title: const Text('Notify me of incoming payments'),
-        subtitle: Text(
-          _blocked
-              ? 'The system has notifications off for Frostsnap. Turn them on '
-                    'in its notification settings.'
-              : 'A notification can show on a locked or shared screen.',
-        ),
+        subtitle: _blocked
+            ? Semantics(liveRegion: true, child: const Text(_blockedMessage))
+            : const Text(
+                'A notification can show on a locked or shared screen.',
+              ),
         value: _on,
         onChanged: _setOn,
       ),
       SwitchListTile(
+        contentPadding: EdgeInsets.zero,
         title: const Text('Show amounts in notifications'),
         subtitle: Text(
           _on

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
@@ -24,9 +26,35 @@ class FakeSettings implements Settings {
   Stream<ElectrumSettings> subElectrumSettings() =>
       Stream.value(const ElectrumSettings(electrumServers: []));
 
+  final _notificationSettings =
+      StreamController<DesktopNotificationSettings>.broadcast();
+
+  void _emitNotifications() {
+    if (!_notificationSettings.isClosed) {
+      _notificationSettings.add(
+        DesktopNotificationSettings(
+          desktopNotifications: _notifications,
+          notificationAmounts: _notificationAmounts,
+        ),
+      );
+    }
+  }
+
+  @override
+  Stream<DesktopNotificationSettings> subNotificationSettings() async* {
+    yield DesktopNotificationSettings(
+      desktopNotifications: _notifications,
+      notificationAmounts: _notificationAmounts,
+    );
+    yield* _notificationSettings.stream;
+  }
+
   @override
   Stream<ChainStatus> subscribeChainStatus({required BitcoinNetwork network}) =>
       chainStatus!(network);
+
+  @override
+  Appearance? appearance() => null;
 
   @override
   bool hideBalance() => balanceHidden;
@@ -38,22 +66,39 @@ class FakeSettings implements Settings {
   bool balanceHidden = false;
 
   /// The notification settings, off as the app starts them.
-  bool notifications = false;
-  bool notificationAmounts_ = false;
+  bool _notifications = false;
+  bool _notificationAmounts = false;
+
+  bool get notifications => _notifications;
+  set notifications(bool value) {
+    _notifications = value;
+    _emitNotifications();
+  }
+
+  bool get notificationAmounts_ => _notificationAmounts;
+  set notificationAmounts_(bool value) {
+    _notificationAmounts = value;
+    _emitNotifications();
+  }
 
   @override
-  bool desktopNotifications() => notifications;
+  bool desktopNotifications() => _notifications;
 
   @override
-  Future<void> setDesktopNotifications({required bool value}) async =>
-      notifications = value;
+  Future<void> setDesktopNotifications({required bool value}) async {
+    _notifications = value;
+    if (!value) _notificationAmounts = false;
+    _emitNotifications();
+  }
 
   @override
-  bool notificationAmounts() => notificationAmounts_;
+  bool notificationAmounts() => _notificationAmounts;
 
   @override
-  Future<void> setNotificationAmounts({required bool value}) async =>
-      notificationAmounts_ = value;
+  Future<void> setNotificationAmounts({required bool value}) async {
+    _notificationAmounts = value;
+    _emitNotifications();
+  }
 
   /// Table layouts by wallet and table, as the settings store keeps them.
   final tableLayouts = <(KeyId, DesktopTable), TableLayout>{};

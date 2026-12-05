@@ -70,6 +70,12 @@ class SettingsContext extends InheritedWidget {
       .map((s) => s.appearance)
       .distinct();
 
+  /// Desktop notification preferences, opened lazily when a desktop notifier
+  /// subscribes.
+  late final Stream<DesktopNotificationSettings> notificationSettings = settings
+      .subNotificationSettings()
+      .toBehaviorSubject();
+
   final _appearanceWrites = _InOrder();
 
   /// Stores [value] once every earlier pick is stored. The bridge runs each
@@ -253,13 +259,39 @@ class SettingsPage extends StatelessWidget {
                   SettingsItem(
                     title: Text('Notifications'),
                     icon: Icons.notifications_outlined,
-                    builder: (context, title, icon) => ListTile(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
+                    builder: (context, title, icon) => Semantics(
+                      container: true,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Semantics(
+                              header: true,
+                              child: Padding(
+                                padding: const EdgeInsets.only(
+                                  top: 12,
+                                  bottom: 4,
+                                ),
+                                child: Row(
+                                  spacing: 16,
+                                  children: [
+                                    Icon(icon),
+                                    DefaultTextStyle(
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.titleMedium!,
+                                      child: title,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const NotificationSettings(),
+                          ],
+                        ),
                       ),
-                      leading: Icon(icon),
-                      title: title,
-                      subtitle: const NotificationSettings(),
                     ),
                   ),
                 SettingsItem(

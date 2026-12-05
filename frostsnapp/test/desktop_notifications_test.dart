@@ -2,9 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/payment_notifications.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
+import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
@@ -15,6 +17,8 @@ import 'support/fakes.dart';
 import 'support/rust_lib.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
+final linux = TargetPlatformVariant.only(TargetPlatform.linux);
+final windows = TargetPlatformVariant.only(TargetPlatform.windows);
 
 TxState state(List<FakeTx> txs) =>
     TxState(txs: txs, balance: 0, untrustedPendingBalance: 0);
@@ -66,16 +70,25 @@ void main() {
   group('the notifier', () {
     final shown = <String>[];
     late Future<void> Function(PaymentNotification) real;
+    late Future<bool> Function() realRequest;
 
     setUp(() {
       shown.clear();
       real = PaymentNotifier.show;
       PaymentNotifier.show = (notification) async =>
           shown.add(notification.body);
+      realRequest = requestNotifications;
+      requestNotifications = () async => true;
     });
-    tearDown(() => PaymentNotifier.show = real);
+    tearDown(() {
+      PaymentNotifier.show = real;
+      requestNotifications = realRequest;
+    });
 
-    Future<(FakeHomeWallet, FakeSettings)> pumpHome(WidgetTester tester) async {
+    Future<(FakeHomeWallet, FakeSettings)> pumpHome(
+      WidgetTester tester, {
+      bool notifications = false,
+    }) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -84,7 +97,11 @@ void main() {
         txState: state([FakeTx('old', delta: 1000)]),
       );
       await tester.pumpWidget(
-        fakeHome([wallet], theme: appTheme(darkColorScheme())),
+        fakeHome(
+          [wallet],
+          theme: appTheme(darkColorScheme()),
+          notifications: notifications,
+        ),
       );
       for (var i = 0; i < 3; i++) {
         await tester.pump(Duration.zero);
@@ -121,8 +138,9 @@ void main() {
     }, variant: macOS);
 
     testWidgets('tells of a new payment, without its amount', (tester) async {
-      final (wallet, settings) = await pumpHome(tester);
-      settings.notifications = true;
+      final (wallet, _) = await pumpHome(tester, notifications: true);
+      // The first state with notifications already on is baseline, not news.
+      expect(shown, isEmpty);
       await arrive(tester, wallet, 'new');
       expect(shown, ['Savings received a payment.']);
       // The same payment confirmed is no news.
@@ -133,10 +151,9 @@ void main() {
     testWidgets('names the amount once asked, unless the balance is hidden', (
       tester,
     ) async {
-      final (wallet, settings) = await pumpHome(tester);
-      settings
-        ..notifications = true
-        ..notificationAmounts_ = true;
+      final (wallet, settings) = await pumpHome(tester, notifications: true);
+      settings.notificationAmounts_ = true;
+      await tester.pump();
       await arrive(tester, wallet, 'one');
       settings.balanceHidden = true;
       await arrive(tester, wallet, 'two');
@@ -145,19 +162,261 @@ void main() {
         'Savings received a payment.',
       ]);
     }, variant: macOS);
+
+    testWidgets('off by default never subscribes to unselected wallets', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final selected = FakeHomeWallet('Savings', txState: state([]));
+      final other = FakeHomeWallet(
+        'Cold',
+        txState: state([FakeTx('old', delta: 1000)]),
+      );
+      await tester.pumpWidget(
+        fakeHome([selected, other], theme: appTheme(darkColorScheme())),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(other.txStreamSubscriptions, 0);
+
+      final settings =
+          SettingsContext.of(
+                tester.element(find.byType(PaymentNotifier)),
+              )!.settings
+              as FakeSettings;
+      settings.notifications = true;
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(other.txStreamSubscriptions, 1);
+      // Baseline on start of watching stays quiet.
+      expect(shown, isEmpty);
+
+      other.push(
+        state([
+          FakeTx('fresh', delta: 500, confirmations: 0),
+          FakeTx('old', delta: 1000),
+        ]),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(shown, ['Cold received a payment.']);
+
+      // Turning notifications off cancels subscriptions.
+      settings.notifications = false;
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      other.push(
+        state([
+          FakeTx('after-off', delta: 500, confirmations: 0),
+          FakeTx('fresh', delta: 500, confirmations: 0),
+          FakeTx('old', delta: 1000),
+        ]),
+      );
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(shown, ['Cold received a payment.']);
+    }, variant: macOS);
+
+    testWidgets(
+      'Windows mounts no notifier and never subscribes to unselected wallets',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final selected = FakeHomeWallet('Savings', txState: state([]));
+        final other = FakeHomeWallet('Cold', txState: state([]));
+        await tester.pumpWidget(
+          fakeHome(
+            [selected, other],
+            theme: appTheme(darkColorScheme()),
+            notifications: true,
+          ),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(find.byType(PaymentNotifier), findsNothing);
+        expect(other.txStreamSubscriptions, 0);
+      },
+      variant: windows,
+    );
+
+    testWidgets('deleting a wallet withdraws notifications already shown', (
+      tester,
+    ) async {
+      final cleared = <String>[];
+      final realClear = clearNotifications;
+      clearNotifications = () async => cleared.add('clear');
+      addTearDown(() => clearNotifications = realClear);
+
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final wallet = FakeHomeWallet('Savings', txState: state([]));
+      final keys = StreamController<KeyState>.broadcast();
+      addTearDown(keys.close);
+      await tester.pumpWidget(
+        fakeHome(
+          [wallet],
+          theme: appTheme(darkColorScheme()),
+          keyStream: keys.stream,
+          notifications: true,
+        ),
+      );
+      keys.add(KeyState(keys: [wallet.frostKey], restoring: const []));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(cleared, isEmpty);
+
+      keys.add(const KeyState(keys: [], restoring: []));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
+      expect(cleared, ['clear']);
+    }, variant: macOS);
+
+    testWidgets(
+      'adding a wallet while notifications are on baselines its history',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final first = FakeHomeWallet('Savings', txState: state([]));
+        final added = FakeHomeWallet(
+          'Vault',
+          txState: state([FakeTx('existing', delta: 5000, confirmations: 0)]),
+        );
+        final keys = StreamController<KeyState>.broadcast();
+        addTearDown(keys.close);
+        await tester.pumpWidget(
+          fakeHome(
+            [first, added],
+            theme: appTheme(darkColorScheme()),
+            keyStream: keys.stream,
+            notifications: true,
+          ),
+        );
+        keys.add(KeyState(keys: [first.frostKey], restoring: const []));
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        keys.add(
+          KeyState(keys: [first.frostKey, added.frostKey], restoring: const []),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'a wallet restored after long uptime does not notify on older confirmed payments',
+      (tester) async {
+        var now = DateTime.utc(2026, 1, 1, 12);
+        final realClock = PaymentNotifier.clock;
+        PaymentNotifier.clock = () => now;
+        addTearDown(() => PaymentNotifier.clock = realClock);
+
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final first = FakeHomeWallet('Savings', txState: state([]));
+        final restored = FakeHomeWallet('Restored', txState: state([]));
+        final keys = StreamController<KeyState>.broadcast();
+        addTearDown(keys.close);
+        await tester.pumpWidget(
+          fakeHome(
+            [first, restored],
+            theme: appTheme(darkColorScheme()),
+            keyStream: keys.stream,
+            notifications: true,
+          ),
+        );
+        keys.add(KeyState(keys: [first.frostKey], restoring: const []));
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+
+        // Advance three days before restoring the second wallet.
+        now = now.add(const Duration(days: 3));
+        keys.add(
+          KeyState(
+            keys: [first.frostKey, restored.frostKey],
+            restoring: const [],
+          ),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+
+        // Confirmed one day before restore (144 confirmations): older history stays quiet.
+        final oneDayAgo =
+            now.subtract(const Duration(days: 1)).millisecondsSinceEpoch ~/
+            1000;
+        restored.push(
+          state([
+            FakeTx(
+              'old-history',
+              delta: 5000,
+              confirmations: 144,
+              seconds: oneDayAgo,
+            ),
+          ]),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, isEmpty);
+
+        // A genuinely recent payment still notifies.
+        final justNow = now.millisecondsSinceEpoch ~/ 1000;
+        restored.push(
+          state([
+            FakeTx('fresh', delta: 5000, confirmations: 3, seconds: justNow),
+            FakeTx(
+              'old-history',
+              delta: 5000,
+              confirmations: 144,
+              seconds: oneDayAgo,
+            ),
+          ]),
+        );
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(shown, ['Restored received a payment.']);
+      },
+      variant: macOS,
+    );
   });
 
   group('the notifier, further', () {
     final shown = <String>[];
     late Future<void> Function(PaymentNotification) real;
+    late Future<bool> Function() realRequest;
 
     setUp(() {
       shown.clear();
       real = PaymentNotifier.show;
       PaymentNotifier.show = (notification) async =>
           shown.add(notification.body);
+      realRequest = requestNotifications;
+      requestNotifications = () async => true;
     });
-    tearDown(() => PaymentNotifier.show = real);
+    tearDown(() {
+      PaymentNotifier.show = real;
+      requestNotifications = realRequest;
+    });
 
     Future<(FakeHomeWallet, FakeSettings)> pump(WidgetTester tester) async {
       tester.view.physicalSize = const Size(1280, 800);
@@ -195,7 +454,25 @@ void main() {
         final (wallet, settings) = await pump(tester);
         await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 0));
         settings.notifications = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
         await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 1));
+        expect(shown, isEmpty);
+      },
+      variant: macOS,
+    );
+
+    testWidgets(
+      'a transaction with unknown amount arriving while off stays quiet once prevouts arrive',
+      (tester) async {
+        final (wallet, settings) = await pump(tester);
+        await push(tester, wallet, FakeTx('in', delta: null, confirmations: 0));
+        settings.notifications = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 0));
         expect(shown, isEmpty);
       },
       variant: macOS,
@@ -209,6 +486,9 @@ void main() {
       addTearDown(() => requestNotifications = realRequest);
       final (wallet, settings) = await pump(tester);
       settings.notifications = true;
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
       unawaited(askForNotifications());
       await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 0));
       expect(shown, isEmpty);
@@ -216,6 +496,28 @@ void main() {
       await tester.pump();
       expect(shown, ['Savings received a payment.']);
     }, variant: macOS);
+
+    testWidgets(
+      'a payment that comes while the system is asking stays quiet if denied',
+      (tester) async {
+        final answer = Completer<bool>();
+        final realRequest = requestNotifications;
+        requestNotifications = () => answer.future;
+        addTearDown(() => requestNotifications = realRequest);
+        final (wallet, settings) = await pump(tester);
+        settings.notifications = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        unawaited(askForNotifications());
+        await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 0));
+        expect(shown, isEmpty);
+        answer.complete(false);
+        await tester.pump();
+        expect(shown, isEmpty);
+      },
+      variant: macOS,
+    );
 
     testWidgets('a payment that came while off stays quiet, though the system '
         'answers after notifications go on', (tester) async {
@@ -227,6 +529,9 @@ void main() {
       unawaited(askForNotifications());
       await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 0));
       settings.notifications = true;
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
       answer.complete(true);
       await tester.pump();
       expect(shown, isEmpty);
@@ -237,6 +542,9 @@ void main() {
       (tester) async {
         final (wallet, settings) = await pump(tester);
         settings.notifications = true;
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         await push(
           tester,
@@ -253,11 +561,90 @@ void main() {
     ) async {
       final (wallet, settings) = await pump(tester);
       settings.notifications = true;
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(Duration.zero);
+      }
       await push(tester, wallet, FakeTx('in', delta: null, confirmations: 0));
       expect(shown, isEmpty);
       await push(tester, wallet, FakeTx('in', delta: 5, confirmations: 0));
       expect(shown, ['Savings received a payment.']);
     }, variant: macOS);
+
+    testWidgets(
+      'replacing the wallet list controller stops watching the old one and watches the new one',
+      (tester) async {
+        final firstWallet = FakeHomeWallet('First', txState: state([]));
+        final secondWallet = FakeHomeWallet('Second', txState: state([]));
+        final settings = FakeSettings()..notifications = true;
+        final appCtx = SettingsContext(
+          settings: settings,
+          child: const SizedBox.shrink(),
+        );
+        // Pump fakeHome once to set coord for both wallets.
+        await tester.pumpWidget(
+          fakeHome(
+            [firstWallet, secondWallet],
+            theme: appTheme(darkColorScheme()),
+            notifications: true,
+          ),
+        );
+        final superCtx = SuperWalletContext.of(
+          tester.element(find.byType(PaymentNotifier)),
+        )!;
+        final realSettings = SettingsContext.of(
+          tester.element(find.byType(PaymentNotifier)),
+        )!.settings;
+        expect(appCtx.settings, isNotNull);
+
+        final firstController = WalletListController(
+          keyStream: Stream.value(
+            KeyState(keys: [firstWallet.frostKey], restoring: const []),
+          ),
+        );
+        final secondController = WalletListController(
+          keyStream: Stream.value(
+            KeyState(keys: [secondWallet.frostKey], restoring: const []),
+          ),
+        );
+        addTearDown(firstController.dispose);
+        addTearDown(secondController.dispose);
+
+        Widget wrap(WalletListController controller) => MaterialApp(
+          home: SettingsContext(
+            settings: realSettings,
+            child: SuperWalletContext(
+              appCtx: superCtx.appCtx,
+              child: PaymentNotifier(
+                wallets: controller,
+                child: const SizedBox.shrink(),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(wrap(firstController));
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+        await tester.pumpWidget(wrap(secondController));
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(Duration.zero);
+        }
+
+        await push(
+          tester,
+          firstWallet,
+          FakeTx('from-first', delta: 5, confirmations: 0),
+        );
+        await push(
+          tester,
+          secondWallet,
+          FakeTx('from-second', delta: 5, confirmations: 0),
+        );
+        expect(shown, ['Second received a payment.']);
+      },
+      variant: macOS,
+    );
   });
 
   testWidgets('notifications and their amounts start off, and amounts wait', (
@@ -291,8 +678,8 @@ void main() {
     expect(settings.notificationAmounts_, isTrue);
   });
 
-  testWidgets('says so when the system has notifications off, and asks at '
-      'start when they were on before', (tester) async {
+  testWidgets('says so when the system has notifications off, and coalesces '
+      'concurrent startup permission asks', (tester) async {
     final asked = <String>[];
     final realRequest = requestNotifications;
     requestNotifications = () async {
@@ -314,7 +701,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
-    expect(asked, ['request', 'request']);
+    expect(asked, ['request']);
     expect(
       find.text(
         'The system has notifications off for Frostsnap. Turn them on in its '
@@ -323,6 +710,60 @@ void main() {
       findsOneWidget,
     );
   });
+
+  test('concurrent permission asks share one native request', () async {
+    final answer = Completer<bool>();
+    final asked = <String>[];
+    final realRequest = requestNotifications;
+    requestNotifications = () {
+      asked.add('request');
+      return answer.future;
+    };
+    addTearDown(() => requestNotifications = realRequest);
+
+    final first = askForNotifications();
+    final second = askForNotifications();
+    expect(asked, ['request']);
+    answer.complete(true);
+    expect(await first, isTrue);
+    expect(await second, isTrue);
+  });
+
+  testWidgets(
+    'turning notifications off clears amounts so turning them back on keeps amounts off',
+    (tester) async {
+      final realRequest = requestNotifications;
+      requestNotifications = () async => true;
+      addTearDown(() => requestNotifications = realRequest);
+      final settings = FakeSettings()
+        ..notifications = true
+        ..notificationAmounts_ = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final switches = find.byType(Switch);
+      expect(tester.widget<Switch>(switches.at(0)).value, isTrue);
+      expect(tester.widget<Switch>(switches.at(1)).value, isTrue);
+
+      await tester.tap(switches.at(0));
+      await tester.pumpAndSettle();
+      expect(settings.notifications, isFalse);
+      expect(settings.notificationAmounts_, isFalse);
+      expect(tester.widget<Switch>(switches.at(1)).value, isFalse);
+
+      await tester.tap(switches.at(0));
+      await tester.pumpAndSettle();
+      expect(settings.notifications, isTrue);
+      expect(settings.notificationAmounts_, isFalse);
+      expect(tester.widget<Switch>(switches.at(1)).value, isFalse);
+    },
+  );
 
   testWidgets('amounts read off while notifications are off', (tester) async {
     final settings = FakeSettings()..notificationAmounts_ = true;
@@ -359,6 +800,9 @@ void main() {
 
   testWidgets('turning amounts off takes back what was shown, and so does '
       'hiding the balance', (tester) async {
+    final realRequest = requestNotifications;
+    requestNotifications = () async => true;
+    addTearDown(() => requestNotifications = realRequest);
     final cleared = <String>[];
     final realClear = clearNotifications;
     clearNotifications = () async => cleared.add('clear');
@@ -397,12 +841,52 @@ void main() {
     expect(cleared, ['clear']);
   }, variant: macOS);
 
-  testWidgets('quick switches save in the order they were made', (
+  testWidgets(
+    'quick switches save in order and skip stale permission prompts',
+    (tester) async {
+      final asked = <String>[];
+      final realRequest = requestNotifications;
+      requestNotifications = () async {
+        asked.add('request');
+        return true;
+      };
+      addTearDown(() => requestNotifications = realRequest);
+      final settings = _SlowSettings();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: settings,
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      final notify = find.byType(Switch).first;
+      await tester.tap(notify);
+      await tester.pump();
+      await tester.tap(notify);
+      await tester.pump();
+      // The first write is still on its way when the second is asked for.
+      expect(settings.writes, [true]);
+      settings.finish();
+      await tester.pump();
+      settings.finish();
+      await tester.pump();
+      expect(settings.writes, [true, false]);
+      expect(settings.notifications, isFalse);
+      expect(asked, isEmpty);
+    },
+  );
+
+  testWidgets('a failed earlier write does not clobber a newer queued toggle', (
     tester,
   ) async {
-    final settings = _SlowSettings();
+    final realRequest = requestNotifications;
+    requestNotifications = () async => true;
+    addTearDown(() => requestNotifications = realRequest);
+    final settings = _SlowSettings()..failNext = true;
     await tester.pumpWidget(
       MaterialApp(
+        navigatorKey: rootNavKey,
         home: SettingsContext(
           settings: settings,
           child: const Scaffold(body: NotificationSettings()),
@@ -410,19 +894,113 @@ void main() {
       ),
     );
     final notify = find.byType(Switch).first;
+    // Flip ON (will fail), then OFF, then ON (succeeds).
     await tester.tap(notify);
     await tester.pump();
     await tester.tap(notify);
     await tester.pump();
-    // The first write is still on its way when the second is asked for.
-    expect(settings.writes, [true]);
+    await tester.tap(notify);
+    await tester.pump();
+    expect(tester.widget<Switch>(notify).value, isTrue);
+
+    // First write fails; the switch stays ON while the newer writes run.
+    settings.finish();
+    await tester.pump();
+    expect(tester.widget<Switch>(notify).value, isTrue);
+
     settings.finish();
     await tester.pump();
     settings.finish();
-    await tester.pump();
-    expect(settings.writes, [true, false]);
-    expect(settings.notifications, isFalse);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(notify).value, isTrue);
+    expect(settings.notifications, isTrue);
   });
+
+  testWidgets('permission denial announces the blocked message', (
+    tester,
+  ) async {
+    final realRequest = requestNotifications;
+    requestNotifications = () async => false;
+    addTearDown(() => requestNotifications = realRequest);
+
+    final semantics = tester.ensureSemantics();
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: FakeSettings(),
+            child: const Scaffold(body: NotificationSettings()),
+          ),
+        ),
+      );
+      await tester.tap(find.byType(Switch).first);
+      await tester.pumpAndSettle();
+      const blocked =
+          'The system has notifications off for Frostsnap. Turn them on in its '
+          'notification settings.';
+      expect([
+        for (final a in tester.takeAnnouncements()) a.message,
+      ], contains(blocked));
+      final node = tester.getSemantics(find.text(blocked));
+      expect(node.flagsCollection.isLiveRegion, isTrue);
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets(
+    'SettingsPage shows Notifications unnested from ListTile on macOS and Linux',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: FakeSettings(),
+            child: const SettingsPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(NotificationSettings), findsOneWidget);
+      expect(
+        find.ancestor(
+          of: find.byType(NotificationSettings),
+          matching: find.byType(ListTile),
+        ),
+        findsNothing,
+      );
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.linux,
+    }),
+  );
+
+  testWidgets(
+    'SettingsPage hides Notifications on Windows and phones',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SettingsContext(
+            settings: FakeSettings(),
+            child: const SettingsPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(NotificationSettings), findsNothing);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
 
   testWidgets(
     'phones have no notifier at 390x844',
@@ -458,6 +1036,7 @@ class _FailingSettings extends FakeSettings {
 /// worker thread can.
 class _SlowSettings extends FakeSettings {
   final writes = <bool>[];
+  bool failNext = false;
   Completer<void> _write = Completer();
 
   void finish() {
@@ -468,7 +1047,10 @@ class _SlowSettings extends FakeSettings {
   @override
   Future<void> setDesktopNotifications({required bool value}) async {
     writes.add(value);
+    final shouldFail = failNext;
+    failNext = false;
     await _write.future;
+    if (shouldFail) throw Exception('disk full');
     notifications = value;
   }
 }

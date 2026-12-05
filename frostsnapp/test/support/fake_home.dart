@@ -79,6 +79,9 @@ class FakeHomeWallet {
   /// How often the address list was read.
   var addressReads = 0;
 
+  /// How often [SuperWallet.subTxState] was opened for this wallet.
+  var txStreamSubscriptions = 0;
+
   /// Receive indices the app asked a device to show.
   final verified = <int>[];
   final List<AddressRow> receiveRows;
@@ -148,16 +151,24 @@ class _FakeFrostKey implements FrostKey {
 
 class _FakeSuperWallet implements SuperWallet {
   final FakeHomeWallet wallet;
+  final List<FakeHomeWallet>? allWallets;
 
-  _FakeSuperWallet(this.wallet);
+  _FakeSuperWallet(this.wallet, [this.allWallets]);
+
+  FakeHomeWallet _walletFor(MasterAppkey masterAppkey) {
+    final keyId = masterAppkey.keyId();
+    return allWallets?.where((w) => w.keyId == keyId).firstOrNull ?? wallet;
+  }
 
   @override
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
   @override
   Stream<TxState> subTxState({required MasterAppkey masterAppkey}) async* {
-    yield wallet.txState;
-    yield* wallet._updates.stream;
+    final target = _walletFor(masterAppkey);
+    target.txStreamSubscriptions++;
+    yield target.txState;
+    yield* target._updates.stream;
   }
 
   @override
@@ -561,23 +572,28 @@ class _FakePsbtManager implements PsbtManager {
 
 class _HomeSettings extends FakeSettings {
   final List<FakeHomeWallet> wallets;
+  late final _superWallet = _FakeSuperWallet(wallets.first, wallets);
 
-  _HomeSettings(this.wallets, {super.displaySettings})
-    : super(
-        chainStatus: (_) => Stream.value(
-          const ChainStatus(
-            // The longest default server.
-            primaryUrl: 'ssl://bitcoin-mainnet.blockstream.info:50002',
-            backupUrl: 'ssl://electrum.acinq.co:50002',
-            onBackup: false,
-            state: ChainStatusState.connected,
-          ),
-        ),
-      );
+  _HomeSettings(
+    this.wallets, {
+    super.displaySettings,
+    bool notifications = false,
+  }) : super(
+         chainStatus: (_) => Stream.value(
+           const ChainStatus(
+             // The longest default server.
+             primaryUrl: 'ssl://bitcoin-mainnet.blockstream.info:50002',
+             backupUrl: 'ssl://electrum.acinq.co:50002',
+             onBackup: false,
+             state: ChainStatusState.connected,
+           ),
+         ),
+       ) {
+    this.notifications = notifications;
+  }
 
   @override
-  SuperWallet getSuperWallet({required BitcoinNetwork network}) =>
-      wallets.first.superWallet;
+  SuperWallet getSuperWallet({required BitcoinNetwork network}) => _superWallet;
 }
 
 /// The real home screen over [wallets], with the first one selected.
@@ -588,14 +604,22 @@ Widget fakeHome(
   List<FakeHomeWallet> wallets, {
   ThemeData? theme,
   Stream<DisplaySettings>? displaySettings,
+  Stream<KeyState>? keyStream,
+  bool notifications = false,
 }) {
   coord = _FakeCoordinator(wallets);
-  final settings = _HomeSettings(wallets, displaySettings: displaySettings);
+  final settings = _HomeSettings(
+    wallets,
+    displaySettings: displaySettings,
+    notifications: notifications,
+  );
   final appCtx = AppCtx(settings: settings, psbtManager: _FakePsbtManager());
   final controller = WalletListController(
-    keyStream: Stream.value(
-      KeyState(keys: [for (final w in wallets) w.frostKey], restoring: []),
-    ),
+    keyStream:
+        keyStream ??
+        Stream.value(
+          KeyState(keys: [for (final w in wallets) w.frostKey], restoring: []),
+        ),
   );
   return FrostsnapContext(
     logStream: const Stream.empty(),
