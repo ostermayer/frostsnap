@@ -311,7 +311,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .full_secret_backup
                 .iter()
                 .chain(&recovered.compatible_shares)
-                .map(|idx| format!("#{}", idx))
+                .map(|share| {
+                    let index: u32 = share.index().try_into().unwrap();
+                    format!("#{index}")
+                })
                 .collect();
             eprintln!("📊 Compatible shares found: {}", used_indices.join(", "));
 
