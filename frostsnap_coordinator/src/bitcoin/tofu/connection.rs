@@ -276,10 +276,13 @@ where
     use bdk_electrum_streaming::electrum_streaming_client as client;
     use client::RawNotificationOrResponse;
     use futures::io::BufReader;
+    use tokio::io::AsyncWriteExt;
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     let req_id = rand::random::<u32>();
     client::io::tokio_write(&mut wh, client::RawRequest::from_request(req_id, req)).await?;
+    // TLS can hold the request back in its buffer until it is flushed.
+    wh.flush().await?;
 
     let mut read_stream = client::io::ReadStreamer::new(BufReader::new(rh.compat()));
     let raw_resp = match read_stream
@@ -310,6 +313,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TLS stream keeps written bytes until it is flushed. A `BufWriter` does the same.
+    #[tokio::test]
+    async fn one_request_flushes_the_request() {
+        use bdk_electrum_streaming::electrum_streaming_client::{request, serde_json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (rh, wh) = tokio::io::split(client);
+        let (server_rh, mut server_wh) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let mut line = String::new();
+            BufReader::new(server_rh)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let resp = serde_json::json!({ "jsonrpc": "2.0", "id": req["id"], "result": null });
+            server_wh
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let wh = BufWriter::with_capacity(1 << 16, wh);
+        tokio::time::timeout(Duration::from_secs(5), one_request(rh, wh, request::Ping))
+            .await
+            .expect("the server never got the request")
+            .unwrap();
+    }
 
     #[tokio::test]
     #[ignore] // requires network
