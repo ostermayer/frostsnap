@@ -19,7 +19,6 @@ class EnterThresholdViewState extends State<EnterThresholdView> {
   final _formKey = GlobalKey<FormState>();
   final _thresholdController = TextEditingController();
   final _thresholdFocusNode = FocusNode();
-  int? _threshold;
   bool _specifyThreshold = false;
 
   @override
@@ -27,7 +26,6 @@ class EnterThresholdViewState extends State<EnterThresholdView> {
     super.initState();
     final initialThreshold = widget.initialThreshold;
     if (initialThreshold != null) {
-      _threshold = initialThreshold;
       _specifyThreshold = true;
       _thresholdController.text = initialThreshold.toString();
     }
@@ -40,11 +38,13 @@ class EnterThresholdViewState extends State<EnterThresholdView> {
     super.dispose();
   }
 
+  /// The threshold is read from the field: it keeps its text while "I'm not
+  /// sure" is chosen, and that text is what "I know the threshold" shows.
   void submit() {
-    if (_specifyThreshold && _formKey.currentState!.validate()) {
-      widget.onSubmit(_threshold);
-    } else if (!_specifyThreshold) {
+    if (!_specifyThreshold) {
       widget.onSubmit(null);
+    } else if (_formKey.currentState!.validate()) {
+      widget.onSubmit(int.parse(_thresholdController.text));
     }
   }
 
@@ -75,24 +75,13 @@ class EnterThresholdViewState extends State<EnterThresholdView> {
             const SizedBox(height: 24),
             RadioGroup<bool>(
               groupValue: _specifyThreshold,
-              onChanged: (value) {
-                setState(() {
-                  _specifyThreshold = value ?? false;
-                  if (!_specifyThreshold) {
-                    _threshold = null;
-                  }
-                });
-              },
+              onChanged: (value) =>
+                  setState(() => _specifyThreshold = value ?? false),
               child: Column(
                 children: [
                   Card.outlined(
                     child: InkWell(
-                      onTap: () {
-                        setState(() {
-                          _specifyThreshold = false;
-                          _threshold = null;
-                        });
-                      },
+                      onTap: () => setState(() => _specifyThreshold = false),
                       borderRadius: BorderRadius.circular(12),
                       child: Padding(
                         padding: const EdgeInsets.all(16.0),
@@ -162,11 +151,6 @@ class EnterThresholdViewState extends State<EnterThresholdView> {
                                   return 'Threshold must be at least 1';
                                 }
                                 return null;
-                              },
-                              onChanged: (value) {
-                                setState(() {
-                                  _threshold = int.tryParse(value);
-                                });
                               },
                               onFieldSubmitted: (_) => submit(),
                             ),
