@@ -1662,6 +1662,10 @@ impl RecoveringAccessStructure {
         &self,
         fingerprint: schnorr_fun::frost::Fingerprint,
     ) -> Option<SharedKey> {
+        if let Some(shared_key) = self.recovered_key_still_held() {
+            return Some(shared_key);
+        }
+
         let share_images: Vec<_> = self
             .held_shares
             .iter()
@@ -1677,6 +1681,26 @@ impl RecoveringAccessStructure {
         let shared_key = find_valid_subset(&share_images, fingerprint, threshold)?.shared_key;
 
         shared_key.non_zero()
+    }
+
+    /// The key already recovered, while the held shares that lie on it still meet its threshold.
+    ///
+    /// At a known threshold every match `find_valid_subset` finds passes the fingerprint with the
+    /// same number of bits, so it keeps the first one in index order. Without this, another
+    /// wallet's shares at lower indices would replace the recovered key.
+    fn recovered_key_still_held(&self) -> Option<SharedKey> {
+        let shared_key = self.shared_key.as_ref()?;
+        let indices_on_key = self
+            .held_shares
+            .iter()
+            .map(|recover_share| recover_share.held_share.share_image)
+            .filter(|&share_image| {
+                self.compatibility(share_image) == ShareCompatibility::Compatible
+            })
+            .map(|share_image| share_image.index)
+            .collect::<BTreeSet<_>>();
+
+        (indices_on_key.len() >= shared_key.threshold()).then(|| shared_key.clone())
     }
 
     pub fn progress(&self) -> u16 {

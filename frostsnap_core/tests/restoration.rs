@@ -1,14 +1,18 @@
 use common::TEST_ENCRYPTION_KEY;
+use frost_backup::ShareBackup;
 use frostsnap_core::coordinator::restoration::{
-    ConsolidateError, PendingConsolidation, RestorationMutation,
+    ConsolidateError, PendingConsolidation, RecoverShare, RestorationMutation,
 };
 use frostsnap_core::coordinator::{BeginKeygen, Mutation};
 use frostsnap_core::device::KeyPurpose;
+use frostsnap_core::message::HeldShare2;
 use frostsnap_core::{
-    AccessStructureId, AccessStructureRef, EnterPhysicalId, KeyId, SymmetricKey, WireSignTask,
+    AccessStructureId, AccessStructureRef, DeviceId, EnterPhysicalId, KeyId, RestorationId,
+    SymmetricKey, WireSignTask,
 };
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
+use schnorr_fun::frost::SharedKey;
 use schnorr_fun::fun::prelude::*;
 use schnorr_fun::Schnorr;
 use std::collections::BTreeSet;
@@ -696,4 +700,169 @@ fn per_ref_consolidation_uses_each_wallets_own_key() {
         .coordinator
         .consolidate_pending_physical_backups(device_id, ref_b, key_b)
         .is_ok());
+}
+
+/// Starts a restoration on a coordinator that checks the app's fingerprint. `TEST_FINGERPRINT`
+/// is so weak that shares of unrelated wallets often pass it as one key.
+fn start_restoring_with_app_fingerprint(
+    starting_threshold: Option<u16>,
+    rng: &mut ChaCha20Rng,
+) -> (Run, RestorationId) {
+    let mut run = Run::generate(0, rng);
+    run.coordinator.keygen_fingerprint = frost_backup::FINGERPRINT;
+    run.start_coordinator.keygen_fingerprint = frost_backup::FINGERPRINT;
+    let restoration_id = RestorationId::new(rng);
+    run.coordinator.start_restoring_key(
+        "Savings".into(),
+        starting_threshold,
+        KeyPurpose::Test,
+        restoration_id,
+    );
+    (run, restoration_id)
+}
+
+fn two_of_three_backups(rng: &mut ChaCha20Rng) -> (Vec<ShareBackup>, SharedKey) {
+    ShareBackup::generate_shares(Scalar::random(rng), 2, 3, frost_backup::FINGERPRINT, rng)
+}
+
+/// Adds `backup` as a share that a new device saved without knowing its wallet.
+fn add_saved_backup_share(
+    run: &mut Run,
+    restoration_id: RestorationId,
+    backup: &ShareBackup,
+    rng: &mut ChaCha20Rng,
+) -> DeviceId {
+    let recover_share = RecoverShare {
+        held_by: run.new_device(rng),
+        held_share: HeldShare2 {
+            access_structure_ref: None,
+            share_image: backup.share_image().non_zero().unwrap(),
+            threshold: Some(2),
+            key_name: Some("Savings".into()),
+            purpose: Some(KeyPurpose::Test),
+            needs_consolidation: true,
+        },
+    };
+    run.coordinator
+        .add_recovery_share_to_restoration(restoration_id, &recover_share, TEST_ENCRYPTION_KEY)
+        .unwrap();
+    recover_share.held_by
+}
+
+/// Has a new blank device enter `backup` and save it to the restoration.
+fn save_physical_backup(
+    run: &mut Run,
+    env: &mut TestEnv,
+    restoration_id: RestorationId,
+    backup: &ShareBackup,
+    rng: &mut ChaCha20Rng,
+) {
+    let device_id = run.new_device(rng);
+    env.backup_to_enter.insert(device_id, backup.clone());
+    let enter = run
+        .coordinator
+        .tell_device_to_load_physical_backup(EnterPhysicalId::new(rng), device_id);
+    run.extend(enter);
+    run.run_until_finished(env, rng).unwrap();
+
+    let phase = *env.physical_backups_entered.last().unwrap();
+    run.coordinator
+        .check_physical_backup_compatible_with_restoration(
+            restoration_id,
+            phase,
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+    let save = run
+        .coordinator
+        .tell_device_to_save_physical_backup(phase, restoration_id);
+    run.extend(save);
+    run.run_until_finished(env, rng).unwrap();
+    assert!(run
+        .device(device_id)
+        .saved_backups()
+        .contains_key(&phase.backup.share_image));
+}
+
+fn restoration_public_key(run: &Run, restoration_id: RestorationId) -> Option<Point> {
+    let state = run.coordinator.get_restoration_state(restoration_id)?;
+    Some(state.status().shared_key?.public_key())
+}
+
+#[test]
+fn recovered_key_is_kept_when_another_wallets_shares_are_added() {
+    let mut rng = ChaCha20Rng::from_seed([44u8; 32]);
+    let (wallet, wallet_key) = two_of_three_backups(&mut rng);
+    let (other_wallet, _) = two_of_three_backups(&mut rng);
+
+    for starting_threshold in [Some(2), None] {
+        let (mut run, restoration_id) =
+            start_restoring_with_app_fingerprint(starting_threshold, &mut rng);
+        // The other wallet's shares take the lower indices, which recovery tries first.
+        for backup in [&wallet[1], &wallet[2], &other_wallet[0], &other_wallet[1]] {
+            add_saved_backup_share(&mut run, restoration_id, backup, &mut rng);
+        }
+        assert_eq!(
+            restoration_public_key(&run, restoration_id),
+            Some(wallet_key.public_key()),
+            "starting threshold {starting_threshold:?}"
+        );
+    }
+}
+
+#[test]
+fn second_wallet_backup_saved_by_device_is_kept_by_restoration() {
+    let mut rng = ChaCha20Rng::from_seed([45u8; 32]);
+    let (wallet, wallet_key) = two_of_three_backups(&mut rng);
+    let (other_wallet, _) = two_of_three_backups(&mut rng);
+    let saved = [&wallet[1], &wallet[2], &other_wallet[0], &other_wallet[1]];
+
+    for starting_threshold in [Some(2), None] {
+        let mut env = TestEnv::default();
+        let (mut run, restoration_id) =
+            start_restoring_with_app_fingerprint(starting_threshold, &mut rng);
+        for backup in saved {
+            save_physical_backup(&mut run, &mut env, restoration_id, backup, &mut rng);
+        }
+
+        let state = run
+            .coordinator
+            .get_restoration_state(restoration_id)
+            .unwrap();
+        assert_eq!(
+            state.access_structure.held_shares.len(),
+            saved.len(),
+            "starting threshold {starting_threshold:?}: every saved backup is listed"
+        );
+        assert_eq!(
+            restoration_public_key(&run, restoration_id),
+            Some(wallet_key.public_key()),
+            "starting threshold {starting_threshold:?}"
+        );
+    }
+}
+
+#[test]
+fn restoration_recovers_another_key_once_its_key_loses_a_share() {
+    let mut rng = ChaCha20Rng::from_seed([46u8; 32]);
+    let (wallet, wallet_key) = two_of_three_backups(&mut rng);
+    let (other_wallet, other_wallet_key) = two_of_three_backups(&mut rng);
+    let (mut run, restoration_id) = start_restoring_with_app_fingerprint(Some(2), &mut rng);
+
+    add_saved_backup_share(&mut run, restoration_id, &wallet[1], &mut rng);
+    let dropped = add_saved_backup_share(&mut run, restoration_id, &wallet[2], &mut rng);
+    for backup in [&other_wallet[0], &other_wallet[1]] {
+        add_saved_backup_share(&mut run, restoration_id, backup, &mut rng);
+    }
+    assert_eq!(
+        restoration_public_key(&run, restoration_id),
+        Some(wallet_key.public_key())
+    );
+    run.coordinator
+        .delete_restoration_share(restoration_id, dropped);
+
+    assert_eq!(
+        restoration_public_key(&run, restoration_id),
+        Some(other_wallet_key.public_key())
+    );
 }
