@@ -353,7 +353,7 @@ impl CoordSuperWallet {
                         .filter_map(|tx| {
                             Some(
                                 self.tx_graph.graph().calculate_fee(&tx).ok()?.to_sat() as f32
-                                    / tx.weight().to_wu() as f32,
+                                    / tx.vsize() as f32,
                             )
                         })
                         .collect::<Vec<_>>();
