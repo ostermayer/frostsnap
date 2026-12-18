@@ -1,9 +1,6 @@
 use frostsnap_comms::CoordinatorSendMessage;
 use frostsnap_core::{
-    coordinator::{
-        ActiveSignSession, CoordinatorSend, CoordinatorToUserMessage,
-        CoordinatorToUserSigningMessage, RequestDeviceSign,
-    },
+    coordinator::{ActiveSignSession, CoordinatorToUserMessage, CoordinatorToUserSigningMessage},
     message::EncodedSignature,
     DeviceId, KeyId, SignSessionId,
 };
@@ -78,15 +75,26 @@ impl SigningDispatcher {
         self.sink.send(state);
     }
 
-    pub fn send_sign_request(&mut self, sign_req: RequestDeviceSign) {
-        if self.connected_but_need_request.remove(&sign_req.device_id) {
-            self.outbox_to_devices.push(
-                CoordinatorSend::from(sign_req)
-                    .try_into()
-                    .expect("sign_req goes to devices"),
-            );
-            self.emit_state();
-        }
+    /// Invoke the transport only while this dispatcher is ready for the device.
+    /// Create and persist the request inside the callback, at handoff.
+    pub fn dispatch_sign_request(
+        &mut self,
+        session: SignSessionId,
+        device: DeviceId,
+        handoff: impl FnOnce(SignSessionId, DeviceId) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.session_id == session
+                && self.aborted.is_none()
+                && self.finished_signatures.is_none()
+                && !self.got_signatures.contains(&device)
+                && self.connected_but_need_request.contains(&device),
+            "Signer is not ready for this session"
+        );
+        handoff(session, device)?;
+        self.connected_but_need_request.remove(&device);
+        self.emit_state();
+        Ok(())
     }
 }
 

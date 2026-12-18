@@ -123,11 +123,11 @@ fn send_sign_req_with_same_nonces_but_different_message() {
 
     let mut sign_req = None;
     for device_id in &device_set {
-        sign_req = Some(run.coordinator.request_device_sign(
-            session_id,
-            *device_id,
-            TEST_ENCRYPTION_KEY,
-        ));
+        sign_req = Some(
+            run.coordinator
+                .request_device_sign(session_id, *device_id, TEST_ENCRYPTION_KEY)
+                .unwrap(),
+        );
         run.extend(sign_req.clone().unwrap());
     }
     run.run_until_finished(&mut TestEnv::default(), &mut test_rng)

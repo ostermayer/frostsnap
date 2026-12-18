@@ -247,3 +247,6 @@ mod cancel;
 
 #[path = "generation_transport/plain.rs"]
 mod plain;
+
+#[path = "generation_transport/dispatch.rs"]
+mod dispatch;

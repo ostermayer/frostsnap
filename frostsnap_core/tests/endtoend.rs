@@ -82,9 +82,10 @@ fn when_we_generate_a_key_we_should_be_able_to_sign_with_it_multiple_times() {
             .unwrap();
 
         for &device in &signing_set {
-            let sign_req =
-                run.coordinator
-                    .request_device_sign(session_id, device, TEST_ENCRYPTION_KEY);
+            let sign_req = run
+                .coordinator
+                .request_device_sign(session_id, device, TEST_ENCRYPTION_KEY)
+                .unwrap();
             run.extend(sign_req);
         }
         run.run_until_finished(&mut env, &mut test_rng).unwrap();
@@ -290,11 +291,10 @@ fn when_we_abandon_a_sign_request_we_should_be_able_to_start_a_new_one() {
             .unwrap();
 
         for &device_id in &device_set {
-            let sign_req = run.coordinator.request_device_sign(
-                used_sign_session_id,
-                device_id,
-                TEST_ENCRYPTION_KEY,
-            );
+            let sign_req = run
+                .coordinator
+                .request_device_sign(used_sign_session_id, device_id, TEST_ENCRYPTION_KEY)
+                .unwrap();
             run.extend(sign_req);
         }
 
@@ -372,9 +372,10 @@ fn signing_a_bitcoin_transaction_produces_valid_signatures() {
         .unwrap();
 
     for &device_id in &set {
-        let sign_req =
-            run.coordinator
-                .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+        let sign_req = run
+            .coordinator
+            .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY)
+            .unwrap();
 
         run.extend(sign_req);
     }
@@ -725,19 +726,17 @@ fn we_should_be_able_to_switch_between_sign_sessions() {
     let mut signers_2 = signing_set_2.into_iter();
 
     for _ in 0..2 {
-        let sign_req = run.coordinator.request_device_sign(
-            ssid1,
-            signers_1.next().unwrap(),
-            TEST_ENCRYPTION_KEY,
-        );
+        let sign_req = run
+            .coordinator
+            .request_device_sign(ssid1, signers_1.next().unwrap(), TEST_ENCRYPTION_KEY)
+            .unwrap();
         run.extend(sign_req);
         run.run_until_finished(&mut env, &mut test_rng).unwrap();
 
-        let sign_req = run.coordinator.request_device_sign(
-            ssid2,
-            signers_2.next().unwrap(),
-            TEST_ENCRYPTION_KEY,
-        );
+        let sign_req = run
+            .coordinator
+            .request_device_sign(ssid2, signers_2.next().unwrap(), TEST_ENCRYPTION_KEY)
+            .unwrap();
         run.extend(sign_req);
         run.run_until_finished(&mut env, &mut test_rng).unwrap();
     }
@@ -777,7 +776,8 @@ fn nonces_available_should_heal_itself_when_outcome_of_sign_request_is_ambigious
     // Coordinator is now unsure if it ever reached the device.
     let _sign_req = run
         .coordinator
-        .request_device_sign(ssid, device_id, TEST_ENCRYPTION_KEY);
+        .request_device_sign(ssid, device_id, TEST_ENCRYPTION_KEY)
+        .unwrap();
 
     let nonces_available_after_request = run.coordinator.nonces_available(device_id);
     assert_ne!(nonces_available_after_request, available_at_start);
@@ -834,9 +834,10 @@ fn deleting_a_key_keeps_the_nonce_usage_of_its_sign_sessions() {
     for message in ["finished", "forgotten"] {
         let session_id = start_sign(&mut run, message, &mut test_rng);
         for &device_id in &signing_set {
-            let sign_req =
-                run.coordinator
-                    .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+            let sign_req = run
+                .coordinator
+                .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY)
+                .unwrap();
             run.extend(sign_req);
             run.run_until_finished(&mut env, &mut test_rng).unwrap();
         }
@@ -854,7 +855,8 @@ fn deleting_a_key_keeps_the_nonce_usage_of_its_sign_sessions() {
     let first_signer = *signing_set.iter().next().unwrap();
     let sign_req = run
         .coordinator
-        .request_device_sign(canceled, first_signer, TEST_ENCRYPTION_KEY);
+        .request_device_sign(canceled, first_signer, TEST_ENCRYPTION_KEY)
+        .unwrap();
     run.extend(sign_req);
     run.run_until_finished(&mut env, &mut test_rng).unwrap();
     run.coordinator.cancel_sign_session(canceled);
@@ -863,7 +865,8 @@ fn deleting_a_key_keeps_the_nonce_usage_of_its_sign_sessions() {
     let active = start_sign(&mut run, "active", &mut test_rng);
     let sign_req = run
         .coordinator
-        .request_device_sign(active, first_signer, TEST_ENCRYPTION_KEY);
+        .request_device_sign(active, first_signer, TEST_ENCRYPTION_KEY)
+        .unwrap();
     run.extend(sign_req);
     run.run_until_finished(&mut env, &mut test_rng).unwrap();
     run.check_mutations();
@@ -900,9 +903,10 @@ fn deleting_a_key_mid_session_keeps_its_sent_nonces_used_across_a_restart() {
     };
 
     let session_id = sign_on_the_only_key(&mut run, &mut test_rng);
-    let sign_req =
-        run.coordinator
-            .request_device_sign(session_id, first_signer, TEST_ENCRYPTION_KEY);
+    let sign_req = run
+        .coordinator
+        .request_device_sign(session_id, first_signer, TEST_ENCRYPTION_KEY)
+        .unwrap();
     run.extend(sign_req);
     run.run_until_finished(&mut env, &mut test_rng).unwrap();
     let key_id = run.coordinator.iter_keys().next().unwrap().key_id;
@@ -913,9 +917,10 @@ fn deleting_a_key_mid_session_keeps_its_sent_nonces_used_across_a_restart() {
     run.keygen(2, KeyPurpose::Test, &mut env, &mut test_rng);
     let session_id = sign_on_the_only_key(&mut run, &mut test_rng);
     for &device_id in &signing_set {
-        let sign_req =
-            run.coordinator
-                .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+        let sign_req = run
+            .coordinator
+            .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY)
+            .unwrap();
         run.extend(sign_req);
         run.run_until_finished(&mut env, &mut test_rng).unwrap();
     }
@@ -949,7 +954,8 @@ fn a_log_from_before_consume_nonces_still_replays_its_nonces_as_used() {
     let device_id = *device_set.iter().next().unwrap();
     let sign_req = run
         .coordinator
-        .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+        .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY)
+        .unwrap();
     run.extend(sign_req);
     run.run_until_finished(&mut env, &mut test_rng).unwrap();
     run.check_mutations();

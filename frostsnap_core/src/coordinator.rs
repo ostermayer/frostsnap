@@ -1253,14 +1253,14 @@ impl FrostCoordinator {
         Ok(session_id)
     }
 
+    /// Call only once the transport has accepted this device for handoff.
     pub fn request_device_sign(
         &mut self,
         session_id: SignSessionId,
         device_id: DeviceId,
         encryption_key: SymmetricKey,
-    ) -> RequestDeviceSign {
+    ) -> Result<RequestDeviceSign, generations::GenerationError> {
         self.try_request_device_sign(session_id, device_id, encryption_key)
-            .expect("valid session, participating device and encryption key")
     }
 
     pub fn maybe_request_nonce_replenishment(

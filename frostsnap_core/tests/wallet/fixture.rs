@@ -184,6 +184,7 @@ impl Wallet {
     pub fn request(&mut self, session: SignSessionId) -> RequestSign {
         self.core
             .request_device_sign(session, self.id(), TEST_ENCRYPTION_KEY)
+            .unwrap()
             .request_sign
     }
 

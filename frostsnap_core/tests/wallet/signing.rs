@@ -123,7 +123,8 @@ fn answer_second(w: &mut Wallet, session: SignSessionId) {
     let second = *w.signers.keys().last().unwrap();
     let req = w
         .core
-        .request_device_sign(session, second, TEST_ENCRYPTION_KEY);
+        .request_device_sign(session, second, TEST_ENCRYPTION_KEY)
+        .unwrap();
     let answer = w.deliver(
         second,
         CoordinatorSigning::RequestSign(Box::new(req.request_sign)),
