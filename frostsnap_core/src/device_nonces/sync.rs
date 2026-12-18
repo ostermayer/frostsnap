@@ -90,6 +90,9 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         if let Some(session) = refused {
             // The request or approval just checked live slots. Queue only
             // the public id and read the slots afresh when polling.
+            if self.refusals.len() == GENERATION_SLOTS {
+                self.refusals.pop_front();
+            }
             self.refusals.push_back(session);
             return Ok(());
         }
@@ -115,7 +118,14 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     }
 
     pub(crate) fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
+        // Alternate whenever both queues have work. A flood of invalid
+        // requests cannot keep an already queued sync from completing.
+        if self.sync_due && self.pending.is_some() {
+            self.sync_due = false;
+            return self.take_sync();
+        }
         if let Some(session) = self.refusals.pop_front() {
+            self.sync_due = self.pending.is_some();
             return Some(GenerationJobs {
                 batch: NonceJobBatch::new(Vec::new()),
                 sync: Some(PendingSync {
@@ -125,6 +135,10 @@ impl<S: NonceStreamSlot> AbSlots<S> {
                 }),
             });
         }
+        self.take_sync()
+    }
+
+    fn take_sync(&mut self) -> Option<GenerationJobs> {
         let jobs = self.pending.take()?;
         (jobs.sync?.generation == self.live?).then_some(*jobs)
     }

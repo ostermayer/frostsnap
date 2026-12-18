@@ -288,3 +288,6 @@ fn seed_debug_is_redacted() {
 
 #[path = "generations/refusals.rs"]
 mod refusals;
+
+#[path = "generations/queue.rs"]
+mod queue;

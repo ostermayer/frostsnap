@@ -121,6 +121,7 @@ impl<S: Clone> Clone for AbSlots<S> {
             live: None,
             pending: None,
             refusals: Default::default(),
+            sync_due: false,
             last_used: self.last_used,
         }
     }
@@ -141,6 +142,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     pub fn suspend_generation(&mut self) -> Option<GenerationContinuity> {
         self.pending = None;
         self.refusals.clear();
+        self.sync_due = false;
         self.live.take().map(GenerationContinuity)
     }
 
@@ -160,6 +162,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     pub fn invalidate_generation(&mut self) {
         self.pending = None;
         self.refusals.clear();
+        self.sync_due = false;
         self.live = None;
     }
 
@@ -175,6 +178,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     ) -> Result<GenerationId, NoncesUnavailable> {
         self.pending = None;
         self.refusals.clear();
+        self.sync_due = false;
         let previous = self.live.take();
         if self.slots.len() != GENERATION_SLOTS {
             return Err(NoncesUnavailable::InvalidGeneration);
