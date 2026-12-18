@@ -1,4 +1,6 @@
 use super::*;
+use common::TEST_ENCRYPTION_KEY;
+use frostsnap_core::message::signing::CoordinatorSigning;
 
 fn restart(w: &mut Wallet) {
     let config = bincode::config::standard();
@@ -98,8 +100,6 @@ fn rotate_last(w: &mut Wallet, id: frostsnap_core::DeviceId) -> GenerationId {
 
 #[test]
 fn late_refusal_after_another_party_abandons_can_update_only_its_view() {
-    use common::TEST_ENCRYPTION_KEY;
-    use frostsnap_core::message::signing::CoordinatorSigning;
     let mut w = Wallet::new(2);
     w.sync(1);
     let session = w.start(1);

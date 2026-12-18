@@ -150,7 +150,13 @@ impl FrostCoordinator {
         let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
         self.view_mut(from)?.sign_orders.remove(&session);
         if effect == GenerationEffect::Ignored {
-            self.abandon_generation_session(session);
+            let settled = self
+                .active_signing_sessions
+                .get(&session)
+                .is_some_and(|s| s.received_from().any(|id| id == from));
+            if !settled {
+                self.abandon_generation_session(session);
+            }
         }
         Ok(effect)
     }
@@ -196,6 +202,14 @@ impl DeviceView {
         });
     }
 
+    // A resend consumes no more nonces. Its refusal can still arrive
+    // after a share for the original order, before any later snapshot.
+    fn record_resend(&mut self, session: SignSessionId) -> Result<bool, GenerationError> {
+        let order = self.issue()?;
+        self.sign_orders.insert(session, order);
+        Ok(false)
+    }
+
     fn mark_sent(
         &mut self,
         session: SignSessionId,
@@ -209,7 +223,10 @@ impl DeviceView {
         let req = &request.device_sign_req;
         let digest = req.request_digest(session).map_err(|_| invalid)?;
         if let Some((_, saved)) = reservation.sent {
-            return (saved == digest).then_some(false).ok_or(invalid);
+            if saved != digest {
+                return Err(invalid);
+            }
+            return self.record_resend(session);
         }
         let stream = self.streams.get(&req.nonces.stream_id).ok_or(invalid)?;
         if stream.index != req.nonces.index

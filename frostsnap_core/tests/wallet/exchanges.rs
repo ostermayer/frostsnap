@@ -113,3 +113,28 @@ fn cancelled_or_lost_exchanges_can_be_ended_explicitly() {
         );
     }
 }
+
+#[test]
+fn superseded_refusal_after_a_share_keeps_the_session_alive() {
+    for resend in [false, true] {
+        let mut w = Wallet::new(2);
+        let id = w.id();
+        w.sync(1);
+        let session = w.start(1);
+        let first = w.request(session);
+        if resend {
+            w.request(session);
+        }
+        let share = w.answer(first);
+        w.core.recv_device_message(id, share).unwrap();
+        let mut refusal = w.snapshot();
+        w.hello(HelloSource::Live, refusal.clone());
+        refusal.refused = Some(session);
+        assert_eq!(
+            w.core.recv_generation_refusal(id, refusal),
+            Ok(GenerationEffect::Ignored)
+        );
+        assert!(w.core.get_sign_session(session).is_some());
+        assert!(w.core.take_abandonments().next().is_none());
+    }
+}
