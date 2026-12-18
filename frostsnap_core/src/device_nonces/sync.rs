@@ -33,6 +33,14 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     pub(crate) fn live_slots(&mut self) -> Result<Vec<GenerationSlot>, NoncesUnavailable> {
         let invalid = NoncesUnavailable::InvalidGeneration;
         let generation = self.live.ok_or(invalid.clone())?;
+        self.checked_slots(generation)
+    }
+
+    pub(super) fn checked_slots(
+        &mut self,
+        generation: GenerationId,
+    ) -> Result<Vec<GenerationSlot>, NoncesUnavailable> {
+        let invalid = NoncesUnavailable::InvalidGeneration;
         let mut ids = BTreeSet::new();
         let mut live = Vec::with_capacity(GENERATION_SLOTS);
         for cell in &mut self.slots {

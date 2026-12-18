@@ -154,3 +154,6 @@ fn legacy_open_propagates_a_storage_failure() {
         .get_or_create(NonceStreamId([1; 16]), &mut Draws::new())
         .is_err());
 }
+
+#[path = "generations/continuity.rs"]
+mod continuity;

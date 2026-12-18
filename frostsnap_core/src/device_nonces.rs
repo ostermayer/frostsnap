@@ -5,7 +5,9 @@ mod sync;
 
 pub use authority::MAX_NONCE_SKIP;
 pub(crate) use authority::{Binding, Permit};
-pub use storage::{GenerationSigningState, GenerationSlot, SlotVersion, GENERATION_SLOTS};
+pub use storage::{
+    GenerationContinuity, GenerationSigningState, GenerationSlot, SlotVersion, GENERATION_SLOTS,
+};
 pub use sync::MAX_GENERATION_ITEMS;
 
 use crate::{
@@ -187,6 +189,8 @@ pub struct SigningState {
 
 pub trait NonceStreamSlot {
     fn read_slot_versioned(&mut self) -> Option<SlotVersion>;
+    /// Return Err only when the old slot is intact. An uncertain commit must
+    /// invalidate the running generation before handling another request.
     fn write_slot_versioned(&mut self, value: &SlotVersion) -> Result<(), NoncesUnavailable>;
 
     fn read_slot(&mut self) -> Option<SecretNonceSlot> {
@@ -268,7 +272,7 @@ pub trait NonceStreamSlot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct AbSlots<S> {
     slots: Vec<S>,
     live: Option<GenerationId>,

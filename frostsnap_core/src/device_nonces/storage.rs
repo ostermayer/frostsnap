@@ -90,7 +90,50 @@ impl GenerationSlot {
     }
 }
 
+// A copy can inspect or persist the same slots. It cannot sign from them.
+impl<S: Clone> Clone for AbSlots<S> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            live: None,
+            last_used: self.last_used,
+        }
+    }
+}
+
+/// Keep this single-use value in the running process across a lock.
+/// Never serialize it or rebuild it from a generation id on disk.
+pub struct GenerationContinuity(GenerationId);
+
+impl GenerationContinuity {
+    pub fn generation(&self) -> GenerationId {
+        self.0
+    }
+}
+
 impl<S: NonceStreamSlot> AbSlots<S> {
+    /// Hand off authority to the process-wide session before dropping unlocked state.
+    pub fn suspend_generation(&mut self) -> Option<GenerationContinuity> {
+        self.live.take().map(GenerationContinuity)
+    }
+
+    /// Call only after matching the digest of the sealed bytes last committed
+    /// by this process. A matching id alone cannot distinguish a rollback.
+    pub fn resume_generation(
+        &mut self,
+        continuity: GenerationContinuity,
+    ) -> Result<(), NoncesUnavailable> {
+        self.invalidate_generation();
+        self.checked_slots(continuity.0)?;
+        self.live = Some(continuity.0);
+        Ok(())
+    }
+
+    /// Revoke authority on an uncertain commit. The caller must discard queued work.
+    pub fn invalidate_generation(&mut self) {
+        self.live = None;
+    }
+
     pub fn live_generation(&self) -> Option<GenerationId> {
         self.live
     }
