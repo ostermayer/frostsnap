@@ -11,6 +11,7 @@ use crate::nonce_stream::{GenerationId, NonceStreamSegment};
 
 mod exchange;
 pub use exchange::SyncHandle;
+mod format;
 mod orders;
 mod signing;
 mod sync;
@@ -79,7 +80,8 @@ impl std::error::Error for GenerationError {}
 
 /// Trusted local state. Store atomically with the v1 mutation log. A separate
 /// record keeps the encoding and exhaustive matches of the v1 log intact.
-#[derive(Clone, Debug, Default, PartialEq, bincode::Encode, bincode::Decode)]
+/// The decoder rejects unversioned snapshots and unknown format versions.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GenerationState {
     pub(crate) devices: BTreeMap<DeviceId, DeviceView>,
 }

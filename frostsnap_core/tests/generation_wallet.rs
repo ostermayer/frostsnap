@@ -270,3 +270,6 @@ mod retransmit;
 
 #[path = "wallet/markers.rs"]
 mod markers;
+
+#[path = "wallet/state.rs"]
+mod state;
