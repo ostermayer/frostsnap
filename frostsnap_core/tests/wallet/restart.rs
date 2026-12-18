@@ -151,3 +151,48 @@ fn a_newer_signature_supersedes_an_offline_sync_after_restore() {
     assert_eq!(w.core.generation(id), generation);
     assert_eq!(w.core.nonces_available(id), available);
 }
+
+#[test]
+fn restore_prunes_missing_sessions_and_their_superseded_orders() {
+    let mut w = Wallet::new(1);
+    w.sync(1);
+    let id = w.id();
+    let sent = w.start(1);
+    let unsent = w.start(1);
+    w.request(sent);
+    let mut late = w.snapshot();
+    w.hello(HelloSource::Live, late.clone());
+    late.refused = Some(sent);
+    restart(&mut w);
+    for session in [sent, unsent] {
+        assert!(w.core.get_sign_session(session).is_none());
+        assert_eq!(w.core.session_generation(session, id), None);
+    }
+    assert_eq!(
+        w.core.recv_generation_refusal(id, late),
+        Err(GenerationError::InvalidReply)
+    );
+}
+
+#[test]
+fn restore_prunes_only_reservations_missing_from_the_log() {
+    let mut w = Wallet::new(1);
+    w.sync(1);
+    let id = w.id();
+    let finished = w.start(1);
+    let request = w.request(finished);
+    let share = w.answer(request);
+    w.core.recv_device_message(id, share).unwrap();
+    let active = w.start(1);
+    let absent = w.start(1);
+    let saved = w.core.generation_state().unwrap().clone();
+    w.core.cancel_sign_session(absent);
+    w.core.restore_generation_state(saved);
+    for session in [finished, active] {
+        assert_eq!(
+            w.core.session_generation(session, id),
+            w.core.generation(id)
+        );
+    }
+    assert_eq!(w.core.session_generation(absent, id), None);
+}

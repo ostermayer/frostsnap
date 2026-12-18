@@ -157,6 +157,7 @@ impl FrostCoordinator {
             self.nonce_cache.drop_legacy_streams(*id);
         }
         self.nonce_cache.generations = state;
+        self.prune_reservations();
     }
 
     pub fn signer_protocol(&self, id: DeviceId) -> SignerProtocol {
