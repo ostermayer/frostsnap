@@ -44,16 +44,13 @@ impl NonceStreamSegment {
     }
 
     pub fn delete_up_to(&mut self, up_to_but_not_including: u32) -> bool {
-        let mut changed = false;
-        let to_delete = up_to_but_not_including.saturating_sub(self.index);
-        debug_assert!(to_delete as usize <= self.nonces.len());
-        debug_assert!((to_delete as usize + self.index as usize) < u32::MAX as usize);
-        for _ in 0..to_delete {
-            self.nonces.pop_front();
-            self.index += 1;
-            changed = true;
+        let count = up_to_but_not_including.saturating_sub(self.index) as usize;
+        if count == 0 || count > self.nonces.len() || up_to_but_not_including == u32::MAX {
+            return false;
         }
-        changed
+        self.nonces.drain(..count);
+        self.index = up_to_but_not_including;
+        true
     }
 
     fn _extend(

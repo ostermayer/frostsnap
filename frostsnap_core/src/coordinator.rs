@@ -411,8 +411,12 @@ impl FrostCoordinator {
                 if start >= up_to_but_not_including {
                     return None;
                 }
-                self.nonce_cache
-                    .consume(device_id, stream_id, up_to_but_not_including);
+                if !self
+                    .nonce_cache
+                    .consume(device_id, stream_id, up_to_but_not_including)
+                {
+                    return None;
+                }
             }
             Restoration(inner) => {
                 return self
@@ -1696,8 +1700,7 @@ impl ActiveSignSession {
             stream_id: nonce_segment.stream_id,
             up_to_but_not_including: nonce_segment
                 .index
-                .checked_add(self.init.group_request.n_signatures() as _)
-                .expect("no overflow"),
+                .checked_add(self.init.group_request.n_signatures().try_into().ok()?)?,
         })
     }
 

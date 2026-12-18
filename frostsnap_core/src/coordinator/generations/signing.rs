@@ -48,6 +48,9 @@ impl FrostCoordinator {
         let invalid = GenerationError::InvalidRequest;
         let state = self.active_signing_sessions.get(&session).ok_or(invalid)?;
         let nonces = *state.init.nonces.get(&device).ok_or(invalid)?;
+        if self.view(device).is_ok() && state.received_from().any(|id| id == device) {
+            return Err(invalid);
+        }
         let consume = state.consume_nonces(device).ok_or(invalid)?;
         let key = &self.keys.get(&state.key_id).ok_or(invalid)?.complete_key;
         let group_sign_req = state.init.group_request.clone();
@@ -80,7 +83,12 @@ impl FrostCoordinator {
         let (request_sign, consume) =
             self.prepare_device_request(session_id, device_id, encryption_key)?;
         if let Ok(view) = self.view_mut(device_id) {
-            view.mark_sent(session_id, &request_sign.device_sign_req)?;
+            if !view.mark_sent(session_id, &request_sign)? {
+                return Ok(RequestDeviceSign {
+                    device_id,
+                    request_sign,
+                });
+            }
         }
         // Stage consumption first. The v1 SentSignReq replay also consumes the
         // reservation, which would otherwise suppress the key-independent log entry.
@@ -162,20 +170,27 @@ impl DeviceView {
     fn mark_sent(
         &mut self,
         session: SignSessionId,
-        request: &DeviceSignReq,
-    ) -> Result<(), GenerationError> {
+        request: &RequestSign,
+    ) -> Result<bool, GenerationError> {
         let invalid = GenerationError::InvalidRequest;
         let reservation = self.reservations.get(&session).ok_or(invalid)?;
         if Some(reservation.generation) != self.current() {
             return Err(invalid);
         }
-        let digest = request.request_digest(session).map_err(|_| invalid)?;
+        let req = &request.device_sign_req;
+        let digest = req.request_digest(session).map_err(|_| invalid)?;
         if let Some((_, saved)) = reservation.sent {
-            return (saved == digest).then_some(()).ok_or(invalid);
+            return (saved == digest).then_some(false).ok_or(invalid);
+        }
+        let stream = self.streams.get(&req.nonces.stream_id).ok_or(invalid)?;
+        if stream.index != req.nonces.index
+            || request.group_sign_req.n_signatures() > usable_count(stream)
+        {
+            return Err(GenerationError::InvalidWindow);
         }
         let order = self.issue()?;
         self.reservations.get_mut(&session).ok_or(invalid)?.sent = Some((order, digest));
-        Ok(())
+        Ok(true)
     }
 }
 

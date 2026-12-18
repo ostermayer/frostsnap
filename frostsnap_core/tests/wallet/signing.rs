@@ -271,3 +271,27 @@ fn completed_session_keeps_its_generation_until_forgotten() {
     assert_eq!(w.core.session_generation(session, id), None);
     assert!(w.core.generation(id).is_some());
 }
+
+#[test]
+fn only_resend_to_a_signer_still_owing_a_share() {
+    let mut w = Wallet::new(2);
+    w.sync(1);
+    let second = *w.signers.keys().last().unwrap();
+    let session = w.start(1);
+    answer_second(&mut w, session);
+    let before = w.core.clone();
+    assert!(w
+        .core
+        .try_request_device_sign(session, second, TEST_ENCRYPTION_KEY)
+        .is_err());
+    assert_eq!(w.core, before);
+}
+
+#[test]
+fn an_unavailable_index_never_drains_a_window() {
+    let mut w = Wallet::new(1);
+    let mut window = w.snapshot().segments.remove(0);
+    let saved = window.clone();
+    assert!(!window.delete_up_to(u32::MAX));
+    assert_eq!(window, saved);
+}

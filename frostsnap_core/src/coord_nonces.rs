@@ -127,13 +127,6 @@ impl NonceCache {
     ) -> bool {
         if let Some(device_streams) = self.streams_mut(device_id) {
             if let Some(local_segment) = device_streams.get_mut(&stream_id) {
-                assert!(
-                    local_segment.index <= up_to_but_not_including,
-                    "tried to consume no nonces since counter {} was greater than consumption point {}",
-                    local_segment.index,
-                    up_to_but_not_including
-                );
-
                 return local_segment.delete_up_to(up_to_but_not_including);
             }
         }
