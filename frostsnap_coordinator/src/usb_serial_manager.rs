@@ -10,7 +10,7 @@ use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
 use frostsnap_comms::signer_protocol::{
-    validate_signer_name, SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS,
+    validate_signer_name, AnnouncementError, SignerAnnouncement,
 };
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
@@ -95,11 +95,7 @@ fn has_frostsnap_usb_id(desc: &PortDesc) -> bool {
 /// protocol version this app doesn't speak. An unsupported signer must never reach Ready or be sent
 /// requests it might misread.
 fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
-    if let Err(e) = announcement.validate() {
-        return Some(e.to_string());
-    }
-    (!SUPPORTED_SIGNER_PROTOCOLS.contains(&announcement.protocol))
-        .then(|| format!("protocol {} is not supported", announcement.protocol))
+    announcement.validate().err().map(|e| e.to_string())
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -909,7 +905,10 @@ impl UsbSerialManager {
             .flatten();
         match (name, announcement.validate()) {
             (Some(name), _) => name.clone(),
-            (None, Ok(())) => format!("{} {}", announcement.maker, announcement.model),
+            // UnsupportedProtocol is reported only after validating all display fields.
+            (None, Ok(()) | Err(AnnouncementError::UnsupportedProtocol(_))) => {
+                format!("{} {}", announcement.maker, announcement.model)
+            }
             (None, Err(_)) => "an unsupported signer".to_string(),
         }
     }
