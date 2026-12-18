@@ -9,7 +9,8 @@ use alloc::sync::Arc as Shared;
 
 pub const MAX_GENERATION_ITEMS: u32 = 90;
 
-/// A v2 batch can only leave the signer through the final live-slot check.
+/// Opaque handle to a signer-owned batch. Only public nonces leave the
+/// signer, after the final live-slot check.
 ///
 /// ```compile_fail
 /// fn legacy(jobs: frostsnap_core::device_nonces::GenerationJobs) {
@@ -18,7 +19,6 @@ pub const MAX_GENERATION_ITEMS: u32 = 90;
 /// ```
 #[derive(Debug, PartialEq)]
 pub struct GenerationJobs {
-    batch: NonceJobBatch,
     ticket: Ticket,
 }
 
@@ -37,6 +37,14 @@ impl PartialEq for Ticket {
 pub(super) struct Active {
     ticket: Ticket,
     sync: PendingSync,
+    batch: NonceJobBatch,
+}
+
+#[cfg(test)]
+impl Active {
+    pub(super) fn seed_job_count(&self) -> usize {
+        self.batch.tasks.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +147,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             self.active = Some(Active {
                 ticket: Ticket::default(),
                 sync,
+                batch: NonceJobBatch::new(Vec::new()),
             });
         }
         let active = self.active.as_ref()?;
@@ -146,7 +155,6 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             return None;
         }
         Some(GenerationJobs {
-            batch: NonceJobBatch::new(Vec::new()),
             ticket: active.ticket.clone(),
         })
     }
@@ -167,14 +175,14 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         }
     }
 
-    fn finish_reply(&mut self, sync: PendingSync, batch: &mut NonceJobBatch) -> GenerationNonces {
-        self.active = None;
+    fn finish_reply(&mut self, work: Active) -> GenerationNonces {
+        let sync = work.sync;
         if sync.refused.is_some() {
             self.refusals.pop_front();
         } else {
             self.pending.pop_front();
         }
-        let tasks = core::mem::take(&mut batch.tasks);
+        let tasks = work.batch.tasks;
         GenerationNonces {
             generation: sync.generation,
             refused: sync.refused,
@@ -187,24 +195,29 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         jobs: &mut GenerationJobs,
         prf: &mut impl DeviceSecretDerivation,
     ) -> Result<Option<GenerationNonces>, NoncesUnavailable> {
-        let batch = &mut jobs.batch;
-        let sync = self
+        let invalid = NoncesUnavailable::InvalidGeneration;
+        if self.active.as_ref().is_none_or(|a| a.ticket != jobs.ticket) {
+            return Err(invalid);
+        }
+        // Only retain unfinished work under live authority. On any error
+        // dropping the batch wipes its seeds and leaves the request queued.
+        let mut work = self
             .active
-            .as_ref()
-            .filter(|a| a.ticket == jobs.ticket && Some(a.sync.generation) == self.live)
-            .ok_or(NoncesUnavailable::InvalidGeneration)?
-            .sync;
+            .take()
+            .ok_or(NoncesUnavailable::InvalidGeneration)?;
+        if Some(work.sync.generation) != self.live {
+            return Err(invalid);
+        }
+        let batch = &mut work.batch;
+        let wide = work.sync.wide;
         if batch.tasks.is_empty() {
-            batch.tasks = self.window_jobs(sync.wide)?;
+            batch.tasks = self.window_jobs(wide)?;
         }
-        if !batch.do_work(prf) {
+        if !batch.do_work(prf) || batch.refresh(&self.live_slots()?, wide) {
+            self.active = Some(work);
             return Ok(None);
         }
-        let live = self.live_slots()?;
-        if batch.refresh(&live, sync.wide) {
-            return Ok(None);
-        }
-        Ok(Some(self.finish_reply(sync, batch)))
+        Ok(Some(self.finish_reply(work)))
     }
 }
 
