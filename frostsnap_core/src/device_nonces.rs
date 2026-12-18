@@ -145,6 +145,13 @@ impl NonceJobBatch {
 /// This is passed through HMAC to derive the actual ChaChaSeed.
 pub type RatchetSeedMaterial = [u8; 32];
 
+/// Seed for the nonce generator. Keep raw seed access out of the public API.
+///
+/// ```compile_fail,E0599
+/// use frostsnap_core::device_nonces::ChaChaSeed;
+/// let seed = ChaChaSeed::from_bytes([0; 32]);
+/// let _ = seed.as_bytes();
+/// ```
 #[derive(bincode::Encode, bincode::Decode, Copy, Clone, PartialEq)]
 pub struct ChaChaSeed([u8; 32]);
 
@@ -164,10 +171,6 @@ impl ChaChaSeed {
     /// Only for deserialization or when we ratchet up
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
-    }
-
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
     }
 }
 
