@@ -634,17 +634,9 @@ impl FrostCoordinator {
         match message {
             DeviceToCoordinatorMessage::Signing(
                 crate::message::signing::DeviceSigning::GenerationNonces(reply),
-            ) => {
-                let effect = self
-                    .recv_generation_refusal(from, reply)
-                    .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
-                if effect == generations::GenerationEffect::Ignored {
-                    return Ok(vec![]);
-                }
-                Ok(vec![CoordinatorSend::ToUser(
-                    CoordinatorToUserMessage::ReplenishedNonces { device_id: from },
-                )])
-            }
+            ) => self
+                .generation_reply(from, reply)
+                .map_err(|e| Error::coordinator_invalid_message(message_kind, e)),
             DeviceToCoordinatorMessage::Signing(
                 crate::message::signing::DeviceSigning::NonceResponse { segments },
             ) => {

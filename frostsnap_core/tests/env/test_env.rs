@@ -199,6 +199,7 @@ impl Env for TestEnv {
                     _ => { /* ignored */ }
                 }
             }
+            CoordinatorToUserMessage::NonceSyncFinished { .. } => {}
             CoordinatorToUserMessage::ReplenishedNonces { device_id } => {
                 self.received_nonce_replenishes.insert(device_id);
             }

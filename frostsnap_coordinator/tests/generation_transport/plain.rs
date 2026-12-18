@@ -53,3 +53,51 @@ fn drain_a_cancelled_reply_before_reusing_the_channel() {
     assert!(p.core.generation(p.id).is_none());
     p.sync();
 }
+
+#[test]
+fn generic_receive_credits_only_the_matching_exchange() {
+    let mut p = Pair::connect();
+    let mut protocol = plain(&mut p);
+    let reply = p.reply(&mut protocol);
+    let expected = reply.generation;
+    let msg = DeviceSigning::GenerationNonces(reply);
+    let out = p
+        .core
+        .recv_device_message(p.id, msg.clone().into())
+        .unwrap();
+    assert_eq!(p.core.generation(p.id), Some(expected));
+    assert_eq!(out.len(), 1);
+    for event in out {
+        let CoordinatorSend::ToUser(event) = event else {
+            panic!()
+        };
+        assert!(protocol.process_to_user_message(event));
+    }
+    assert!(matches!(
+        protocol.is_complete(),
+        Some(frostsnap_coordinator::Completion::Success)
+    ));
+    assert!(p.core.recv_device_message(p.id, msg.into()).is_err());
+}
+
+#[test]
+fn generic_receive_drains_a_cancelled_exchange_without_applying() {
+    let mut p = Pair::connect();
+    let mut protocol = plain(&mut p);
+    let reply = p.reply(&mut protocol);
+    protocol.cancel();
+    let msg = DeviceSigning::GenerationNonces(reply);
+    let out = p.core.recv_device_message(p.id, msg.into()).unwrap();
+    for event in out {
+        let CoordinatorSend::ToUser(event) = event else {
+            panic!()
+        };
+        assert!(protocol.process_to_user_message(event));
+    }
+    assert!(p.core.generation(p.id).is_none());
+    assert!(matches!(
+        protocol.is_complete(),
+        Some(frostsnap_coordinator::Completion::Abort { .. })
+    ));
+    p.sync();
+}

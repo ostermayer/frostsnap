@@ -61,6 +61,32 @@ impl FrostCoordinator {
         }
     }
 
+    pub(in crate::coordinator) fn generation_reply(
+        &mut self,
+        from: DeviceId,
+        reply: GenerationNonces,
+    ) -> Result<Vec<CoordinatorSend>, GenerationError> {
+        if reply.refused.is_some() {
+            let effect = self.recv_generation_refusal(from, reply)?;
+            if effect == GenerationEffect::Ignored {
+                return Ok(vec![]);
+            }
+            return Ok(vec![CoordinatorSend::ToUser(
+                CoordinatorToUserMessage::ReplenishedNonces { device_id: from },
+            )]);
+        }
+        let ticket = self
+            .sync_exchanges
+            .get(&from)
+            .and_then(Option::as_ref)
+            .ok_or(GenerationError::InvalidReply)?
+            .ticket;
+        let effect = self.recv_nonce_sync(from, &ticket, reply)?;
+        Ok(vec![CoordinatorSend::ToUser(
+            CoordinatorToUserMessage::NonceSyncFinished { ticket, effect },
+        )])
+    }
+
     /// An offline import supplies its saved wallet ticket even after restart.
     /// Never pair a file with a ticket inferred from the device id.
     pub fn recv_nonce_sync(

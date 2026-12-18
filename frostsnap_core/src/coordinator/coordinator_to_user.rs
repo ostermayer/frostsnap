@@ -9,6 +9,10 @@ pub enum CoordinatorToUserMessage {
     },
     Signing(CoordinatorToUserSigningMessage),
     Restoration(super::restoration::ToUserRestoration),
+    NonceSyncFinished {
+        ticket: generations::NonceSync,
+        effect: generations::GenerationEffect,
+    },
     ReplenishedNonces {
         device_id: DeviceId,
     },

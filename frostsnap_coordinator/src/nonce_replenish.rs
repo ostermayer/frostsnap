@@ -92,6 +92,11 @@ impl NonceReplenishProtocol {
         }
         let ticket = self.syncs.get(&from).ok_or(GenerationError::InvalidReply)?;
         let effect = core.recv_nonce_sync(from, &ticket.ticket(), reply)?;
+        self.finish_sync(from, effect);
+        Ok(effect)
+    }
+
+    fn finish_sync(&mut self, from: DeviceId, effect: GenerationEffect) {
         self.syncs.remove(&from);
         if effect == GenerationEffect::Ignored {
             self.awaiting_response.remove(&from);
@@ -99,7 +104,6 @@ impl NonceReplenishProtocol {
         } else {
             self.complete_streams(from, GENERATION_SLOTS as u32);
         }
-        Ok(effect)
     }
 
     fn complete_streams(&mut self, id: DeviceId, count: u32) {
@@ -155,6 +159,14 @@ impl UiProtocol for NonceReplenishProtocol {
     }
 
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
+        if let CoordinatorToUserMessage::NonceSyncFinished { ticket, effect } = message {
+            let id = ticket.device_id();
+            if self.syncs.get(&id).map(SyncHandle::ticket) != Some(ticket) {
+                return false;
+            }
+            self.finish_sync(id, effect);
+            return true;
+        }
         if let CoordinatorToUserMessage::ReplenishedNonces { device_id } = message {
             if self.syncs.contains_key(&device_id) {
                 return false;
