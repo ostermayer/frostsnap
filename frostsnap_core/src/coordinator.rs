@@ -622,6 +622,12 @@ impl FrostCoordinator {
         let message_kind = message.kind();
         match message {
             DeviceToCoordinatorMessage::Signing(
+                crate::message::signing::DeviceSigning::GenerationNonces(_),
+            ) => Err(Error::coordinator_invalid_message(
+                message_kind,
+                "this coordinator cannot accept signer generations",
+            )),
+            DeviceToCoordinatorMessage::Signing(
                 crate::message::signing::DeviceSigning::NonceResponse { segments },
             ) => {
                 let mut outgoing = vec![];

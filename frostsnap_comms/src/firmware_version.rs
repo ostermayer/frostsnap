@@ -61,6 +61,7 @@ impl VersionNumber {
             upgrade_digest_no_sig: *self > V0_0_1,
             check_backup: *self >= V0_3_0,
             genuine_check: *self > V0_4_0,
+            nonce_generations: false,
         }
     }
 }
@@ -73,6 +74,8 @@ pub struct FirmwareFeatures {
     pub check_backup: bool,
     /// Device answers `CoordinatorSendBody::GenuineCheck`
     pub genuine_check: bool,
+    /// The signer chooses its nonce streams and retires them together.
+    pub nonce_generations: bool,
 }
 
 impl FirmwareFeatures {
@@ -81,6 +84,8 @@ impl FirmwareFeatures {
             upgrade_digest_no_sig: true,
             check_backup: true,
             genuine_check: true,
+            // Unknown Frostsnap firmware still uses coordinator-named streams.
+            nonce_generations: false,
         }
     }
 }

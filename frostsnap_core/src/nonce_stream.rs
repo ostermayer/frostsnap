@@ -153,6 +153,12 @@ impl core::fmt::Display for NonceSegmentIncompatible {
 #[cfg(feature = "std")]
 impl std::error::Error for NonceSegmentIncompatible {}
 
+/// The generation a signer opened before publishing any streams.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, bincode::Encode, bincode::Decode,
+)]
+pub struct GenerationId(pub [u8; 16]);
+
 /// A way to index nonces on a device.
 /// Each device can produce a sequence of random nonces for any requested stream id
 #[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]

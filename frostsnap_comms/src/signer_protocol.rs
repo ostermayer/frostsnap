@@ -20,14 +20,20 @@ impl core::fmt::Display for SignerProtocolVersion {
 /// factory attestation.
 pub const SIGNER_PROTOCOL_V1: SignerProtocolVersion = SignerProtocolVersion(1);
 
+/// Signer Protocol, OpenFROST generations. OpenFROST reserves 0x4f00 through 0x4fff.
+pub const SIGNER_PROTOCOL_OPENFROST_GENERATIONS: SignerProtocolVersion =
+    SignerProtocolVersion(0x4f02);
+
 /// The versions this build speaks.
-pub const SUPPORTED_SIGNER_PROTOCOLS: &[SignerProtocolVersion] = &[SIGNER_PROTOCOL_V1];
+pub const SUPPORTED_SIGNER_PROTOCOLS: &[SignerProtocolVersion] =
+    &[SIGNER_PROTOCOL_V1, SIGNER_PROTOCOL_OPENFROST_GENERATIONS];
 
 impl SignerProtocolVersion {
     /// What a signer speaking this version supports, or `None` if this build doesn't speak it.
     pub fn features(self) -> Option<FirmwareFeatures> {
         match self {
-            SIGNER_PROTOCOL_V1 => Some(FirmwareFeatures {
+            SIGNER_PROTOCOL_V1 | SIGNER_PROTOCOL_OPENFROST_GENERATIONS => Some(FirmwareFeatures {
+                nonce_generations: self == SIGNER_PROTOCOL_OPENFROST_GENERATIONS,
                 upgrade_digest_no_sig: false,
                 check_backup: true,
                 genuine_check: false,
@@ -56,6 +62,7 @@ pub struct SignerAnnouncement {
 /// Why an announcement was refused. Each carries the name of the field at fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnouncementError {
+    UnsupportedProtocol(SignerProtocolVersion),
     Empty(&'static str),
     TooLong(&'static str),
     NotPrintableAscii(&'static str),
@@ -65,6 +72,9 @@ pub enum AnnouncementError {
 impl core::fmt::Display for AnnouncementError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            AnnouncementError::UnsupportedProtocol(version) => {
+                write!(f, "protocol {version} is not supported")
+            }
             AnnouncementError::Empty(field) => write!(f, "{field} is empty"),
             AnnouncementError::TooLong(field) => write!(f, "{field} is too long"),
             AnnouncementError::NotPrintableAscii(field) => {
@@ -89,6 +99,9 @@ impl SignerAnnouncement {
         ];
         for (field, value) in fields {
             check_shown_text(field, value, ANNOUNCE_FIELD_MAX)?;
+        }
+        if !SUPPORTED_SIGNER_PROTOCOLS.contains(&self.protocol) {
+            return Err(AnnouncementError::UnsupportedProtocol(self.protocol));
         }
         Ok(())
     }
@@ -470,6 +483,7 @@ mod test {
         assert_eq!(
             SIGNER_PROTOCOL_V1.features(),
             Some(FirmwareFeatures {
+                nonce_generations: false,
                 upgrade_digest_no_sig: false,
                 check_backup: true,
                 genuine_check: false,

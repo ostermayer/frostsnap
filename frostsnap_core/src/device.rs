@@ -272,6 +272,9 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     ) -> MessageResult<Vec<DeviceSend>> {
         use CoordinatorToDeviceMessage::*;
         match message.clone() {
+            Signing(signing::CoordinatorSigning::SyncNonceStreams(_)) => Err(
+                Error::signer_invalid_message(&message, "signer does not use generations"),
+            ),
             Signing(signing::CoordinatorSigning::OpenNonceStreams(open_nonce_stream)) => {
                 let mut tasks = vec![];
                 // we need to order prioritize streams that already exist since not getting a
