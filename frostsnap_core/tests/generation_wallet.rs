@@ -181,3 +181,28 @@ mod signing;
 
 #[path = "wallet/order.rs"]
 mod order;
+
+#[test]
+fn warnings_reach_the_wallet_through_hello_sync_and_refusal() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let old = w.snapshot();
+    w.hello(HelloSource::Live, old.clone());
+    w.rotate();
+    let new = w.snapshot();
+    w.hello(HelloSource::Live, new.clone());
+    assert!(w.core.take_generation_warnings().next().is_none());
+    w.hello(HelloSource::Live, old.clone());
+    let ticket = w.core.sync_nonce_streams(id, 1).unwrap();
+    w.core.recv_nonce_sync(id, &ticket, new).unwrap();
+    w.hello(HelloSource::Live, old);
+    let session = w.start(1);
+    let req = w.request(session);
+    let refusal = w.answer(req);
+    w.core.recv_device_message(id, refusal).unwrap();
+    assert_eq!(
+        w.core.take_generation_warnings().collect::<Vec<_>>(),
+        [(id, TWO_COPIES_WARNING); 4]
+    );
+    assert!(w.core.take_generation_warnings().next().is_none());
+}

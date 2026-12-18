@@ -641,9 +641,6 @@ impl FrostCoordinator {
                 if effect == generations::GenerationEffect::Ignored {
                     return Ok(vec![]);
                 }
-                if effect == generations::GenerationEffect::TwoCopies {
-                    self.generation_warnings.push(from);
-                }
                 Ok(vec![CoordinatorSend::ToUser(
                     CoordinatorToUserMessage::ReplenishedNonces { device_id: from },
                 )])

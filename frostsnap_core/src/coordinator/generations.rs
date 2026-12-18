@@ -127,7 +127,8 @@ impl DeviceView {
 }
 
 impl FrostCoordinator {
-    /// Refusals received through recv_device_message use this path to alert the user.
+    /// Drain after processing replies. Each accepted return to a replaced
+    /// generation produces one warning, including refusals and live hellos.
     pub fn take_generation_warnings(
         &mut self,
     ) -> impl Iterator<Item = (DeviceId, &'static str)> + '_ {

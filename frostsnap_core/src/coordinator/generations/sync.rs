@@ -180,6 +180,9 @@ impl FrostCoordinator {
                 view.streams.insert(segment.stream_id, segment);
             }
         }
+        if effect == GenerationEffect::TwoCopies {
+            self.generation_warnings.push(from);
+        }
         Ok(effect)
     }
 
