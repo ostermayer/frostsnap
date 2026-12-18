@@ -101,9 +101,10 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             req.generation == self.live
                 && (NONCE_BATCH_SIZE + 1..=MAX_GENERATION_ITEMS).contains(&w.count)
         });
-        let tasks = self.window_jobs(wide)?;
+        // Validate now but defer copying seeds until the first poll.
+        self.live_slots()?;
         self.pending = Some(alloc::boxed::Box::new(GenerationJobs {
-            batch: NonceJobBatch::new(tasks),
+            batch: NonceJobBatch::new(Vec::new()),
             sync: Some(PendingSync {
                 generation,
                 wide,
