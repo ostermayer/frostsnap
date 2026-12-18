@@ -13,7 +13,7 @@ rand_chacha = { workspace = true }
 frostsnap_macros = { workspace = true }
 frost_backup = { workspace = true, default-features = false }
 sha2.workspace = true
-chacha20 = { version = "0.9", default-features = false }
+chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
 cipher = { version = "0.4", features = [ "rand_core" ], default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 serde = { workspace = true }

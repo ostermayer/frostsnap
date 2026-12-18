@@ -35,7 +35,7 @@ pub use secret_derivation::*;
 /// The number of nonces the device will give out at a time.
 pub const NONCE_BATCH_SIZE: u32 = 30;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FrostSigner<S = MemoryNonceSlot> {
     keypair: KeyPair,
     keys: BTreeMap<KeyId, KeyData>,
@@ -46,6 +46,14 @@ pub struct FrostSigner<S = MemoryNonceSlot> {
     restoration: restoration::State,
     pub keygen_fingerprint: Fingerprint,
     pub nonce_batch_size: u32,
+}
+
+impl<S> core::fmt::Debug for FrostSigner<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FrostSigner")
+            .field("nonce_mode", &self.nonce_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

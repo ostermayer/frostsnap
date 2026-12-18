@@ -58,11 +58,11 @@ impl<T: DevicePrf + ?Sized> DeviceSecretDerivation for T {
         index: u32,
         seed_material: &[u8; 32],
     ) -> [u8; 32] {
-        let mut input = [0u8; 52];
+        let mut input = zeroize::Zeroizing::new([0u8; 52]);
         input[..16].copy_from_slice(nonce_stream_id.to_bytes().as_slice());
         input[16..20].copy_from_slice(&index.to_be_bytes());
         input[20..52].copy_from_slice(seed_material);
-        self.prf_domain("nonce-seed", &input)
+        self.prf_domain("nonce-seed", &*input)
     }
 }
 

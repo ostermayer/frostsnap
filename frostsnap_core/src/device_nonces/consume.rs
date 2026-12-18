@@ -11,11 +11,11 @@ pub(super) fn save_legacy(
     if &saved != staged {
         return Err(NoncesUnavailable::Storage);
     }
-    let state = saved
+    let mut state = saved
         .signing_state
         .take()
         .ok_or(NoncesUnavailable::Storage)?;
-    Ok(state.signature_shares)
+    Ok(core::mem::take(&mut state.signature_shares))
 }
 
 impl SecretNonceSlot {
@@ -51,9 +51,6 @@ impl SecretNonceSlot {
             prf,
         )?;
         self.last_used = last_used;
-        if let Some(state) = &mut self.signing_state {
-            storage::wipe_shares(&mut state.signature_shares);
-        }
         self.signing_state = Some(SigningState {
             session_id,
             signature_shares: shares,

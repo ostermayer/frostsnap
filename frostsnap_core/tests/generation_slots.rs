@@ -157,3 +157,38 @@ fn legacy_open_propagates_a_storage_failure() {
 
 #[path = "generations/continuity.rs"]
 mod continuity;
+
+#[test]
+fn legacy_debug_redaction() {
+    let slot = legacy();
+    let saved = slot.signing_state.as_ref().unwrap();
+    assert_eq!(format!("{saved:?}"), "SigningState(..)");
+    assert_eq!(format!("{slot:?}"), "SecretNonceSlot(..)");
+}
+
+#[test]
+fn signer_debug_redaction() {
+    let signer = frostsnap_core::device::FrostSigner::new_random(&mut Draws::new().rng, 4);
+    let debug = format!("{signer:?}");
+    assert!(!debug.contains("keypair"));
+    assert!(!debug.contains("nonce_slots"));
+}
+
+#[test]
+fn cipher_zeroizes_on_drop() {
+    fn require_wipe<T: zeroize::ZeroizeOnDrop>() {}
+    require_wipe::<chacha20::ChaCha20>();
+}
+
+#[test]
+fn detached_legacy_signing_state_owns_its_share_wipe() {
+    use zeroize::Zeroize;
+    fn require_wipe<T: zeroize::ZeroizeOnDrop>() {}
+    require_wipe::<SigningState>();
+    let mut saved = legacy().signing_state.take().unwrap();
+    saved.zeroize();
+    assert_eq!(
+        saved.signature_shares,
+        [schnorr_fun::frost::SignatureShare::zero()]
+    );
+}

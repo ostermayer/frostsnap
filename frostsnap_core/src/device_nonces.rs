@@ -171,7 +171,7 @@ impl ChaChaSeed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
+#[derive(Clone, PartialEq, bincode::Encode, bincode::Decode)]
 pub struct SecretNonceSlot {
     pub index: u32,
     pub nonce_stream_id: NonceStreamId,
@@ -181,7 +181,7 @@ pub struct SecretNonceSlot {
     pub signing_state: Option<SigningState>,
 }
 
-#[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
+#[derive(Clone, PartialEq, bincode::Encode, bincode::Decode)]
 pub struct SigningState {
     pub session_id: SignSessionId,
     pub signature_shares: Vec<SignatureShare>,

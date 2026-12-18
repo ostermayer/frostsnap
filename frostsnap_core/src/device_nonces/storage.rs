@@ -46,12 +46,35 @@ impl Drop for GenerationSigningState {
     }
 }
 
+impl fmt::Debug for SecretNonceSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretNonceSlot(..)")
+    }
+}
+
+impl fmt::Debug for SigningState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SigningState(..)")
+    }
+}
+
 impl Drop for SecretNonceSlot {
     fn drop(&mut self) {
         self.ratchet_prg_seed_material.zeroize();
-        if let Some(state) = &mut self.signing_state {
-            wipe_shares(&mut state.signature_shares);
-        }
+    }
+}
+
+impl Zeroize for SigningState {
+    fn zeroize(&mut self) {
+        wipe_shares(&mut self.signature_shares);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for SigningState {}
+
+impl Drop for SigningState {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
