@@ -1,7 +1,8 @@
 use super::*;
 use frostsnap_core::{
-    coordinator::{keys::KeyMutation, Mutation, StartSignError},
-    DeviceId,
+    coordinator::{keys::KeyMutation, signing::SigningMutation, Mutation, StartSignError},
+    message::DeviceToCoordinatorMessage,
+    DeviceId, SignSessionId,
 };
 
 fn duplicate(w: &mut Wallet, id: DeviceId) {
@@ -53,4 +54,76 @@ fn reject_a_repeated_index_even_if_the_threshold_is_met() {
     let result = w.core.start_sign(key, w.task(1), &devices, &mut w.rng);
     assert!(matches!(result, Err(StartSignError::DuplicateShareIndex)));
     assert_eq!(w.core, before);
+}
+
+const COPY: DeviceId = DeviceId([9; 33]);
+
+fn with_copy() -> (Wallet, SignSessionId, DeviceToCoordinatorMessage) {
+    let mut w = Wallet::new(2);
+    w.sync(1);
+    duplicate(&mut w, COPY);
+    let session = w.start(1);
+    let req = w.request(session);
+    let share = w.answer(req);
+    assert_eq!(w.core.signer_protocol(COPY), SignerProtocol::V1);
+    (w, session, share)
+}
+
+#[test]
+fn unselected_legacy_device_cannot_submit_a_selected_share() {
+    let (mut w, _, share) = with_copy();
+    let before = w.core.clone();
+    assert!(w.core.recv_device_message(COPY, share).is_err());
+    assert_eq!(w.core, before);
+}
+
+#[test]
+fn unselected_copy_cannot_complete_a_session_by_repeating_a_share() {
+    let (mut w, _, share) = with_copy();
+    w.core.recv_device_message(w.id(), share.clone()).unwrap();
+    let before = w.core.clone();
+    assert!(w.core.recv_device_message(COPY, share).is_err());
+    assert_eq!(w.core, before);
+}
+
+fn replay_selection_with_copy(w: &mut Wallet, id: SignSessionId) {
+    let mut old = w.core.active_signing_sessions_by_ssid()[&id].clone();
+    old.init.nonces.insert(COPY, old.init.nonces[&w.id()]);
+    w.core.cancel_sign_session(id);
+    w.core
+        .apply_mutation(Mutation::Signing(SigningMutation::NewSigningSession(old)))
+        .unwrap();
+}
+
+#[test]
+fn even_a_selected_copy_cannot_supply_an_index_twice() {
+    let (mut w, id, share) = with_copy();
+    w.core.recv_device_message(w.id(), share.clone()).unwrap();
+    replay_selection_with_copy(&mut w, id);
+    let before = w.core.clone();
+    assert!(w.core.recv_device_message(COPY, share).is_err());
+    assert_eq!(w.core, before);
+}
+
+#[test]
+fn replayed_duplicate_indexes_never_complete_or_panic() {
+    let (mut w, id, share) = with_copy();
+    w.core.recv_device_message(w.id(), share.clone()).unwrap();
+    replay_selection_with_copy(&mut w, id);
+    let DeviceToCoordinatorMessage::Signing(DeviceSigning::SignatureShare {
+        signature_shares, ..
+    }) = share
+    else {
+        panic!()
+    };
+    let applied = w.core.apply_mutation(Mutation::Signing(
+        SigningMutation::GotSignatureSharesFromDevice {
+            session_id: id,
+            device_id: COPY,
+            signature_shares,
+        },
+    ));
+    assert!(applied.is_none());
+    assert!(w.core.complete_sign_session(id).is_none());
+    assert!(w.core.finished_signing_sessions().is_empty());
 }

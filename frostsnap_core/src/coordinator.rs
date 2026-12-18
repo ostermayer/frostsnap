@@ -36,6 +36,7 @@ mod coordinator_to_user;
 pub mod generations;
 pub mod keys;
 pub mod restoration;
+mod shares;
 pub mod signing;
 pub use coordinator_to_user::*;
 pub use keys::BeginKeygen;
@@ -354,6 +355,11 @@ impl FrostCoordinator {
                 device_id,
                 ref signature_shares,
             }) => {
+                let active = self.active_signing_sessions.get(&session_id)?;
+                self.share_sender(active, device_id)?;
+                if active.progress.len() != signature_shares.len() {
+                    return None;
+                }
                 let session_state = self.active_signing_sessions.get_mut(&session_id)?;
                 for (progress, share) in session_state.progress.iter_mut().zip(signature_shares) {
                     progress.signature_shares.insert(device_id, *share);
@@ -924,15 +930,11 @@ impl FrostCoordinator {
                 )?;
                 let sessions = &active_sign_session.progress;
                 let n_signatures = sessions.len();
-                let access_structure_ref = active_sign_session.access_structure_ref();
-                let access_structure = self
-                    .get_access_structure(access_structure_ref)
-                    .expect("session exists access structure exists");
                 let mut outgoing = vec![];
-                let signer_index = access_structure.device_to_share_index.get(&from).ok_or(
+                let signer_index = self.share_sender(active_sign_session, from).ok_or(
                     Error::coordinator_invalid_message(
                         message_kind,
-                        "got shares from signer who was not part of the access structure",
+                        "Expected a selected device with its own share index",
                     ),
                 )?;
 
@@ -943,7 +945,7 @@ impl FrostCoordinator {
                 for (session_progress, signature_share) in sessions.iter().zip(signature_shares) {
                     let session = &session_progress.sign_session;
                     let xonly_frost_key = &session_progress.tweaked_frost_key();
-                    if !session.parties().contains(signer_index) {
+                    if !session.parties().contains(&signer_index) {
                         return Err(Error::coordinator_invalid_message(
                             message_kind,
                             "Signer was not a participant for this session",
@@ -952,7 +954,7 @@ impl FrostCoordinator {
 
                     if session
                         .verify_signature_share(
-                            xonly_frost_key.verification_share(*signer_index),
+                            xonly_frost_key.verification_share(signer_index),
                             *signature_share,
                         )
                         .is_err()
@@ -1431,49 +1433,14 @@ impl FrostCoordinator {
         &mut self,
         session_id: SignSessionId,
     ) -> Option<Vec<EncodedSignature>> {
-        let this = &self;
-        let sign_state = this.active_signing_sessions.get(&session_id)?;
-        let sessions = &sign_state.progress;
-
-        let all_finished = sessions.iter().all(|session| {
-            session.signature_shares.len() == sign_state.init.group_request.parties.len()
-        });
-
-        if all_finished {
-            let sessions = &sign_state.progress;
-
-            let signatures: Vec<_> = sessions
-                .iter()
-                .map(|session_progress| {
-                    let sig = session_progress.sign_session.combine_signature_shares(
-                        session_progress
-                            .signature_shares
-                            .iter()
-                            .map(|(_, &share)| share),
-                    );
-
-                    assert!(
-                        session_progress.verify_final_signature(
-                            &Schnorr::<sha2::Sha256, _>::verify_only(),
-                            &sig,
-                        ),
-                        "we have verified the signature shares so combined should be correct"
-                    );
-
-                    sig
-                })
-                .map(EncodedSignature::new)
-                .collect();
-
-            self.mutate(Mutation::Signing(SigningMutation::CloseSignSession {
-                session_id,
-                finished: Some(signatures.clone()),
-            }));
-
-            Some(signatures)
-        } else {
-            None
-        }
+        let active = self.active_signing_sessions.get(&session_id)?;
+        let access = self.get_access_structure(active.access_structure_ref())?;
+        let signatures = active.combine_shares(&access)?;
+        self.mutate(Mutation::Signing(SigningMutation::CloseSignSession {
+            session_id,
+            finished: Some(signatures.clone()),
+        }));
+        Some(signatures)
     }
 
     pub fn cancel_sign_session(&mut self, session_id: SignSessionId) {
