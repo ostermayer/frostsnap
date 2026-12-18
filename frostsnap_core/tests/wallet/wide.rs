@@ -95,3 +95,28 @@ fn a_standard_window_is_not_wide_enough() {
         Err(GenerationError::NeedsSync)
     );
 }
+
+#[test]
+fn preflight_requires_one_free_window_on_every_generation_signer() {
+    let mut w = Wallet::new(2);
+    let first = w.id();
+    let both = w.signers.keys().copied().collect();
+    let check = |w: &Wallet, n| w.core.check_signing_inputs(&both, n);
+    assert_eq!(check(&w, 1), Err(GenerationError::NeedsSync));
+    w.sync(1);
+    assert_eq!(check(&w, 30), Ok(()));
+    assert_eq!(check(&w, COUNT), Err(GenerationError::NeedsSync));
+    let ticket = w.core.sync_nonce_streams(first, COUNT).unwrap();
+    let reply = w.read(first, ticket.request());
+    w.core.recv_nonce_sync(first, &ticket, reply).unwrap();
+    assert_eq!(w.core.check_signing_inputs(&[first].into(), COUNT), Ok(()));
+    assert_eq!(check(&w, COUNT), Err(GenerationError::NeedsSync));
+    w.sync(COUNT);
+    assert_eq!(check(&w, COUNT), Ok(()));
+    let reserved = w.start(COUNT);
+    assert_eq!(check(&w, COUNT), Err(GenerationError::NeedsSync));
+    w.core.cancel_sign_session(reserved);
+    assert_eq!(check(&w, COUNT), Ok(()));
+    assert_eq!(check(&w, 0), Err(GenerationError::InvalidWindow));
+    assert_eq!(check(&w, 91), Err(GenerationError::TooManyInputs));
+}

@@ -67,7 +67,7 @@ impl NonceReplenishProtocol {
         sink: impl Sink<NonceReplenishState> + 'static,
     ) -> Result<Self, GenerationError> {
         if inputs != 0 {
-            core.check_signing_inputs(&devices, inputs)?;
+            core.check_signing_input_limit(&devices, inputs)?;
         }
         let legacy = core.maybe_request_nonce_replenishment(&devices, desired_streams, rng);
         let mut protocol = Self::new(devices.clone(), legacy, sink);

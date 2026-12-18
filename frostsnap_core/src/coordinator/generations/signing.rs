@@ -10,6 +10,28 @@ impl FrostCoordinator {
         devices: &BTreeSet<DeviceId>,
         count: usize,
     ) -> Result<(), GenerationError> {
+        self.check_signing_input_limit(devices, count)?;
+        let reserved = self.all_used_nonce_streams();
+        for device in devices {
+            if let Ok(view) = self.view(*device) {
+                let fits = view
+                    .streams
+                    .iter()
+                    .any(|(id, segment)| !reserved.contains(id) && usable_count(segment) >= count);
+                if !fits {
+                    return Err(GenerationError::NeedsSync);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Before requesting a sync only the input count needs to be valid.
+    pub fn check_signing_input_limit(
+        &self,
+        devices: &BTreeSet<DeviceId>,
+        count: usize,
+    ) -> Result<(), GenerationError> {
         if devices.iter().any(|id| self.view(*id).is_ok()) {
             if count == 0 {
                 return Err(GenerationError::InvalidWindow);
