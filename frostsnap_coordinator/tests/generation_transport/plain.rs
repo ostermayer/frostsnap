@@ -123,3 +123,28 @@ fn check_for_intervening_signatures_at_dispatch() {
         GenerationEffect::Applied
     );
 }
+
+#[test]
+fn an_applied_short_window_does_not_credit_a_wide_request() {
+    let mut p = Pair::connect();
+    p.sync();
+    let mut protocol =
+        NonceReplenishProtocol::for_signers(&mut p.core, [p.id].into(), 4, 31, &mut p.rng, ())
+            .unwrap();
+    let mut reply = p.reply(&mut protocol);
+    for segment in &mut reply.segments {
+        segment.nonces.truncate(30);
+    }
+    let msg = DeviceSigning::GenerationNonces(reply);
+    let events = p.core.recv_device_message(p.id, msg.into()).unwrap();
+    for event in events {
+        let CoordinatorSend::ToUser(event) = event else {
+            panic!()
+        };
+        assert!(protocol.process_to_user_message(event));
+    }
+    assert!(matches!(
+        protocol.is_complete(),
+        Some(frostsnap_coordinator::Completion::Abort { .. })
+    ));
+}

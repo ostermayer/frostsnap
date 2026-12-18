@@ -165,3 +165,63 @@ fn ending_the_original_ticket_also_stops_its_wide_retry() {
     w.sync(COUNT);
     w.start(COUNT);
 }
+
+#[test]
+fn coverage_excludes_a_full_reply_for_a_pending_stream() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    w.sync(1);
+    w.sync(90);
+    let ticket = w.core.sync_nonce_streams(id, COUNT).unwrap();
+    let reply = w.read(id, ticket.request());
+    let session = w.start(COUNT);
+    let stream = w.request(session).device_sign_req.nonces.stream_id;
+    assert_eq!(stream, ticket.request().wide.unwrap().stream_id);
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &ticket, reply),
+        Err(GenerationError::NeedsSync)
+    );
+    assert!(w.core.get_sign_session(session).is_some());
+}
+
+#[test]
+fn coverage_failure_delivers_abandonments_and_sync_status() {
+    for rotate in [false, true] {
+        let mut w = Wallet::new(1);
+        let id = w.id();
+        w.sync(1);
+        w.sync(90);
+        let ticket = w.core.sync_nonce_streams(id, COUNT).unwrap();
+        let session = w.start(COUNT);
+        if rotate {
+            w.rotate();
+        }
+        let mut reply = w.snapshot();
+        if rotate {
+            for segment in &mut reply.segments {
+                segment.index = u32::MAX - 1;
+                segment.nonces.clear();
+            }
+        }
+        let generation = reply.generation;
+        let msg = DeviceSigning::GenerationNonces(reply).into();
+        let events = w.core.recv_device_message(id, msg).unwrap();
+        assert_eq!(w.core.generation(id), Some(generation));
+        assert!(w.core.get_sign_session(session).is_none());
+        assert!(w.core.take_abandonments().next().is_none());
+        assert_incomplete(&events, session, ticket);
+    }
+}
+
+fn assert_incomplete(
+    events: &[CoordinatorSend],
+    session: frostsnap_core::SignSessionId,
+    original: NonceSync,
+) {
+    use CoordinatorSend::ToUser;
+    use CoordinatorToUserMessage::*;
+    assert!(matches!(events, [
+        ToUser(SigningAbandoned {session_id}),
+        ToUser(NonceSyncFinished {ticket, effect})
+    ] if *session_id == session && *ticket == original && *effect == GenerationEffect::AppliedNeedsSync));
+}

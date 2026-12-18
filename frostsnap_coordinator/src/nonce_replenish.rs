@@ -98,7 +98,10 @@ impl NonceReplenishProtocol {
 
     fn finish_sync(&mut self, from: DeviceId, effect: GenerationEffect) {
         self.syncs.remove(&from);
-        if effect == GenerationEffect::Ignored {
+        if matches!(
+            effect,
+            GenerationEffect::Ignored | GenerationEffect::AppliedNeedsSync
+        ) {
             self.awaiting_response.remove(&from);
             self.cancel();
         } else {

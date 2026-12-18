@@ -147,33 +147,46 @@ impl FrostCoordinator {
 
     fn sync_reply(
         &mut self,
-        mut live: SyncHandle,
+        live: SyncHandle,
         reply: GenerationNonces,
     ) -> Result<CoordinatorSend, GenerationError> {
         let id = live.ticket.device;
-        let request = live.ticket.request;
-        let rotated = request.generation != Some(reply.generation);
-        let result = self.recv_nonce_sync(id, &live.ticket, reply);
-        if rotated && result == Err(GenerationError::NeedsSync) {
-            let wide = request.wide.ok_or(GenerationError::NeedsSync)?;
-            // Give the retry its own order and keep the original cancellation
-            // handle and completion ticket for the transport.
-            live.ticket = self.sync_nonce_streams(id, wide.count as usize)?;
-            let next = live.ticket.request;
-            self.track_sync(live)?;
-            return Ok(CoordinatorSend::ToDevice {
-                destinations: [id].into(),
-                message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::SyncNonceStreams(
-                    next,
-                )),
-            });
-        }
+        let rotated = live.ticket.request.generation != Some(reply.generation);
+        let effect = match self.recv_nonce_sync(id, &live.ticket, reply) {
+            Err(GenerationError::NeedsSync) => {
+                if rotated {
+                    if let Some(retry) = self.retry_wide(live.clone()) {
+                        return Ok(retry);
+                    }
+                }
+                // The snapshot already took effect. Return its events even
+                // when the new generation cannot supply a retry window.
+                GenerationEffect::AppliedNeedsSync
+            }
+            other => other?,
+        };
         Ok(CoordinatorSend::ToUser(
             CoordinatorToUserMessage::NonceSyncFinished {
                 ticket: live.original,
-                effect: result?,
+                effect,
             },
         ))
+    }
+
+    fn retry_wide(&mut self, mut live: SyncHandle) -> Option<CoordinatorSend> {
+        let id = live.ticket.device;
+        let wide = live.ticket.request.wide?;
+        // Give the retry its own order but retain the original cancellation
+        // handle and completion ticket for the transport.
+        live.ticket = self.sync_nonce_streams(id, wide.count as usize).ok()?;
+        let next = live.ticket.request;
+        self.track_sync(live).ok()?;
+        Some(CoordinatorSend::ToDevice {
+            destinations: [id].into(),
+            message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::SyncNonceStreams(
+                next,
+            )),
+        })
     }
 
     // Match the entire wallet-issued ticket. An older offline response
@@ -213,7 +226,7 @@ impl FrostCoordinator {
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
-        let covered = Self::covers_window(ticket, &reply);
+        let covered = self.covers_window(ticket, &reply);
         let effect = self.apply_generation(from, ticket.order, ticket.request, reply)?;
         if effect != GenerationEffect::Ignored && !covered {
             return Err(GenerationError::NeedsSync);
@@ -226,9 +239,12 @@ impl FrostCoordinator {
 
     // A sent request can reserve the stream while this sync is in flight.
     // The cache then keeps its old view, so inspect the reply itself.
-    fn covers_window(ticket: &NonceSync, reply: &GenerationNonces) -> bool {
+    fn covers_window(&self, ticket: &NonceSync, reply: &GenerationNonces) -> bool {
         ticket.request.wide.is_none_or(|wide| {
             ticket.request.generation == Some(reply.generation)
+                && !self
+                    .pending_streams(ticket.device)
+                    .contains(&wide.stream_id)
                 && reply.segments.iter().any(|s| {
                     s.stream_id == wide.stream_id && usable_count(s) >= wide.count as usize
                 })

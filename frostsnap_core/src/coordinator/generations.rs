@@ -37,6 +37,8 @@ pub enum HelloSource {
 pub enum GenerationEffect {
     Ignored,
     Applied,
+    /// The snapshot counted but the requested wide window was unavailable.
+    AppliedNeedsSync,
     TwoCopies,
 }
 
