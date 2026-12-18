@@ -101,3 +101,25 @@ fn generic_receive_drains_a_cancelled_exchange_without_applying() {
     ));
     p.sync();
 }
+
+#[test]
+fn check_for_intervening_signatures_at_dispatch() {
+    let mut p = Pair::connect();
+    p.keygen();
+    p.sync();
+    let before = p.core.clone();
+    let mut protocol = plain(&mut p);
+    assert!(before == p.core);
+    let (session, _) = start(&mut p);
+    assert!(protocol.poll().is_empty());
+    assert!(matches!(
+        protocol.poll_with_coordinator(&mut p.core),
+        Err(GenerationError::Pending)
+    ));
+    p.core.cancel_sign_session(session);
+    let reply = p.reply(&mut protocol);
+    assert_eq!(
+        protocol.recv_generation(&mut p.core, p.id, reply).unwrap(),
+        GenerationEffect::Applied
+    );
+}

@@ -47,7 +47,7 @@ impl Pair {
     }
 
     pub(super) fn reply(&mut self, protocol: &mut NonceReplenishProtocol) -> GenerationNonces {
-        let mut messages = protocol.poll();
+        let mut messages = protocol.poll_with_coordinator(&mut self.core).unwrap();
         assert_eq!(messages.len(), 1);
         let CoordinatorSendBody::Core(message) = messages.pop().unwrap().message_body else {
             panic!()

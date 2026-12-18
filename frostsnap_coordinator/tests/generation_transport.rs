@@ -154,7 +154,7 @@ fn mixed_versions_send_one_sync_and_only_legacy_opens() {
         (),
     )
     .unwrap();
-    let messages = protocol.poll();
+    let messages = protocol.poll_with_coordinator(&mut pair.core).unwrap();
     assert_eq!(messages.len(), 2);
     for message in messages {
         check_target(message, legacy, pair.id);

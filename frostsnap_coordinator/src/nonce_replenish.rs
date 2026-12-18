@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct NonceReplenishProtocol {
     state: NonceReplenishState,
     pending_messages: BTreeMap<DeviceId, VecDeque<OpenNonceStreams>>,
+    planned: BTreeMap<DeviceId, usize>,
     syncs: BTreeMap<DeviceId, SyncHandle>,
     awaiting_response: BTreeSet<DeviceId>,
     completed_streams: u32,
@@ -48,6 +49,7 @@ impl NonceReplenishProtocol {
                 abort: false,
             },
             pending_messages,
+            planned: BTreeMap::new(),
             syncs: BTreeMap::new(),
             awaiting_response: BTreeSet::new(),
             completed_streams: 0,
@@ -71,9 +73,7 @@ impl NonceReplenishProtocol {
         let mut protocol = Self::new(devices.clone(), legacy, sink);
         for id in devices {
             if core.signer_protocol(id) == SignerProtocol::OpenFrostGenerations {
-                protocol
-                    .syncs
-                    .insert(id, core.dispatch_nonce_sync(id, inputs)?);
+                protocol.planned.insert(id, inputs);
                 protocol.state.total_streams += GENERATION_SLOTS as u32;
             }
         }
@@ -114,20 +114,41 @@ impl NonceReplenishProtocol {
         }
     }
 
-    fn poll_syncs(&mut self) -> Vec<CoordinatorSendMessage> {
-        let mut messages = Vec::new();
-        for (&id, ticket) in &self.syncs {
-            if self.awaiting_response.insert(id) {
-                let request = CoordinatorSigning::SyncNonceStreams(ticket.ticket().request());
-                let body = CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Signing(request));
-                messages.push(CoordinatorSendMessage::to(id, body));
-            }
+    /// Dispatch generation requests here, with the coordinator locked until
+    /// handoff. Plain UiProtocol::poll only drains the legacy queue.
+    pub fn poll_with_coordinator(
+        &mut self,
+        core: &mut FrostCoordinator,
+    ) -> Result<Vec<CoordinatorSendMessage>, GenerationError> {
+        if self.state.abort {
+            return Ok(self.poll());
         }
-        messages
+        for (&id, &inputs) in &self.planned {
+            core.check_nonce_sync(id, inputs)?;
+        }
+        let mut messages = Vec::new();
+        for (id, inputs) in core::mem::take(&mut self.planned) {
+            let handle = core.dispatch_nonce_sync(id, inputs)?;
+            let request = CoordinatorSigning::SyncNonceStreams(handle.ticket().request());
+            let body = CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Signing(request));
+            messages.push(CoordinatorSendMessage::to(id, body));
+            self.syncs.insert(id, handle);
+            self.awaiting_response.insert(id);
+        }
+        messages.extend(self.poll());
+        Ok(messages)
     }
 
     pub fn emit_state(&self) {
         self.sink.send(self.state.clone());
+    }
+}
+
+impl Drop for NonceReplenishProtocol {
+    fn drop(&mut self) {
+        for handle in self.syncs.values() {
+            handle.cancel();
+        }
     }
 }
 
@@ -179,12 +200,7 @@ impl UiProtocol for NonceReplenishProtocol {
     }
 
     fn poll(&mut self) -> Vec<CoordinatorSendMessage> {
-        let mut messages = if self.state.abort {
-            vec![]
-        } else {
-            self.poll_syncs()
-        };
-
+        let mut messages = Vec::new();
         for (device_id, queue) in &mut self.pending_messages {
             if !self.awaiting_response.contains(device_id) {
                 if let Some(open_nonce_stream) = queue.pop_front() {
