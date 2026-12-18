@@ -8,7 +8,7 @@ pub(crate) use authority::{Binding, Permit};
 pub use storage::{
     GenerationContinuity, GenerationSigningState, GenerationSlot, SlotVersion, GENERATION_SLOTS,
 };
-pub use sync::MAX_GENERATION_ITEMS;
+pub use sync::{GenerationJobs, MAX_GENERATION_ITEMS};
 
 use crate::{
     device::DeviceSecretDerivation,
@@ -29,7 +29,7 @@ use schnorr_fun::{
 use zeroize::Zeroize;
 
 /// A job that generates nonces incrementally, can be polled for work
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct NonceJob {
     pub stream_id: NonceStreamId,
     seed_material: RatchetSeedMaterial,
@@ -98,9 +98,8 @@ impl NonceJob {
 }
 
 /// A batch of nonce generation jobs that will produce a single NonceResponse
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NonceJobBatch {
-    sync: Option<sync::PendingSync>,
     tasks: Vec<NonceJob>,
     current_task_index: usize,
 }
@@ -108,7 +107,6 @@ pub struct NonceJobBatch {
 impl NonceJobBatch {
     pub fn new(tasks: Vec<NonceJob>) -> Self {
         Self {
-            sync: None,
             tasks,
             current_task_index: 0,
         }
@@ -133,10 +131,6 @@ impl NonceJobBatch {
 
     /// Convert completed batch into NonceStreamSegments
     pub fn into_segments(self) -> Vec<NonceStreamSegment> {
-        // A generation response must be checked against the live slots at completion.
-        if self.is_generation() {
-            return Vec::new();
-        }
         assert!(
             self.current_task_index >= self.tasks.len(),
             "into_segments called on unfinished NonceJobBatch ({}/{} tasks complete)",
@@ -276,6 +270,7 @@ pub trait NonceStreamSlot {
 pub struct AbSlots<S> {
     slots: Vec<S>,
     live: Option<GenerationId>,
+    pending: Option<alloc::boxed::Box<GenerationJobs>>,
     last_used: u32,
 }
 
@@ -289,6 +284,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         Self {
             slots,
             live: None,
+            pending: None,
             last_used,
         }
     }
@@ -447,6 +443,7 @@ pub enum NoncesUnavailable {
     WrongStream,
     Empty,
     InvalidGeneration,
+    PendingGeneration,
 
     IndexUsed { current: u32, requested: u32 },
     Overflow,
@@ -466,6 +463,7 @@ impl core::fmt::Display for NoncesUnavailable {
             Self::Missing => f.write_str("missing nonce slot"),
             Self::WrongStream => f.write_str("nonce stream mismatch"),
             Self::Empty => f.write_str("empty signing request"),
+            Self::PendingGeneration => f.write_str("take the pending generation jobs first"),
             Self::InvalidGeneration => f.write_str("no complete live generation"),
             NoncesUnavailable::Overflow => {
                 write!(f, "nonces were requested beyond the final index")

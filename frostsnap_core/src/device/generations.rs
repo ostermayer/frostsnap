@@ -2,7 +2,7 @@ use super::*;
 use crate::nonce_stream::GenerationId;
 use crate::SignTask;
 use alloc::collections::BTreeSet;
-use device_nonces::{Binding, NonceJobBatch, NoncesUnavailable, Permit, MAX_GENERATION_ITEMS};
+use device_nonces::{Binding, GenerationJobs, NoncesUnavailable, Permit, MAX_GENERATION_ITEMS};
 use signing::{CoordinatorSigning, GenerationNonces, SyncNonceStreams};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,10 +29,17 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         self.nonce_slots.open_generation(rng)
     }
 
+    /// After receiving a v2 signing message or approving a prompt, take any
+    /// queued sync or refusal before dispatching another message. These return
+    /// an empty immediate outbox. Only poll_generation can finish the reply.
+    pub fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
+        self.nonce_slots.take_generation_jobs()
+    }
+
     /// Do at most one binonce of work. Only publish the returned snapshot.
     pub fn poll_generation(
         &mut self,
-        jobs: &mut NonceJobBatch,
+        jobs: &mut GenerationJobs,
         prf: &mut impl DeviceSecretDerivation,
     ) -> Result<Option<GenerationNonces>, NoncesUnavailable> {
         if self.nonce_mode != NonceMode::SignerGenerations {
@@ -46,10 +53,8 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         req: SyncNonceStreams,
         refused: Option<SignSessionId>,
     ) -> Result<Vec<DeviceSend>, NoncesUnavailable> {
-        let jobs = self.nonce_slots.sync_jobs(req, refused)?;
-        Ok(vec![DeviceSend::ToUser(Box::new(
-            DeviceToUserMessage::NonceJobs(jobs),
-        ))])
+        self.nonce_slots.sync_jobs(req, refused)?;
+        Ok(Vec::new())
     }
 
     pub(super) fn generation_message(

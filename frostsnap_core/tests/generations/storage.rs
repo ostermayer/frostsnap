@@ -201,3 +201,37 @@ fn no_zero_component_of_an_aggregate_nonce_is_allowed() {
         w.refuse(&r);
     }
 }
+
+#[test]
+fn a_generation_job_never_enters_the_legacy_prompt_queue() {
+    let mut w = Wallet::new();
+    let req = CoordinatorSigning::SyncNonceStreams(Default::default());
+    let out = w
+        .signer
+        .recv_coordinator_message(CoordinatorToDeviceMessage::Signing(req), &mut w.rng)
+        .unwrap();
+    assert!(
+        out.is_empty(),
+        "a v1 caller could send an empty NonceResponse"
+    );
+}
+
+#[test]
+fn generation_jobs_must_be_taken_and_do_not_survive_rotation() {
+    let mut w = Wallet::new();
+    let req = CoordinatorSigning::SyncNonceStreams(Default::default());
+    let req = CoordinatorToDeviceMessage::Signing(req);
+    w.signer
+        .recv_coordinator_message(req.clone(), &mut w.rng)
+        .unwrap();
+    assert!(w
+        .signer
+        .recv_coordinator_message(req.clone(), &mut w.rng)
+        .is_err());
+    let batch = w.signer.take_generation_jobs().unwrap();
+    assert!(w.signer.take_generation_jobs().is_none());
+    w.finish(batch, None);
+    w.signer.recv_coordinator_message(req, &mut w.rng).unwrap();
+    w.rotate();
+    assert!(w.signer.take_generation_jobs().is_none());
+}

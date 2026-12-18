@@ -5,8 +5,21 @@ use alloc::collections::BTreeSet;
 
 pub const MAX_GENERATION_ITEMS: u32 = 90;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PendingSync {
+/// A v2 batch can only leave the signer through the final live-slot check.
+///
+/// ```compile_fail
+/// fn legacy(jobs: frostsnap_core::device_nonces::GenerationJobs) {
+///     jobs.into_segments();
+/// }
+/// ```
+#[derive(Debug, PartialEq)]
+pub struct GenerationJobs {
+    batch: NonceJobBatch,
+    sync: Option<PendingSync>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingSync {
     generation: GenerationId,
     wide: Option<WideWindow>,
     refused: Option<SignSessionId>,
@@ -62,33 +75,42 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         &mut self,
         req: SyncNonceStreams,
         refused: Option<SignSessionId>,
-    ) -> Result<NonceJobBatch, NoncesUnavailable> {
+    ) -> Result<(), NoncesUnavailable> {
+        if self.pending.is_some() {
+            return Err(NoncesUnavailable::PendingGeneration);
+        }
         let generation = self.live.ok_or(NoncesUnavailable::InvalidGeneration)?;
         let wide = req.wide.filter(|w| {
             req.generation == self.live
                 && (NONCE_BATCH_SIZE + 1..=MAX_GENERATION_ITEMS).contains(&w.count)
         });
         let tasks = self.live_slots()?.iter().map(|s| s.window(wide)).collect();
-        Ok(NonceJobBatch {
-            tasks,
-            current_task_index: 0,
+        self.pending = Some(alloc::boxed::Box::new(GenerationJobs {
+            batch: NonceJobBatch::new(tasks),
             sync: Some(PendingSync {
                 generation,
                 wide,
                 refused,
             }),
-        })
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
+        let jobs = self.pending.take()?;
+        (jobs.sync?.generation == self.live?).then_some(*jobs)
     }
 
     pub(crate) fn poll_generation(
         &mut self,
-        batch: &mut NonceJobBatch,
+        jobs: &mut GenerationJobs,
         prf: &mut impl DeviceSecretDerivation,
     ) -> Result<Option<GenerationNonces>, NoncesUnavailable> {
-        let sync = batch.sync.ok_or(NoncesUnavailable::InvalidGeneration)?;
+        let batch = &mut jobs.batch;
+        let sync = jobs.sync.ok_or(NoncesUnavailable::InvalidGeneration)?;
         if self.live != Some(sync.generation) {
             batch.tasks.clear();
-            batch.sync = None;
+            jobs.sync = None;
             return Err(NoncesUnavailable::InvalidGeneration);
         }
         if !batch.do_work(prf) {
@@ -98,7 +120,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         if batch.refresh(&live, sync.wide) {
             return Ok(None);
         }
-        batch.sync = None;
+        jobs.sync = None;
         let tasks = core::mem::take(&mut batch.tasks);
         Ok(Some(GenerationNonces {
             generation: sync.generation,
@@ -109,11 +131,6 @@ impl<S: NonceStreamSlot> AbSlots<S> {
 }
 
 impl NonceJobBatch {
-    /// Generation jobs need a final read of the live slots before publication.
-    pub fn is_generation(&self) -> bool {
-        self.sync.is_some()
-    }
-
     fn refresh(&mut self, live: &[GenerationSlot], wide: Option<WideWindow>) -> bool {
         for (i, (task, slot)) in self.tasks.iter_mut().zip(live).enumerate() {
             if task.skip_to != slot.index || task.stream_id != slot.nonce_stream_id {

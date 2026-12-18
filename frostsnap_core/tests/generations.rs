@@ -6,7 +6,7 @@ mod storage;
 use common::TestDeviceKeyGen;
 use frostsnap_core::{
     device::{DeviceToUserMessage, FrostSigner, NonceMode, SignPhase1},
-    device_nonces::NonceJobBatch,
+    device_nonces::GenerationJobs,
     message::{
         signing::*, CoordinatorToDeviceMessage, DeviceSend, DeviceSignReq,
         DeviceToCoordinatorMessage, GroupSignReq, RequestSign,

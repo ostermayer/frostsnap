@@ -180,16 +180,20 @@ impl Wallet {
         *msg
     }
 
-    pub fn jobs(&mut self, msg: CoordinatorSigning) -> NonceJobBatch {
-        let DeviceToUserMessage::NonceJobs(batch) = self.receive(msg) else {
-            panic!("unexpected prompt")
-        };
-        batch
+    pub fn jobs(&mut self, msg: CoordinatorSigning) -> GenerationJobs {
+        let before = self.store.snapshot();
+        let out = self
+            .signer
+            .recv_coordinator_message(CoordinatorToDeviceMessage::Signing(msg), &mut self.rng)
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(self.store.snapshot() == before);
+        self.signer.take_generation_jobs().unwrap()
     }
 
     pub fn finish(
         &mut self,
-        mut jobs: NonceJobBatch,
+        mut jobs: GenerationJobs,
         refused: Option<SignSessionId>,
     ) -> Vec<NonceStreamSegment> {
         let before = self.store.snapshot();
@@ -281,15 +285,10 @@ impl Wallet {
     pub fn reject_ack(&mut self, phase: SignPhase1) {
         let before = self.store.snapshot();
         let session = phase.session_id;
-        let mut replies = self.signer.sign_ack(phase, &mut TestDeviceKeyGen).unwrap();
+        let replies = self.signer.sign_ack(phase, &mut TestDeviceKeyGen).unwrap();
         assert!(self.store.snapshot() == before);
-        assert_eq!(replies.len(), 1);
-        let DeviceSend::ToUser(msg) = replies.pop().unwrap() else {
-            panic!()
-        };
-        let DeviceToUserMessage::NonceJobs(batch) = *msg else {
-            panic!()
-        };
+        assert!(replies.is_empty());
+        let batch = self.signer.take_generation_jobs().unwrap();
         self.finish(batch, Some(session));
     }
 }

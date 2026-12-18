@@ -119,6 +119,7 @@ impl<S: Clone> Clone for AbSlots<S> {
         Self {
             slots: self.slots.clone(),
             live: None,
+            pending: None,
             last_used: self.last_used,
         }
     }
@@ -137,6 +138,7 @@ impl GenerationContinuity {
 impl<S: NonceStreamSlot> AbSlots<S> {
     /// Hand off authority to the process-wide session before dropping unlocked state.
     pub fn suspend_generation(&mut self) -> Option<GenerationContinuity> {
+        self.pending = None;
         self.live.take().map(GenerationContinuity)
     }
 
@@ -154,6 +156,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
 
     /// Revoke authority on an uncertain commit. The caller must discard queued work.
     pub fn invalidate_generation(&mut self) {
+        self.pending = None;
         self.live = None;
     }
 
@@ -167,6 +170,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         &mut self,
         rng: &mut (impl RngCore + rand_core::CryptoRng),
     ) -> Result<GenerationId, NoncesUnavailable> {
+        self.pending = None;
         let previous = self.live.take();
         if self.slots.len() != GENERATION_SLOTS {
             return Err(NoncesUnavailable::InvalidGeneration);
