@@ -244,3 +244,6 @@ mod retry;
 
 #[path = "generation_transport/cancel.rs"]
 mod cancel;
+
+#[path = "generation_transport/plain.rs"]
+mod plain;
