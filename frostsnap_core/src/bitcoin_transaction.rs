@@ -177,11 +177,20 @@ impl<S> TransactionTemplate<S> {
     }
 
     pub fn fee(&self) -> Option<u64> {
-        self.inputs
+        // Prompt totals are subsets of these sums. Bound them before
+        // constructing a prompt, including when the fee alone would fit.
+        let inputs = self
+            .inputs
             .iter()
-            .map(|input| input.value)
-            .sum::<u64>()
-            .checked_sub(self.outputs.iter().map(|output| output.value).sum())
+            .try_fold(0u64, |sum, txin| sum.checked_add(txin.value))?;
+        let outputs = self
+            .outputs
+            .iter()
+            .try_fold(0u64, |sum, txout| sum.checked_add(txout.value))?;
+        if inputs > bitcoin::Amount::MAX_MONEY.to_sat() {
+            return None;
+        }
+        inputs.checked_sub(outputs)
     }
 }
 
@@ -424,21 +433,18 @@ impl TransactionTemplate<ScopedTo> {
     }
 
     /// What this transaction does to the balance of the key it is scoped to.
+    /// Valid transactions fit in i64. Display callers may also inspect
+    /// unchecked templates, so clamp their net value instead of wrapping.
     pub fn our_net_value(&self) -> i64 {
-        let ours = |owner: &SpkOwner, value: u64| match owner {
-            SpkOwner::Local(_) => i64::try_from(value).expect("value ridiculously large"),
-            SpkOwner::Foreign(_) => 0,
-        };
-
-        self.outputs
-            .iter()
-            .map(|output| ours(&output.owner, output.value))
-            .sum::<i64>()
-            - self
-                .inputs
-                .iter()
-                .map(|input| ours(&input.owner, input.value))
-                .sum::<i64>()
+        let received: i128 = self
+            .iter_our_outputs()
+            .map(|(_, out, _)| i128::from(out.value))
+            .sum();
+        let spent: i128 = self
+            .iter_our_inputs()
+            .map(|(_, input, _)| i128::from(input.value))
+            .sum();
+        (received - spent).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     pub fn foreign_recipients(&self) -> impl Iterator<Item = (&Script, u64)> {

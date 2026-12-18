@@ -89,6 +89,7 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
             .iter()
             .find(|s| s.nonce_stream_id == device.nonces.stream_id)?;
         let key = self.keys.get(&KeyId::from_rootkey(device.rootkey))?;
+        check_request_size(&req.group_sign_req, device.rootkey)?;
         let group = req.group_sign_req.check(device.rootkey, key.purpose).ok()?;
         let encrypted_secret_share = held_share(key, &group)?;
         let binding = Binding {
@@ -161,6 +162,28 @@ fn held_share(
         .parties
         .iter()
         .find_map(|party| access.shares.get(party).copied())
+}
+
+// Count only the inputs this key signs. Reject oversized requests before
+// checking the transaction, deriving scripts or calculating its fee.
+fn check_request_size(group: &GroupSignReq, rootkey: schnorr_fun::fun::Point) -> Option<()> {
+    let count = group.agg_nonces.len();
+    if !(1..=MAX_GENERATION_ITEMS as usize).contains(&count) {
+        return None;
+    }
+    if let crate::WireSignTask::BitcoinTransaction(tx) = &group.sign_task {
+        let key = crate::MasterAppkey::derive_from_rootkey(rootkey);
+        let owned = tx
+            .inputs()
+            .iter()
+            .filter(|i| i.owner().local_owner_key() == Some(key))
+            .take(count + 1)
+            .count();
+        if owned != count {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn check_items(group: &GroupSignReq<CheckedSignTask>) -> Option<u32> {

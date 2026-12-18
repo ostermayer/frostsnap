@@ -276,3 +276,6 @@ fn approval_cannot_be_relabelled_by_the_caller() {
     w.reject_ack(phase);
     w.sign(&spend);
 }
+
+#[path = "generations/amounts.rs"]
+mod amounts;
