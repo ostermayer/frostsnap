@@ -51,7 +51,7 @@ pub struct FrostCoordinator {
     nonce_cache: NonceCache,
     generation_warnings: Vec<DeviceId>,
     abandonments: Vec<SignSessionId>,
-    // Absent after restart, None after draining a live exchange.
+    // A None entry discards further replies to an ended exchange.
     sync_exchanges: BTreeMap<DeviceId, Option<generations::SyncHandle>>,
     mutations: VecDeque<StagedMutation>,
     active_signing_sessions: BTreeMap<SignSessionId, ActiveSignSession>,

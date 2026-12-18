@@ -63,3 +63,53 @@ fn a_held_generation_does_not_excuse_a_malformed_file() {
         Err(GenerationError::InvalidReply)
     );
 }
+
+#[test]
+fn invalid_reply_ends_only_its_exchange() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let failed = w.core.sync_nonce_streams(id, 0).unwrap();
+    let first = w.snapshot();
+    let mut bad = first.clone();
+    bad.segments.clear();
+    assert!(w.core.recv_nonce_sync(id, &failed, bad).is_err());
+    let current = w.core.sync_nonce_streams(id, 0).unwrap();
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &failed, first).unwrap(),
+        GenerationEffect::Ignored
+    );
+    w.rotate();
+    let good = w.snapshot();
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &current, good).unwrap(),
+        GenerationEffect::Applied
+    );
+}
+
+#[test]
+fn cancelled_or_lost_exchanges_can_be_ended_explicitly() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    for cancel in [true, false] {
+        let handle = w.core.dispatch_nonce_sync(id, 0).unwrap();
+        let ticket = handle.ticket();
+        if cancel {
+            handle.cancel();
+        }
+        assert!(w.core.end_nonce_sync(&ticket));
+        let late = w.snapshot();
+        let msg = DeviceSigning::GenerationNonces(late.clone()).into();
+        assert!(w.core.recv_device_message(id, msg).unwrap().is_empty());
+        let fresh = w.core.sync_nonce_streams(id, 0).unwrap();
+        assert!(!w.core.end_nonce_sync(&ticket));
+        assert_eq!(
+            w.core.recv_nonce_sync(id, &ticket, late).unwrap(),
+            GenerationEffect::Ignored
+        );
+        let reply = w.snapshot();
+        assert_eq!(
+            w.core.recv_nonce_sync(id, &fresh, reply).unwrap(),
+            GenerationEffect::Applied
+        );
+    }
+}

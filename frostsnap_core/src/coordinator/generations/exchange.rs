@@ -53,6 +53,21 @@ impl FrostCoordinator {
         Ok(handle)
     }
 
+    /// End this particular exchange on cancellation, failure or transport loss.
+    /// A delayed cancellation cannot close a newer exchange. On a channel with
+    /// unlabelled replies, drain or discard the old frames before sending again.
+    /// File imports must always use their own saved ticket.
+    pub fn end_nonce_sync(&mut self, ticket: &NonceSync) -> bool {
+        let Some(exchange) = self.sync_exchanges.get_mut(&ticket.device) else {
+            return false;
+        };
+        if exchange.as_ref().map(SyncHandle::ticket) != Some(*ticket) {
+            return false;
+        }
+        *exchange = None;
+        true
+    }
+
     /// Only after the old channel has been flushed or destroyed. Until then
     /// even a cancelled exchange owns the next unlabelled reply.
     pub fn nonce_channel_flushed(&mut self, device: DeviceId) {
@@ -71,12 +86,11 @@ impl FrostCoordinator {
             (effect != GenerationEffect::Ignored)
                 .then_some(CoordinatorToUserMessage::ReplenishedNonces { device_id: from })
         } else {
-            let ticket = self
-                .sync_exchanges
-                .get(&from)
-                .and_then(Option::as_ref)
-                .ok_or(GenerationError::InvalidReply)?
-                .ticket;
+            let ticket = match self.sync_exchanges.get(&from) {
+                Some(Some(live)) => live.ticket,
+                Some(None) => return Ok(Vec::new()),
+                None => return Err(GenerationError::InvalidReply),
+            };
             let effect = self.recv_nonce_sync(from, &ticket, reply)?;
             Some(CoordinatorToUserMessage::NonceSyncFinished { ticket, effect })
         };
@@ -95,20 +109,25 @@ impl FrostCoordinator {
         ticket: &NonceSync,
         reply: GenerationNonces,
     ) -> Result<GenerationEffect, GenerationError> {
-        if ticket.device != from || reply.refused.is_some() {
+        if ticket.device != from {
             return Err(GenerationError::InvalidReply);
         }
         match self.sync_exchanges.get(&from) {
             Some(None) => return Ok(GenerationEffect::Ignored),
             Some(Some(live)) if live.ticket != *ticket => return Ok(GenerationEffect::Ignored),
             Some(Some(live)) if live.cancelled() => {
-                self.nonce_channel_flushed(from);
+                self.end_nonce_sync(ticket);
                 return Ok(GenerationEffect::Ignored);
             }
             _ => {}
         }
+        // Close before validation. A bad reply finishes this attempt too.
+        self.end_nonce_sync(ticket);
+        if reply.refused.is_some() {
+            return Err(GenerationError::InvalidReply);
+        }
         let effect = self.apply_generation(from, ticket.order, ticket.request, reply)?;
-        self.nonce_channel_flushed(from);
+        self.sync_exchanges.remove(&from);
         Ok(effect)
     }
 }

@@ -135,18 +135,24 @@ fn history_tracks_the_sixteen_most_recent_distinct_generations() {
 fn incomplete_or_unrequested_windows_never_advance_the_reply_order() {
     let mut w = Wallet::new(1);
     let id = w.id();
-    let first = w.core.sync_nonce_streams(id, 1).unwrap();
     let good = w.snapshot();
     let mut bad = good.clone();
     bad.segments.pop();
-    assert!(w.core.recv_nonce_sync(id, &first, bad).is_err());
+    let ticket = w.core.sync_nonce_streams(id, 1).unwrap();
+    assert!(w.core.recv_nonce_sync(id, &ticket, bad).is_err());
+    assert!(w.core.generation(id).is_none());
     let mut bad = good.clone();
     bad.segments[0] = bad.segments[1].clone();
-    assert!(w.core.recv_nonce_sync(id, &first, bad).is_err());
+    let ticket = w.core.sync_nonce_streams(id, 1).unwrap();
+    assert!(w.core.recv_nonce_sync(id, &ticket, bad).is_err());
+    assert!(w.core.generation(id).is_none());
     let mut bad = good.clone();
     let extra = bad.segments[0].nonces[0];
     bad.segments[0].nonces.push_back(extra);
-    assert!(w.core.recv_nonce_sync(id, &first, bad).is_err());
+    let ticket = w.core.sync_nonce_streams(id, 1).unwrap();
+    assert!(w.core.recv_nonce_sync(id, &ticket, bad).is_err());
+    assert!(w.core.generation(id).is_none());
+    let first = w.core.sync_nonce_streams(id, 1).unwrap();
     assert_eq!(
         w.core.recv_nonce_sync(id, &first, good).unwrap(),
         GenerationEffect::Applied
