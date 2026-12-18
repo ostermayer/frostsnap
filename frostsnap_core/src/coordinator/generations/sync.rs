@@ -51,7 +51,7 @@ impl DeviceView {
                 .map_or(NONCE_BATCH_SIZE, |w| w.count);
             if !streams.insert(id)
                 || (same && !self.streams.contains_key(&id))
-                || !valid_window(segment, count)
+                || !(valid_window(segment, count) || valid_window(segment, NONCE_BATCH_SIZE))
             {
                 return Err(GenerationError::InvalidWindow);
             }

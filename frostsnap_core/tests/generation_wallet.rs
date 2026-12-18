@@ -252,3 +252,6 @@ fn check_abandoned(core: &mut FrostCoordinator, expected: [frostsnap_core::SignS
 
 #[path = "wallet/exchanges.rs"]
 mod exchanges;
+
+#[path = "wallet/wide.rs"]
+mod wide;
