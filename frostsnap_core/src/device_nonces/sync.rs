@@ -71,6 +71,17 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         Ok(live)
     }
 
+    fn window_jobs(
+        &mut self,
+        wide: Option<WideWindow>,
+    ) -> Result<Vec<NonceJob>, NoncesUnavailable> {
+        Ok(self
+            .live_slots()?
+            .iter()
+            .map(|slot| slot.window(wide))
+            .collect())
+    }
+
     pub(crate) fn sync_jobs(
         &mut self,
         req: SyncNonceStreams,
@@ -90,7 +101,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             req.generation == self.live
                 && (NONCE_BATCH_SIZE + 1..=MAX_GENERATION_ITEMS).contains(&w.count)
         });
-        let tasks = self.live_slots()?.iter().map(|s| s.window(wide)).collect();
+        let tasks = self.window_jobs(wide)?;
         self.pending = Some(alloc::boxed::Box::new(GenerationJobs {
             batch: NonceJobBatch::new(tasks),
             sync: Some(PendingSync {
@@ -130,11 +141,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             return Err(NoncesUnavailable::InvalidGeneration);
         }
         if batch.tasks.is_empty() {
-            batch.tasks = self
-                .live_slots()?
-                .iter()
-                .map(|s| s.window(sync.wide))
-                .collect();
+            batch.tasks = self.window_jobs(sync.wide)?;
         }
         if !batch.do_work(prf) {
             return Ok(None);

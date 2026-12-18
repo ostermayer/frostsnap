@@ -54,12 +54,9 @@ impl FrostCoordinator {
         let consume = state.consume_nonces(device).ok_or(invalid)?;
         let key = &self.keys.get(&state.key_id).ok_or(invalid)?.complete_key;
         let group_sign_req = state.init.group_request.clone();
+        let access = group_sign_req.access_structure_id;
         let (rootkey, coord_share_decryption_contrib) = key
-            .coord_share_decryption_contrib(
-                group_sign_req.access_structure_id,
-                device,
-                encryption_key,
-            )
+            .coord_share_decryption_contrib(access, device, encryption_key)
             .ok_or(invalid)?;
         let device_sign_req = DeviceSignReq {
             nonces,

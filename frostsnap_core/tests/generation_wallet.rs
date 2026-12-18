@@ -63,6 +63,18 @@ fn only_a_countable_reply_can_replace_a_generation() {
         w.core.recv_nonce_sync(id, &first, old.clone()).unwrap(),
         GenerationEffect::Ignored
     );
+    assert_eq!(w.core.generation(id), Some(new.generation));
+}
+
+#[test]
+fn a_live_hello_can_replace_a_held_generation_and_a_file_cannot() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let old = w.snapshot();
+    w.rotate();
+    let second = w.core.sync_nonce_streams(id, 1).unwrap();
+    let new = w.snapshot();
+    w.core.recv_nonce_sync(id, &second, new.clone()).unwrap();
     assert_eq!(
         w.hello(HelloSource::File, old.clone()),
         GenerationEffect::Ignored
@@ -124,18 +136,17 @@ fn incomplete_or_unrequested_windows_never_advance_the_reply_order() {
     let mut w = Wallet::new(1);
     let id = w.id();
     let first = w.core.sync_nonce_streams(id, 1).unwrap();
-    let next = first;
     let good = w.snapshot();
     let mut bad = good.clone();
     bad.segments.pop();
-    assert!(w.core.recv_nonce_sync(id, &next, bad).is_err());
+    assert!(w.core.recv_nonce_sync(id, &first, bad).is_err());
     let mut bad = good.clone();
     bad.segments[0] = bad.segments[1].clone();
-    assert!(w.core.recv_nonce_sync(id, &next, bad).is_err());
+    assert!(w.core.recv_nonce_sync(id, &first, bad).is_err());
     let mut bad = good.clone();
     let extra = bad.segments[0].nonces[0];
     bad.segments[0].nonces.push_back(extra);
-    assert!(w.core.recv_nonce_sync(id, &next, bad).is_err());
+    assert!(w.core.recv_nonce_sync(id, &first, bad).is_err());
     assert_eq!(
         w.core.recv_nonce_sync(id, &first, good).unwrap(),
         GenerationEffect::Applied

@@ -262,10 +262,10 @@ impl FfiCoordinator {
                                     }
                                 }
                             }
-                            // A third-party signer can never be genuine, so it is never challenged.
                             DeviceChange::ProtocolRejected { id, reason } => {
                                 event!(Level::WARN, %id, %reason, "Signer protocol rejected");
                             }
+                            // A third-party signer can never be genuine, so it is never challenged.
                             DeviceChange::Connected { .. } => {}
                             DeviceChange::Registered { id, .. } => {
                                 let pending = coordinator.pending_physical_consolidations(id);

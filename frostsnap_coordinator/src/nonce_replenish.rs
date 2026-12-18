@@ -12,7 +12,7 @@ use frostsnap_core::{
     },
     DeviceId,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub struct NonceReplenishProtocol {
     state: NonceReplenishState,
@@ -228,7 +228,7 @@ impl UiProtocol for NonceReplenishProtocol {
 
 #[derive(Clone, Debug)]
 pub struct NonceReplenishState {
-    pub devices: std::collections::HashSet<DeviceId>,
+    pub devices: HashSet<DeviceId>,
     pub completed_streams: u32,
     pub total_streams: u32,
     pub abort: bool,

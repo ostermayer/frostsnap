@@ -205,6 +205,14 @@ fn app_bridge_keeps_its_device_set() {
     let _ = mirror;
 }
 
+fn ack_count(ports: &FakePorts) -> usize {
+    ports
+        .received("usb")
+        .iter()
+        .filter(|b| matches!(b, Some(CoordinatorSendBody::AnnounceAck)))
+        .count()
+}
+
 #[test]
 fn downgrade_is_reported_before_acknowledgement() {
     let id = DeviceId([7; 33]);
@@ -225,14 +233,7 @@ fn downgrade_is_reported_before_acknowledgement() {
         events.extend(manager.poll_with_coordinator(&mut core).unwrap());
     }
     assert!(manager.identity_for_device(id).is_none());
-    assert_eq!(
-        ports
-            .received("usb")
-            .iter()
-            .filter(|b| matches!(b, Some(CoordinatorSendBody::AnnounceAck)))
-            .count(),
-        1
-    );
+    assert_eq!(ack_count(&ports), 1);
     use frostsnap_coordinator::DeviceChange::*;
     assert!(
         matches!(events.as_slice(), [Disconnected { id: first }, ProtocolRejected { id: second, .. }] if *first == id && *second == id)
