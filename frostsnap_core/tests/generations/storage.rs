@@ -105,8 +105,27 @@ fn failed_signing_write_or_readback_withholds_every_share() {
         let phase = w.prompt(&spend.message);
         w.store.inject(failure);
         assert!(w.signer.sign_ack(phase, &mut TestDeviceKeyGen).is_err());
-        assert!(w.signer.nonce_slots().live_generation().is_none());
+        if matches!(failure, Fault::DropWrite) {
+            assert!(w.signer.nonce_slots().live_generation().is_none());
+        } else {
+            assert_eq!(w.signer.nonce_slots().live_generation(), Some(w.live));
+            w.store.inject(Fault::None);
+            assert_eq!(w.sign(&spend).len(), 3);
+        }
     }
+}
+
+#[test]
+fn exact_replay_never_writes_the_slot() {
+    let mut w = Wallet::new();
+    let view = w.standard();
+    let spend = w.spend(&view[0], 0, 3);
+    let shares = w.sign(&spend);
+    let before = w.store.snapshot();
+    assert_eq!(w.sign(&spend), shares);
+    assert_eq!(w.store.snapshot(), before);
+    w.store.inject(Fault::Fail);
+    assert_eq!(w.sign(&spend), shares);
 }
 
 #[test]

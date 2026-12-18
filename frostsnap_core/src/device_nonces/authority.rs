@@ -118,9 +118,6 @@ impl Permit {
         sessions: impl Iterator<Item = consume::Session>,
         prf: &mut impl DeviceSecretDerivation,
     ) -> Result<GenerationSlot, NoncesUnavailable> {
-        if self.replay {
-            return Ok(self.slot);
-        }
         let shares = consume::sign(
             self.slot.nonce_stream_id,
             &mut self.slot.index,
@@ -149,8 +146,12 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         prf: &mut impl DeviceSecretDerivation,
     ) -> Result<(Vec<SignatureShare>, Option<NonceJob>), NoncesUnavailable> {
         let position = permit.position;
-        let staged = SlotVersion::V1(permit.stage(sessions, prf)?);
-        let mut slot = self.write_and_verify(position, staged)?;
+        let mut slot = if permit.replay {
+            permit.slot
+        } else {
+            let staged = SlotVersion::V1(permit.stage(sessions, prf)?);
+            self.write_and_verify(position, staged)?
+        };
         let state = slot
             .signing_state
             .as_mut()
@@ -164,13 +165,14 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         position: usize,
         staged: SlotVersion,
     ) -> Result<GenerationSlot, NoncesUnavailable> {
-        // An uncertain write invalidates this in-memory authority.
-        let id = self.live.take();
         let cell = self
             .slots
             .get_mut(position)
             .ok_or(NoncesUnavailable::Storage)?;
         cell.write_slot_versioned(&staged)?;
+        // Err leaves the previous slot intact. After Ok we cannot trust either
+        // state until the read-back confirms every staged byte.
+        let id = self.live.take();
         let saved = cell
             .read_slot_versioned()
             .ok_or(NoncesUnavailable::Storage)?;
