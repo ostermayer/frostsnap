@@ -241,3 +241,6 @@ fn downgrade_is_reported_before_acknowledgement() {
 
 #[path = "generation_transport/retry.rs"]
 mod retry;
+
+#[path = "generation_transport/cancel.rs"]
+mod cancel;

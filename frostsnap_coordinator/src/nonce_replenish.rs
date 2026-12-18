@@ -158,10 +158,11 @@ impl UiProtocol for NonceReplenishProtocol {
     }
 
     fn poll(&mut self) -> Vec<CoordinatorSendMessage> {
-        if self.state.abort {
-            return vec![];
-        }
-        let mut messages = self.poll_syncs();
+        let mut messages = if self.state.abort {
+            vec![]
+        } else {
+            self.poll_syncs()
+        };
 
         for (device_id, queue) in &mut self.pending_messages {
             if !self.awaiting_response.contains(device_id) {
