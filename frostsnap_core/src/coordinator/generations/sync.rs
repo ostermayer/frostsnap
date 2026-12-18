@@ -180,6 +180,7 @@ impl FrostCoordinator {
         let view = self.view_mut(from)?;
         let effect = view.replace(reply.generation);
         view.applied = order;
+        view.prune_orders();
         for segment in reply.segments {
             if !pending.contains(&segment.stream_id) {
                 view.streams.insert(segment.stream_id, segment);

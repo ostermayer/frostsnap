@@ -140,8 +140,15 @@ impl FrostCoordinator {
         reply: GenerationNonces,
     ) -> Result<GenerationEffect, GenerationError> {
         let session = reply.refused.ok_or(GenerationError::InvalidReply)?;
-        let order = self.sent_order(from, session)?;
+        // Abandonment releases reservations on every device. Another
+        // signer's outstanding reply can still teach us its generation.
+        let order = *self
+            .view(from)?
+            .sign_orders
+            .get(&session)
+            .ok_or(GenerationError::InvalidReply)?;
         let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
+        self.view_mut(from)?.sign_orders.remove(&session);
         if effect == GenerationEffect::Ignored {
             self.abandon_generation_session(session);
         }
@@ -177,11 +184,18 @@ impl FrostCoordinator {
         // A verified share settles its own stream even when a later reply
         // has already advanced the cutoff for generation snapshots.
         view.applied = view.applied.max(order);
+        view.prune_orders();
         Ok(())
     }
 }
 
 impl DeviceView {
+    pub(super) fn prune_orders(&mut self) {
+        self.sign_orders.retain(|session, order| {
+            *order > self.applied || self.reservations.contains_key(session)
+        });
+    }
+
     fn mark_sent(
         &mut self,
         session: SignSessionId,
@@ -205,6 +219,7 @@ impl DeviceView {
         }
         let order = self.issue()?;
         self.reservations.get_mut(&session).ok_or(invalid)?.sent = Some((order, digest));
+        self.sign_orders.insert(session, order);
         Ok(true)
     }
 }

@@ -87,3 +87,45 @@ fn retiring_an_offline_ticket_does_not_close_the_live_exchange() {
         Ok(GenerationEffect::Applied)
     );
 }
+
+fn rotate_last(w: &mut Wallet, id: frostsnap_core::DeviceId) -> GenerationId {
+    w.signers
+        .get_mut(&id)
+        .unwrap()
+        .open_generation(&mut w.rng)
+        .unwrap()
+}
+
+#[test]
+fn late_refusal_after_another_party_abandons_can_update_only_its_view() {
+    use common::TEST_ENCRYPTION_KEY;
+    use frostsnap_core::message::signing::CoordinatorSigning;
+    let mut w = Wallet::new(2);
+    w.sync(1);
+    let session = w.start(1);
+    let first = w.id();
+    let last = *w.signers.keys().next_back().unwrap();
+    let a = w.request(session);
+    let b = w
+        .core
+        .request_device_sign(session, last, TEST_ENCRYPTION_KEY)
+        .unwrap();
+    let message = CoordinatorSigning::RequestSign(Box::new(b.request_sign));
+    let share = w.deliver(last, message.clone());
+    w.rotate();
+    let refusal = w.answer(a);
+    w.core.recv_device_message(first, refusal).unwrap();
+    assert!(w.core.get_sign_session(session).is_none());
+    assert!(w.core.recv_device_message(last, share.into()).is_err());
+    let next = rotate_last(&mut w, last);
+    let late = w.deliver(last, message);
+    restart(&mut w);
+    w.core
+        .recv_device_message(last, late.clone().into())
+        .unwrap();
+    assert_eq!(w.core.generation(last), Some(next));
+    assert!(w.core.get_sign_session(session).is_none());
+    assert!(w.core.finished_signing_sessions().is_empty());
+    assert!(w.core.take_abandonments().next().is_none());
+    assert!(w.core.recv_device_message(last, late.into()).is_err());
+}

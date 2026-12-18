@@ -89,6 +89,7 @@ pub(crate) struct DeviceView {
     syncs: BTreeMap<u64, SyncHandle>,
     applied: u64,
     reservations: BTreeMap<SignSessionId, Reservation>,
+    sign_orders: BTreeMap<SignSessionId, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
@@ -266,11 +267,13 @@ impl FrostCoordinator {
     pub(super) fn close_reservations(&mut self, session: SignSessionId, finished: bool) {
         for view in self.nonce_cache.generations.devices.values_mut() {
             if finished {
+                view.sign_orders.remove(&session);
                 if let Some(record) = view.reservations.get_mut(&session) {
                     record.sent = None;
                 }
             } else {
                 view.reservations.remove(&session);
+                view.prune_orders();
             }
         }
     }
@@ -281,6 +284,7 @@ impl FrostCoordinator {
                 self.active_signing_sessions.contains_key(id)
                     || self.finished_signing_sessions.contains_key(id)
             });
+            view.prune_orders();
         }
     }
 }
