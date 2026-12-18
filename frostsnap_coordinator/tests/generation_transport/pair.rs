@@ -78,7 +78,7 @@ impl Pair {
             4,
             1,
             &mut self.rng,
-            (),
+            frostsnap_coordinator::Sink::inspect((), check_progress),
         )
         .unwrap();
         let reply = self.reply(&mut protocol);
@@ -185,4 +185,9 @@ impl Pair {
         self.core.persist_update(&mut db, update).unwrap();
         self.core = FrostCoordinator::load(&mut db, ()).unwrap();
     }
+}
+
+fn check_progress(state: &frostsnap_coordinator::nonce_replenish::NonceReplenishState) {
+    assert_eq!(state.total_streams, GENERATION_SLOTS as u32);
+    assert_eq!(state.completed_streams, state.total_streams);
 }

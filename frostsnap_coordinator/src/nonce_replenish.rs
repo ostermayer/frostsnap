@@ -5,13 +5,14 @@ use frostsnap_core::{
     coordinator::{
         generations::*, CoordinatorToUserMessage, FrostCoordinator, NonceReplenishRequest,
     },
+    device_nonces::GENERATION_SLOTS,
     message::{
         signing::{CoordinatorSigning, GenerationNonces, OpenNonceStreams},
         CoordinatorToDeviceMessage,
     },
     DeviceId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub struct NonceReplenishProtocol {
     state: NonceReplenishState,
@@ -41,7 +42,7 @@ impl NonceReplenishProtocol {
 
         Self {
             state: NonceReplenishState {
-                devices: devices.into_iter().collect(),
+                devices,
                 completed_streams: 0,
                 total_streams,
                 abort: false,
@@ -71,7 +72,7 @@ impl NonceReplenishProtocol {
                 protocol
                     .syncs
                     .insert(id, core.sync_nonce_streams(id, inputs)?);
-                protocol.state.total_streams += 1;
+                protocol.state.total_streams += GENERATION_SLOTS as u32;
             }
         }
         Ok(protocol)
@@ -90,10 +91,16 @@ impl NonceReplenishProtocol {
         let ticket = self.syncs.get(&from).ok_or(GenerationError::InvalidReply)?;
         let effect = core.recv_nonce_sync(from, ticket, reply)?;
         self.syncs.remove(&from);
-        self.process_to_user_message(CoordinatorToUserMessage::ReplenishedNonces {
-            device_id: from,
-        });
+        self.complete_streams(from, GENERATION_SLOTS as u32);
         Ok(effect)
+    }
+
+    fn complete_streams(&mut self, id: DeviceId, count: u32) {
+        if self.awaiting_response.remove(&id) {
+            self.completed_streams += count;
+            self.state.completed_streams = self.completed_streams;
+            self.emit_state();
+        }
     }
 
     fn poll_syncs(&mut self) -> Vec<CoordinatorSendMessage> {
@@ -143,12 +150,7 @@ impl UiProtocol for NonceReplenishProtocol {
             if self.syncs.contains_key(&device_id) {
                 return false;
             }
-            if self.awaiting_response.remove(&device_id) {
-                self.completed_streams += 1;
-                self.state.completed_streams = self.completed_streams;
-
-                self.emit_state();
-            }
+            self.complete_streams(device_id, 1);
             true
         } else {
             false
@@ -188,7 +190,7 @@ impl UiProtocol for NonceReplenishProtocol {
 
 #[derive(Clone, Debug)]
 pub struct NonceReplenishState {
-    pub devices: HashSet<DeviceId>,
+    pub devices: BTreeSet<DeviceId>,
     pub completed_streams: u32,
     pub total_streams: u32,
     pub abort: bool,
