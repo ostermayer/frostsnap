@@ -1,14 +1,19 @@
-use crate::nonce_stream::GenerationId;
+mod authority;
+mod consume;
+mod storage;
+mod sync;
+
+pub use authority::MAX_NONCE_SKIP;
+pub(crate) use authority::{Binding, Permit};
+pub use storage::{GenerationSigningState, GenerationSlot, SlotVersion, GENERATION_SLOTS};
+pub use sync::MAX_GENERATION_ITEMS;
+
 use crate::{
     device::DeviceSecretDerivation,
-    nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment},
+    nonce_stream::{CoordNonceStreamState, GenerationId, NonceStreamId, NonceStreamSegment},
     SignSessionId,
 };
 use alloc::vec::Vec;
-use zeroize::Zeroize;
-mod storage;
-pub use storage::{GenerationSigningState, GenerationSlot, SlotVersion, GENERATION_SLOTS};
-mod consume;
 use chacha20::{
     cipher::{KeyIvInit, StreamCipher},
     ChaCha20,
@@ -19,6 +24,7 @@ use schnorr_fun::{
     frost::{NonceKeyPair, PairedSecretShare, PartySignSession, SignatureShare},
     fun::prelude::*,
 };
+use zeroize::Zeroize;
 
 /// A job that generates nonces incrementally, can be polled for work
 #[derive(Clone)]
@@ -48,27 +54,13 @@ impl NonceJob {
 
         let current_index = self.index;
 
-        // Derive actual nonce seed from material AND eFuse HMAC
-        let actual_seed_bytes =
-            device_hmac.derive_nonce_seed(self.stream_id, current_index, &self.seed_material);
-        let actual_seed = ChaChaSeed::from_bytes(actual_seed_bytes);
-
-        let mut chacha_nonce = [0u8; 12];
-        chacha_nonce[0..core::mem::size_of_val(&current_index)]
-            .copy_from_slice(current_index.to_le_bytes().as_ref());
-        let mut chacha = ChaCha20::new(actual_seed.as_bytes().into(), &chacha_nonce.into());
-
-        // Generate the next seed material (ratchet forward)
-        let mut next_seed_material = [0u8; 32];
-        chacha.apply_keystream(&mut next_seed_material);
-
-        let mut secret_nonce_bytes = [0u8; 64];
-        chacha.apply_keystream(&mut secret_nonce_bytes);
-        let secret_nonce = binonce::SecretNonce::from_bytes(secret_nonce_bytes)
-            .expect("computationally unreachable");
-
-        // Update state for next iteration
-        self.seed_material = next_seed_material;
+        let secret_nonce = consume::advance(
+            self.stream_id,
+            current_index,
+            &mut self.seed_material,
+            device_hmac,
+        )
+        .expect("computationally unreachable");
         self.index += 1;
 
         // NOTE: This guard means that some do_work calls will go much faster
@@ -106,6 +98,7 @@ impl NonceJob {
 /// A batch of nonce generation jobs that will produce a single NonceResponse
 #[derive(Clone, Debug)]
 pub struct NonceJobBatch {
+    sync: Option<sync::PendingSync>,
     tasks: Vec<NonceJob>,
     current_task_index: usize,
 }
@@ -113,6 +106,7 @@ pub struct NonceJobBatch {
 impl NonceJobBatch {
     pub fn new(tasks: Vec<NonceJob>) -> Self {
         Self {
+            sync: None,
             tasks,
             current_task_index: 0,
         }
@@ -137,6 +131,10 @@ impl NonceJobBatch {
 
     /// Convert completed batch into NonceStreamSegments
     pub fn into_segments(self) -> Vec<NonceStreamSegment> {
+        // A generation response must be checked against the live slots at completion.
+        if self.is_generation() {
+            return Vec::new();
+        }
         assert!(
             self.current_task_index >= self.tasks.len(),
             "into_segments called on unfinished NonceJobBatch ({}/{} tasks complete)",
@@ -330,24 +328,27 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             .last_used
             .checked_add(1)
             .ok_or(NoncesUnavailable::Overflow)?;
-        let index = self.legacy_slot_index(stream_id)?;
+        let (index, initialize) = self.legacy_slot_index(stream_id)?;
         let cell = self
             .slots
             .get_mut(index)
             .ok_or(NoncesUnavailable::Missing)?;
-        if cell.nonce_stream_id() != Some(stream_id) {
+        if initialize {
             cell.initialize(stream_id, last_used, rng)?;
         }
         self.last_used = last_used;
         Ok(cell)
     }
 
-    fn legacy_slot_index(&mut self, stream_id: NonceStreamId) -> Result<usize, NoncesUnavailable> {
+    fn legacy_slot_index(
+        &mut self,
+        stream_id: NonceStreamId,
+    ) -> Result<(usize, bool), NoncesUnavailable> {
         let mut oldest = (u32::MAX, 0);
         for (i, slot) in self.slots.iter_mut().enumerate() {
             match slot.read_slot_versioned() {
                 Some(SlotVersion::V0(s)) if s.nonce_stream_id == stream_id => {
-                    return Ok(i);
+                    return Ok((i, false));
                 }
                 Some(SlotVersion::V0(s)) => oldest = oldest.min((s.last_used, i)),
                 Some(SlotVersion::V1(_)) => return Err(NoncesUnavailable::WrongStream),
@@ -357,7 +358,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
                 }
             }
         }
-        Ok(oldest.1)
+        Ok((oldest.1, true))
     }
 
     pub fn get(&mut self, stream_id: NonceStreamId) -> Option<&mut S> {
@@ -383,46 +384,6 @@ impl<S: NonceStreamSlot> AbSlots<S> {
 }
 
 impl SecretNonceSlot {
-    fn iter_secret_nonces<'a>(
-        &'a self,
-        device_hmac: &'a mut impl DeviceSecretDerivation,
-    ) -> impl Iterator<Item = (u32, binonce::SecretNonce, RatchetSeedMaterial)> + 'a {
-        let mut seed_material = self.ratchet_prg_seed_material;
-        let mut index = self.index;
-
-        core::iter::from_fn(move || {
-            if index == u32::MAX {
-                return None;
-            }
-
-            let current_index = index;
-
-            // Derive actual nonce seed from material AND eFuse HMAC
-            let actual_seed_bytes =
-                device_hmac.derive_nonce_seed(self.nonce_stream_id, current_index, &seed_material);
-            let actual_seed = ChaChaSeed::from_bytes(actual_seed_bytes);
-
-            let mut chacha_nonce = [0u8; 12];
-            chacha_nonce[0..core::mem::size_of_val(&current_index)]
-                .copy_from_slice(current_index.to_le_bytes().as_ref());
-            let mut chacha = ChaCha20::new(actual_seed.as_bytes().into(), &chacha_nonce.into());
-
-            // Generate the next seed material (ratchet forward)
-            let mut next_seed_material = [0u8; 32];
-            chacha.apply_keystream(&mut next_seed_material);
-
-            let mut secret_nonce_bytes = [0u8; 64];
-            chacha.apply_keystream(&mut secret_nonce_bytes);
-            let secret_nonce = binonce::SecretNonce::from_bytes(secret_nonce_bytes)
-                .expect("computationally unreachable");
-
-            seed_material = next_seed_material;
-            index += 1;
-
-            Some((current_index, secret_nonce, next_seed_material))
-        })
-    }
-
     pub fn are_nonces_available(&self, index: u32, n: u32) -> Result<(), NoncesUnavailable> {
         let current = self.index;
         let requested = index;

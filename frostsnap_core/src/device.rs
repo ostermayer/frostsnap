@@ -23,6 +23,8 @@ use schnorr_fun::fun::KeyPair;
 use schnorr_fun::{frost, fun::prelude::*};
 use sha2::Sha256;
 mod device_to_user;
+mod generations;
+pub use generations::NonceMode;
 pub mod keygen;
 pub mod restoration;
 mod secret_derivation;
@@ -38,6 +40,7 @@ pub struct FrostSigner<S = MemoryNonceSlot> {
     keypair: KeyPair,
     keys: BTreeMap<KeyId, KeyData>,
     nonce_slots: device_nonces::AbSlots<S>,
+    nonce_mode: NonceMode,
     mutations: VecDeque<Mutation>,
     keygen: keygen::State,
     restoration: restoration::State,
@@ -143,6 +146,7 @@ impl EncryptedSecretShare {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignPhase1 {
+    binding: Option<device_nonces::Binding>,
     group_sign_req: GroupSignReq<CheckedSignTask>,
     device_sign_req: DeviceSignReq,
     encrypted_secret_share: EncryptedSecretShare,
@@ -161,6 +165,7 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
             keypair,
             keys: Default::default(),
             nonce_slots,
+            nonce_mode: NonceMode::default(),
             mutations: Default::default(),
             keygen: Default::default(),
             restoration: Default::default(),
@@ -271,6 +276,13 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         rng: &mut impl rand_core::RngCore,
     ) -> MessageResult<Vec<DeviceSend>> {
         use CoordinatorToDeviceMessage::*;
+        if let Signing(msg) = &message {
+            if self.nonce_mode == NonceMode::SignerGenerations {
+                return self
+                    .generation_message(msg.clone())
+                    .map_err(|e| Error::signer_invalid_message(&message, e));
+            }
+        }
         match message.clone() {
             Signing(signing::CoordinatorSigning::SyncNonceStreams(_)) => Err(
                 Error::signer_invalid_message(&message, "signer does not use generations"),
@@ -375,6 +387,7 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
 
                 // Removed are_nonces_available check - let the signing system handle it
                 let phase = SignPhase1 {
+                    binding: None,
                     group_sign_req,
                     device_sign_req,
                     encrypted_secret_share,
@@ -432,7 +445,24 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         phase: SignPhase1,
         symm_keygen: &mut impl DeviceSecretDerivation,
     ) -> Result<Vec<DeviceSend>, ActionError> {
+        let permit = match self.nonce_mode {
+            NonceMode::SignerGenerations => match self.check_approval(&phase)? {
+                None => return self.refuse_approval(phase.session_id),
+                Some(permit) if permit.replay => {
+                    let saved =
+                        self.nonce_slots
+                            .sign_generation(permit, core::iter::empty(), symm_keygen);
+                    return Self::complete_signature(phase.session_id, saved, symm_keygen);
+                }
+                Some(permit) => Some(permit),
+            },
+            NonceMode::CoordinatorNamed if phase.binding.is_none() => None,
+            NonceMode::CoordinatorNamed => {
+                return Err(ActionError::StateInconsistent("wrong nonce mode".into()))
+            }
+        };
         let SignPhase1 {
+            binding: _,
             group_sign_req:
                 GroupSignReq {
                     parties,
@@ -480,10 +510,15 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
 
         let frost = frost::new_without_nonce_generation::<sha2::Sha256>();
 
+        if sign_items.is_empty() || agg_nonces.len() != sign_items.len() {
+            return Err(ActionError::StateInconsistent(
+                "wrong signing nonce count".into(),
+            ));
+        }
         let sign_sessions = sign_items
             .iter()
-            .enumerate()
-            .map(|(signature_index, sign_item)| {
+            .zip(agg_nonces)
+            .map(|(sign_item, agg_nonce)| {
                 let derived_xonly_key = sign_item
                     .app_tweak
                     .derive_xonly_key(&app_paired_secret_share);
@@ -491,24 +526,38 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
                 let session = frost.party_sign_session(
                     derived_xonly_key.public_key(),
                     parties.clone(),
-                    agg_nonces[signature_index],
+                    agg_nonce,
                     message,
                 );
 
                 (derived_xonly_key, session)
             });
 
-        let (signature_shares, replenish_task) = self
-            .nonce_slots
-            .sign_guaranteeing_nonces_destroyed(
+        let saved = match permit {
+            Some(permit) => self
+                .nonce_slots
+                .sign_generation(permit, sign_sessions, symm_keygen),
+            None => self.nonce_slots.sign_guaranteeing_nonces_destroyed(
                 session_id,
                 coord_nonce_state,
                 sign_sessions,
                 symm_keygen,
                 self.nonce_batch_size,
-            )
-            .map_err(|e| ActionError::StateInconsistent(e.to_string()))?;
+            ),
+        };
+        Self::complete_signature(session_id, saved, symm_keygen)
+    }
 
+    fn complete_signature(
+        session_id: SignSessionId,
+        saved: Result<
+            (Vec<frost::SignatureShare>, Option<device_nonces::NonceJob>),
+            device_nonces::NoncesUnavailable,
+        >,
+        symm_keygen: &mut impl DeviceSecretDerivation,
+    ) -> Result<Vec<DeviceSend>, ActionError> {
+        let (signature_shares, replenish_task) =
+            saved.map_err(|e| ActionError::StateInconsistent(e.to_string()))?;
         // Run the replenishment task synchronously if present
         let replenish_nonces = if let Some(mut task) = replenish_task {
             task.run_until_finished(symm_keygen);
