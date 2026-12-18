@@ -261,3 +261,6 @@ mod legacy;
 
 #[path = "wallet/restart.rs"]
 mod restart;
+
+#[path = "wallet/indexes.rs"]
+mod indexes;

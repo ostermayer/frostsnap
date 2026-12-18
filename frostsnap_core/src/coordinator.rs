@@ -1141,21 +1141,8 @@ impl FrostCoordinator {
             .get(&access_structure_id)
             .ok_or(StartSignError::NoSuchAccessStructure)?;
 
-        for device in signing_devices {
-            if !access_structure.device_to_share_index.contains_key(device) {
-                return Err(StartSignError::DeviceNotPartOfKey { device_id: *device });
-            }
-        }
-
+        access_structure.check_signing_devices(signing_devices)?;
         let app_shared_key = access_structure.app_shared_key().clone();
-
-        let selected = signing_devices.len();
-        if selected < access_structure.threshold() as usize {
-            return Err(StartSignError::NotEnoughDevicesSelected {
-                selected,
-                threshold: access_structure.threshold(),
-            });
-        }
 
         let checked_sign_task = sign_task
             .clone()
@@ -1793,6 +1780,31 @@ pub struct CoordAccessStructure {
 }
 
 impl CoordAccessStructure {
+    // A restored share can exist on several devices. FROST uses one
+    // nonce per share index, so each selected device must have its own.
+    fn check_signing_devices(&self, devices: &BTreeSet<DeviceId>) -> Result<(), StartSignError> {
+        let mut indexes = BTreeSet::new();
+        for &device_id in devices {
+            let index = self
+                .device_to_share_index
+                .get(&device_id)
+                .ok_or(StartSignError::DeviceNotPartOfKey { device_id })?;
+            indexes.insert(*index);
+        }
+        let selected = indexes.len();
+        let threshold = self.threshold();
+        if selected < usize::from(threshold) {
+            return Err(StartSignError::NotEnoughDevicesSelected {
+                selected,
+                threshold,
+            });
+        }
+        if selected != devices.len() {
+            return Err(StartSignError::DuplicateShareIndex);
+        }
+        Ok(())
+    }
+
     pub fn new(
         app_shared_key: Xpub<SharedKey>,
         device_to_share_index: BTreeMap<DeviceId, ShareIndex>,
@@ -1870,6 +1882,7 @@ impl CoordAccessStructure {
 
 #[derive(Debug, Clone)]
 pub enum StartSignError {
+    DuplicateShareIndex,
     Generation(generations::GenerationError),
     UnknownKey { key_id: KeyId },
     DeviceNotPartOfKey { device_id: DeviceId },
@@ -1884,6 +1897,9 @@ pub enum StartSignError {
 impl fmt::Display for StartSignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartSignError::DuplicateShareIndex => {
+                f.write_str("Choose only one device for each share index")
+            }
             StartSignError::Generation(error) => error.fmt(f),
             StartSignError::NotEnoughDevicesSelected {
                 selected,
