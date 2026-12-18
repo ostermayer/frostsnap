@@ -140,3 +140,28 @@ fn a_reserved_wide_cache_cannot_mask_a_short_reply() {
     w.core.cancel_sign_session(session);
     assert_eq!(w.core.nonces_available(id)[&stream], 90 - COUNT as u32);
 }
+
+#[test]
+fn ending_the_original_ticket_also_stops_its_wide_retry() {
+    let mut w = Wallet::new(1);
+    w.sync(1);
+    let id = w.id();
+    let original = w.core.sync_nonce_streams(id, COUNT).unwrap();
+    w.rotate();
+    let CoordinatorSend::ToDevice {
+        message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::SyncNonceStreams(retry)),
+        ..
+    } = receive(&mut w, original.request())
+    else {
+        panic!("expected a wide retry")
+    };
+    assert!(w.core.end_nonce_sync(&original));
+    let late = DeviceSigning::GenerationNonces(w.read(id, retry)).into();
+    assert!(w.core.recv_device_message(id, late).unwrap().is_empty());
+    assert_eq!(
+        w.core.check_signing_inputs(&[id].into(), COUNT),
+        Err(GenerationError::NeedsSync)
+    );
+    w.sync(COUNT);
+    w.start(COUNT);
+}

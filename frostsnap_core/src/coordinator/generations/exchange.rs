@@ -140,6 +140,21 @@ impl FrostCoordinator {
         ))
     }
 
+    // Close a matching live attempt before validating its reply. Even a
+    // malformed response consumes it. A saved offline ticket can outlive
+    // this process, in which case only the persisted order is available.
+    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> bool {
+        let Some(exchange) = self.sync_exchanges.get_mut(&ticket.device) else {
+            return true;
+        };
+        let Some(live) = exchange.as_ref().filter(|live| live.ticket == *ticket) else {
+            return false;
+        };
+        let accept = !live.cancelled();
+        *exchange = None;
+        accept
+    }
+
     /// An offline import supplies its saved wallet ticket even after restart.
     /// A valid rotated snapshot is installed even when it returns NeedsSync.
     /// Dispatch another sync for the same input count against the new generation.
@@ -153,17 +168,9 @@ impl FrostCoordinator {
         if ticket.device != from {
             return Err(GenerationError::InvalidReply);
         }
-        match self.sync_exchanges.get(&from) {
-            Some(None) => return Ok(GenerationEffect::Ignored),
-            Some(Some(live)) if live.ticket != *ticket => return Ok(GenerationEffect::Ignored),
-            Some(Some(live)) if live.cancelled() => {
-                self.end_nonce_sync(ticket);
-                return Ok(GenerationEffect::Ignored);
-            }
-            _ => {}
+        if !self.close_sync_attempt(ticket) {
+            return Ok(GenerationEffect::Ignored);
         }
-        // Close before validation. A bad reply finishes this attempt too.
-        self.end_nonce_sync(ticket);
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
