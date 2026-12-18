@@ -138,13 +138,18 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
 
 impl TakeStaged<VecDeque<coordinator::StagedMutation>> for FrostCoordinator {
     fn take_staged_update(&mut self) -> Option<VecDeque<coordinator::StagedMutation>> {
-        let mutations = self.take_staged_mutations();
+        // Keep the log available for retry if writing either table fails.
+        let mutations = self.staged_mutations().clone();
         // Hello and sync may update only the generation snapshot.
         if mutations.is_empty() && self.generation_state().is_none() {
             None
         } else {
             Some(mutations)
         }
+    }
+
+    fn staged_update_committed(&mut self) {
+        self.take_staged_mutations();
     }
 }
 

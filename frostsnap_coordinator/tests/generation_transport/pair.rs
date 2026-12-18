@@ -1,7 +1,7 @@
 use super::*;
 pub(super) struct Pair {
     pub(super) core: FrostCoordinator,
-    signer: FrostSigner,
+    pub(super) signer: FrostSigner,
     pub(super) id: DeviceId,
     pub(super) rng: StdRng,
 }
@@ -46,7 +46,7 @@ impl Pair {
         }
     }
 
-    fn reply(&mut self, protocol: &mut NonceReplenishProtocol) -> GenerationNonces {
+    pub(super) fn reply(&mut self, protocol: &mut NonceReplenishProtocol) -> GenerationNonces {
         let mut messages = protocol.poll();
         assert_eq!(messages.len(), 1);
         let CoordinatorSendBody::Core(message) = messages.pop().unwrap().message_body else {
@@ -183,6 +183,7 @@ impl Pair {
         FrostCoordinator::migrate(&mut db).unwrap();
         let update = self.core.take_staged_update().unwrap();
         self.core.persist_update(&mut db, update).unwrap();
+        self.core.staged_update_committed();
         self.core = FrostCoordinator::load(&mut db, ()).unwrap();
     }
 }

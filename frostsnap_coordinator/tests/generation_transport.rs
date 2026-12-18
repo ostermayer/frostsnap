@@ -238,3 +238,6 @@ fn downgrade_is_reported_before_acknowledgement() {
         matches!(events.as_slice(), [Disconnected { id: first }, ProtocolRejected { id: second, .. }] if *first == id && *second == id)
     );
 }
+
+#[path = "generation_transport/retry.rs"]
+mod retry;

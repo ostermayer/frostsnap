@@ -54,6 +54,7 @@ impl<T> Persisted<T> {
         let update = self.0.take_staged_update();
         if let Some(update) = update {
             self.0.persist_update(db, update)?;
+            self.0.staged_update_committed();
         }
         Ok(ret)
     }
@@ -152,7 +153,9 @@ pub trait Persist<C> {
 }
 
 pub trait TakeStaged<U> {
+    /// When persisting manually, call staged_update_committed only after success.
     fn take_staged_update(&mut self) -> Option<U>;
+    fn staged_update_committed(&mut self) {}
 }
 
 pub struct SqlBitcoinTransaction<T = bdk_chain::bitcoin::Transaction>(pub T);
