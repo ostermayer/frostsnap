@@ -167,27 +167,23 @@ impl FrostCoordinator {
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
+        let covered = Self::covers_window(ticket, &reply);
         let effect = self.apply_generation(from, ticket.order, ticket.request, reply)?;
-        if effect != GenerationEffect::Ignored {
-            self.check_wide_result(ticket)?;
+        if effect != GenerationEffect::Ignored && !covered {
+            return Err(GenerationError::NeedsSync);
         }
         self.sync_exchanges.remove(&from);
         Ok(effect)
     }
 
-    fn check_wide_result(&self, ticket: &NonceSync) -> Result<(), GenerationError> {
-        let Some(wide) = ticket.request.wide else {
-            return Ok(());
-        };
-        let view = self.view(ticket.device)?;
-        if ticket.request.generation != view.current()
-            || view
-                .streams
-                .get(&wide.stream_id)
-                .is_none_or(|s| usable_count(s) < wide.count as usize)
-        {
-            return Err(GenerationError::NeedsSync);
-        }
-        Ok(())
+    // A sent request can reserve the stream while this sync is in flight.
+    // The cache then keeps its old view, so inspect the reply itself.
+    fn covers_window(ticket: &NonceSync, reply: &GenerationNonces) -> bool {
+        ticket.request.wide.is_none_or(|wide| {
+            ticket.request.generation == Some(reply.generation)
+                && reply.segments.iter().any(|s| {
+                    s.stream_id == wide.stream_id && usable_count(s) >= wide.count as usize
+                })
+        })
     }
 }

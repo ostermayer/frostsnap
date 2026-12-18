@@ -120,3 +120,23 @@ fn preflight_requires_one_free_window_on_every_generation_signer() {
     assert_eq!(check(&w, 0), Err(GenerationError::InvalidWindow));
     assert_eq!(check(&w, 91), Err(GenerationError::TooManyInputs));
 }
+
+#[test]
+fn a_reserved_wide_cache_cannot_mask_a_short_reply() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    w.sync(1);
+    w.sync(90);
+    let ticket = w.core.sync_nonce_streams(id, COUNT).unwrap();
+    let reply = w.snapshot();
+    let session = w.start(COUNT);
+    let stream = w.request(session).device_sign_req.nonces.stream_id;
+    assert_eq!(stream, ticket.request().wide.unwrap().stream_id);
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &ticket, reply),
+        Err(GenerationError::NeedsSync)
+    );
+    assert!(w.core.get_sign_session(session).is_some());
+    w.core.cancel_sign_session(session);
+    assert_eq!(w.core.nonces_available(id)[&stream], 90 - COUNT as u32);
+}
