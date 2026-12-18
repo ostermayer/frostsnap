@@ -315,14 +315,6 @@ impl FrostCoordinator {
                 self.keys.remove(&key_id)?;
                 self.key_order.retain(|&entry| entry != key_id);
                 self.restoration.clear_up_key_deletion(key_id);
-                for session in self
-                    .active_signing_sessions
-                    .iter()
-                    .filter_map(|(id, s)| (s.key_id == key_id).then_some(*id))
-                    .collect::<Vec<_>>()
-                {
-                    self.forget_reservations(session);
-                }
                 self.active_signing_sessions
                     .retain(|_, session| session.key_id != key_id);
                 let active_signing_sessions = &self.active_signing_sessions;
@@ -330,6 +322,7 @@ impl FrostCoordinator {
                     .retain(|ssid| active_signing_sessions.contains_key(ssid));
                 self.finished_signing_sessions
                     .retain(|_, session| session.key_id != key_id);
+                self.prune_reservations();
             }
             Signing(SigningMutation::NewNonces {
                 device_id,
@@ -389,7 +382,7 @@ impl FrostCoordinator {
                     .enumerate()
                     .find(|(_, ssid)| **ssid == session_id)?;
                 self.active_sign_session_order.remove(index);
-                self.forget_reservations(session_id);
+                self.close_reservations(session_id, finished.is_some());
                 let session_state = self
                     .active_signing_sessions
                     .remove(&session_id)
@@ -407,6 +400,7 @@ impl FrostCoordinator {
             }
             Signing(SigningMutation::ForgetFinishedSignSession { session_id }) => {
                 self.finished_signing_sessions.remove(&session_id)?;
+                self.close_reservations(session_id, false);
             }
             Signing(SigningMutation::ConsumeNonces {
                 device_id,

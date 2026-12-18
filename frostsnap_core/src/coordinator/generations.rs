@@ -181,6 +181,7 @@ impl FrostCoordinator {
         self.view(id).ok()?.current()
     }
 
+    /// Available for live and completed sessions until abandoned or forgotten.
     pub fn session_generation(&self, session: SignSessionId, id: DeviceId) -> Option<GenerationId> {
         Some(self.view(id).ok()?.reservations.get(&session)?.generation)
     }
@@ -241,9 +242,24 @@ impl FrostCoordinator {
         }
     }
 
-    pub(super) fn forget_reservations(&mut self, session: SignSessionId) {
+    pub(super) fn close_reservations(&mut self, session: SignSessionId, finished: bool) {
         for view in self.nonce_cache.generations.devices.values_mut() {
-            view.reservations.remove(&session);
+            if finished {
+                if let Some(record) = view.reservations.get_mut(&session) {
+                    record.sent = None;
+                }
+            } else {
+                view.reservations.remove(&session);
+            }
+        }
+    }
+
+    pub(super) fn prune_reservations(&mut self) {
+        for view in self.nonce_cache.generations.devices.values_mut() {
+            view.reservations.retain(|id, _| {
+                self.active_signing_sessions.contains_key(id)
+                    || self.finished_signing_sessions.contains_key(id)
+            });
         }
     }
 }

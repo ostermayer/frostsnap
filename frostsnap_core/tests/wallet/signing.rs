@@ -250,3 +250,24 @@ fn one_of_two_competing_sessions_signs_after_abandon_and_resync() {
         sign(&mut w, 1);
     }
 }
+
+#[test]
+fn completed_session_keeps_its_generation_until_forgotten() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    w.sync(1);
+    let old = w.core.generation(id).unwrap();
+    let session = sign(&mut w, 1);
+    w.rotate();
+    w.sync(1);
+    assert_ne!(w.core.generation(id), Some(old));
+    assert_eq!(w.core.session_generation(session, id), Some(old));
+    w.core.forget_finished_sign_session(session).unwrap();
+    assert_eq!(w.core.session_generation(session, id), None);
+
+    let session = sign(&mut w, 1);
+    let key = w.core.finished_signing_sessions()[&session].key_id;
+    w.core.delete_key(key);
+    assert_eq!(w.core.session_generation(session, id), None);
+    assert!(w.core.generation(id).is_some());
+}
