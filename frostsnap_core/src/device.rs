@@ -291,7 +291,8 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
                 for coord_stream_state in ordered_streams {
                     let slot = self
                         .nonce_slots
-                        .get_or_create(coord_stream_state.stream_id, rng);
+                        .get_or_create(coord_stream_state.stream_id, rng)
+                        .map_err(|e| Error::signer_invalid_message(&message, e))?;
                     if let Some(task) = slot.reconcile_coord_nonce_stream_state(
                         coord_stream_state,
                         self.nonce_batch_size,

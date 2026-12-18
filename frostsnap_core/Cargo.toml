@@ -6,6 +6,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+zeroize = { version = "=1.8.2", default-features = false }
 rand_core = { version = "0.6", default-features = false }
 schnorr_fun = { workspace = true, features = ["bincode", "serde","alloc", "share_backup", "libsecp_compat_0_29", "vrf_cert_keygen"] }
 rand_chacha = { workspace = true }

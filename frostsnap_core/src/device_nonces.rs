@@ -1,9 +1,14 @@
+use crate::nonce_stream::GenerationId;
 use crate::{
     device::DeviceSecretDerivation,
     nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment},
-    SignSessionId, Versioned,
+    SignSessionId,
 };
 use alloc::vec::Vec;
+use zeroize::Zeroize;
+mod storage;
+pub use storage::{GenerationSigningState, GenerationSlot, SlotVersion, GENERATION_SLOTS};
+mod consume;
 use chacha20::{
     cipher::{KeyIvInit, StreamCipher},
     ChaCha20,
@@ -16,7 +21,7 @@ use schnorr_fun::{
 };
 
 /// A job that generates nonces incrementally, can be polled for work
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NonceJob {
     pub stream_id: NonceStreamId,
     seed_material: RatchetSeedMaterial,
@@ -24,6 +29,14 @@ pub struct NonceJob {
     target_index: u32,
     nonces: Vec<binonce::Nonce>,
     skip_to: u32,
+}
+
+impl core::fmt::Debug for NonceJob {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NonceJob")
+            .field("stream", &self.stream_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NonceJob {
@@ -75,7 +88,7 @@ impl NonceJob {
     }
 
     /// Convert completed task into a NonceStreamSegment
-    pub fn into_segment(self) -> NonceStreamSegment {
+    pub fn into_segment(mut self) -> NonceStreamSegment {
         assert!(
             self.index >= self.target_index,
             "into_segment called on unfinished NonceJob (generated {}/{} nonces)",
@@ -85,7 +98,7 @@ impl NonceJob {
         NonceStreamSegment {
             stream_id: self.stream_id,
             index: self.skip_to,
-            nonces: self.nonces.into(),
+            nonces: core::mem::take(&mut self.nonces).into(),
         }
     }
 }
@@ -175,29 +188,36 @@ pub struct SigningState {
 }
 
 pub trait NonceStreamSlot {
-    fn read_slot_versioned(&mut self) -> Option<Versioned<SecretNonceSlot>>;
-    fn write_slot_versioned(&mut self, value: Versioned<&SecretNonceSlot>);
+    fn read_slot_versioned(&mut self) -> Option<SlotVersion>;
+    fn write_slot_versioned(&mut self, value: &SlotVersion) -> Result<(), NoncesUnavailable>;
+
     fn read_slot(&mut self) -> Option<SecretNonceSlot> {
         match self.read_slot_versioned()? {
-            Versioned::V0(v) => Some(v),
+            SlotVersion::V0(slot) => Some(slot),
+            SlotVersion::V1(_) => None,
         }
     }
 
-    fn write_slot(&mut self, value: &SecretNonceSlot) {
-        self.write_slot_versioned(Versioned::V0(value))
+    fn write_slot(&mut self, value: &SecretNonceSlot) -> Result<(), NoncesUnavailable> {
+        self.write_slot_versioned(&SlotVersion::V0(value.clone()))
     }
 
-    fn initialize(&mut self, stream_id: NonceStreamId, last_used: u32, rng: &mut impl RngCore) {
-        let mut ratchet_prg_seed_material: RatchetSeedMaterial = [0u8; 32];
-        rng.fill_bytes(&mut ratchet_prg_seed_material);
-        let value = SecretNonceSlot {
+    fn initialize(
+        &mut self,
+        stream_id: NonceStreamId,
+        last_used: u32,
+        rng: &mut impl RngCore,
+    ) -> Result<(), NoncesUnavailable> {
+        let mut value = SecretNonceSlot {
             index: 0,
             nonce_stream_id: stream_id,
-            ratchet_prg_seed_material,
+            ratchet_prg_seed_material: [0; 32],
             last_used,
             signing_state: None,
         };
-        self.write_slot(&value);
+        rng.try_fill_bytes(&mut value.ratchet_prg_seed_material)
+            .map_err(|_| NoncesUnavailable::Entropy)?;
+        self.write_slot(&value)
     }
 
     fn reconcile_coord_nonce_stream_state(
@@ -208,11 +228,11 @@ pub trait NonceStreamSlot {
         let value = self.read_slot()?;
         let our_index = value.index;
         if our_index > state.index || state.remaining < nonce_batch_size {
-            Some(value.nonce_task(None, nonce_batch_size as usize))
+            value.try_task(nonce_batch_size)
         } else if our_index == state.index {
             None
         } else {
-            Some(value.nonce_task(None, (state.index - our_index) as usize))
+            value.try_task(state.index - our_index)
         }
     }
 
@@ -229,93 +249,31 @@ pub trait NonceStreamSlot {
         device_hmac: &mut impl DeviceSecretDerivation,
         nonce_batch_size: u32,
     ) -> Result<(Vec<SignatureShare>, Option<NonceJob>), NoncesUnavailable> {
-        let slot_value = self
-            .read_slot()
-            .expect("cannot sign with uninitialized slot");
-        assert_eq!(
-            coord_nonce_state.stream_id, slot_value.nonce_stream_id,
-            "wrong stream id"
-        );
-
-        // Check if we have cached signatures for this session first
-        let with_signatures = match &slot_value.signing_state {
-            Some(SigningState {
-                session_id: saved_session_id,
-                ..
-            }) if *saved_session_id == session_id => {
-                // We've already got the signatures for this session on flash so we don't need to
-                // sign. But this doesn't mean we don't need to write it to flash again. We don't
-                // know that the previous state was erased. So we may redundantly rewrite it but
-                // that's ok.
-                slot_value
-            }
-            _ => {
-                // Only check nonce availability if we're not using cached signatures
-                if coord_nonce_state.index < slot_value.index {
-                    return Err(NoncesUnavailable::IndexUsed {
-                        current: slot_value.index,
-                        requested: coord_nonce_state.index,
-                    });
-                }
-                let mut nonce_iter = slot_value
-                    .iter_secret_nonces(device_hmac)
-                    .skip((coord_nonce_state.index - slot_value.index) as usize);
-                let mut signature_shares = vec![];
-                let mut next_prg_state: Option<(u32, RatchetSeedMaterial)> = None;
-
-                for (secret_share, session) in sessions.into_iter() {
-                    let (current_index, secret_nonce, next_seed_material) = nonce_iter
-                        .next()
-                        .expect("tried to sign with nonces out of range");
-                    let next_index = current_index + 1;
-                    next_prg_state = Some((next_index, next_seed_material));
-                    let signature_share = session.sign(&secret_share, secret_nonce);
-                    // TODO: verify the signature share as a sanity check
-                    signature_shares.push(signature_share);
-                }
-
-                if signature_shares.is_empty() {
-                    panic!("sign sessions must not be empty");
-                }
-
-                let (next_index, next_prg_seed_material) = next_prg_state.unwrap();
-                SecretNonceSlot {
-                    nonce_stream_id: slot_value.nonce_stream_id,
-                    index: next_index,
-                    last_used,
-                    ratchet_prg_seed_material: next_prg_seed_material,
-                    signing_state: Some(SigningState {
-                        session_id,
-                        signature_shares,
-                    }),
-                }
-            }
-        };
-
-        self.write_slot(&with_signatures);
-
-        // XXX Read the slot back in to be 100% certain it was written
-        let read_back_state = self.read_slot().expect("guaranteed");
-
-        assert_eq!(
-            read_back_state, with_signatures,
-            "signature shares should have been read the same as written"
-        );
-
-        let signature_shares = read_back_state
-            .signing_state
-            .expect("guaranteed")
-            .signature_shares;
-
-        let replenishment =
-            self.reconcile_coord_nonce_stream_state(coord_nonce_state, nonce_batch_size);
-        Ok((signature_shares, replenishment))
+        let slot = self.read_slot().ok_or(NoncesUnavailable::Missing)?;
+        let mut sessions = sessions.into_iter().peekable();
+        if slot.nonce_stream_id != coord_nonce_state.stream_id {
+            return Err(NoncesUnavailable::WrongStream);
+        }
+        if sessions.peek().is_none() {
+            return Err(NoncesUnavailable::Empty);
+        }
+        let staged = slot.stage_legacy(
+            session_id,
+            coord_nonce_state.index,
+            last_used,
+            sessions,
+            device_hmac,
+        )?;
+        let shares = consume::save_legacy(self, &staged)?;
+        let job = self.reconcile_coord_nonce_stream_state(coord_nonce_state, nonce_batch_size);
+        Ok((shares, job))
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbSlots<S> {
     slots: Vec<S>,
+    live: Option<GenerationId>,
     last_used: u32,
 }
 
@@ -327,7 +285,8 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             .max()
             .unwrap_or(0);
         Self {
-            slots: slots.into_iter().collect(),
+            slots,
+            live: None,
             last_used,
         }
     }
@@ -340,10 +299,13 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         device_hmac: &mut impl DeviceSecretDerivation,
         nonce_batch_size: u32,
     ) -> Result<(Vec<SignatureShare>, Option<NonceJob>), NoncesUnavailable> {
-        let last_used = self.last_used + 1;
+        let last_used = self
+            .last_used
+            .checked_add(1)
+            .ok_or(NoncesUnavailable::Overflow)?;
         let slot = self
             .get(coord_nonce_state.stream_id)
-            .ok_or(NoncesUnavailable::Overflow)?; // Using Overflow as a placeholder for "stream not found"
+            .ok_or(NoncesUnavailable::Missing)?;
         let out = slot.sign_guaranteeing_nonces_destroyed(
             session_id,
             coord_nonce_state,
@@ -356,48 +318,46 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         Ok(out)
     }
 
-    fn increment_last_used(&mut self) -> u32 {
-        self.last_used += 1;
-        self.last_used
+    pub fn get_or_create(
+        &mut self,
+        stream_id: NonceStreamId,
+        rng: &mut impl RngCore,
+    ) -> Result<&mut S, NoncesUnavailable> {
+        if self.live.is_some() {
+            return Err(NoncesUnavailable::WrongStream);
+        }
+        let last_used = self
+            .last_used
+            .checked_add(1)
+            .ok_or(NoncesUnavailable::Overflow)?;
+        let index = self.legacy_slot_index(stream_id)?;
+        let cell = self
+            .slots
+            .get_mut(index)
+            .ok_or(NoncesUnavailable::Missing)?;
+        if cell.nonce_stream_id() != Some(stream_id) {
+            cell.initialize(stream_id, last_used, rng)?;
+        }
+        self.last_used = last_used;
+        Ok(cell)
     }
 
-    pub fn get_or_create(&mut self, stream_id: NonceStreamId, rng: &mut impl RngCore) -> &mut S {
-        // the algorithm is to find the first empty slot or to choose the one with the lowest `last_used`
-        let mut i = 0;
-        let mut lowest_last_used = u32::MAX;
-        let mut idx_lowest_last_used = 0;
-        let last_used = self.increment_last_used();
-        let found = loop {
-            if i >= self.slots.len() {
-                break None;
-            }
-            let ab_slot = &mut self.slots[i];
-            let value = ab_slot.read_slot();
-            match value {
-                Some(value) => {
-                    if value.nonce_stream_id == stream_id {
-                        break Some(i);
-                    } else if value.last_used < lowest_last_used {
-                        idx_lowest_last_used = i;
-                        lowest_last_used = value.last_used;
-                    }
+    fn legacy_slot_index(&mut self, stream_id: NonceStreamId) -> Result<usize, NoncesUnavailable> {
+        let mut oldest = (u32::MAX, 0);
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            match slot.read_slot_versioned() {
+                Some(SlotVersion::V0(s)) if s.nonce_stream_id == stream_id => {
+                    return Ok(i);
                 }
+                Some(SlotVersion::V0(s)) => oldest = oldest.min((s.last_used, i)),
+                Some(SlotVersion::V1(_)) => return Err(NoncesUnavailable::WrongStream),
                 None => {
-                    ab_slot.initialize(stream_id, last_used, rng);
-                    break Some(i);
+                    oldest = (0, i);
+                    break;
                 }
-            }
-            i += 1;
-        };
-
-        match found {
-            Some(i) => &mut self.slots[i],
-            None => {
-                let ab_slot = &mut self.slots[idx_lowest_last_used];
-                ab_slot.initialize(stream_id, last_used, rng);
-                ab_slot
             }
         }
+        Ok(oldest.1)
     }
 
     pub fn get(&mut self, stream_id: NonceStreamId) -> Option<&mut S> {
@@ -500,21 +460,29 @@ impl SecretNonceSlot {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct MemoryNonceSlot {
-    inner: Option<Versioned<SecretNonceSlot>>,
+    inner: Option<SlotVersion>,
 }
 
 impl NonceStreamSlot for MemoryNonceSlot {
-    fn read_slot_versioned(&mut self) -> Option<Versioned<SecretNonceSlot>> {
+    fn read_slot_versioned(&mut self) -> Option<SlotVersion> {
         self.inner.clone()
     }
 
-    fn write_slot_versioned(&mut self, value: Versioned<&SecretNonceSlot>) {
-        self.inner = Some(value.cloned())
+    fn write_slot_versioned(&mut self, value: &SlotVersion) -> Result<(), NoncesUnavailable> {
+        self.inner = Some(value.clone());
+        Ok(())
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum NoncesUnavailable {
+    Storage,
+    Entropy,
+    Missing,
+    WrongStream,
+    Empty,
+    InvalidGeneration,
+
     IndexUsed { current: u32, requested: u32 },
     Overflow,
 }
@@ -528,6 +496,12 @@ impl core::fmt::Display for NoncesUnavailable {
                     "Attempt to reuse nonces! Current index: {current}. Requested: {requested}."
                 )
             }
+            Self::Storage => f.write_str("nonce slot write or verification failed"),
+            Self::Entropy => f.write_str("nonce entropy unavailable"),
+            Self::Missing => f.write_str("missing nonce slot"),
+            Self::WrongStream => f.write_str("nonce stream mismatch"),
+            Self::Empty => f.write_str("empty signing request"),
+            Self::InvalidGeneration => f.write_str("no complete live generation"),
             NoncesUnavailable::Overflow => {
                 write!(f, "nonces were requested beyond the final index")
             }
