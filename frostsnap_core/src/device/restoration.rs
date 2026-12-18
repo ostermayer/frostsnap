@@ -414,12 +414,15 @@ impl<S: Debug + NonceStreamSlot> FrostSigner<S> {
         &self.restoration.saved_backups
     }
 
+    /// Restoring a share revokes live nonce authority. Generation signers
+    /// must open and commit a fresh generation before serving requests.
     pub fn finish_consolidation(
         &mut self,
         symm_keygen: &mut impl DeviceSecretDerivation,
         phase: ConsolidatePhase,
         rng: &mut impl rand_core::RngCore,
     ) -> impl IntoIterator<Item = DeviceSend> {
+        self.nonce_slots.invalidate_generation();
         let share_image = phase.complete_share.secret_share.share_image();
         let access_structure_ref = phase.complete_share.access_structure_ref;
         // No need to explicitly UnSave - cleanup happens automatically in SaveShare mutation

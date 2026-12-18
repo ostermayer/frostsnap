@@ -54,3 +54,33 @@ pub fn transaction(n: usize) -> WireSignTask {
     });
     WireSignTask::BitcoinTransaction(tx)
 }
+
+#[test]
+fn consolidation_requires_a_fresh_generation() {
+    use frostsnap_core::device::{restoration::ConsolidatePhase, CompleteSecretShare};
+    let mut w = Wallet::new();
+    let phase = ConsolidatePhase {
+        complete_share: CompleteSecretShare {
+            access_structure_ref: AccessStructureRef::from_root_shared_key(&root()),
+            key_name: "test".into(),
+            purpose: PURPOSE,
+            threshold: 1,
+            secret_share: SecretShare {
+                index: s!(1).public(),
+                share: s!(42).mark_zero(),
+            },
+        },
+        coord_contrib: contribution(w.signer.device_id()),
+    };
+    let mut jobs = w.jobs(CoordinatorSigning::SyncNonceStreams(Default::default()));
+    let _ = w
+        .signer
+        .finish_consolidation(&mut TestDeviceKeyGen, phase, &mut w.rng);
+    assert!(w
+        .signer
+        .poll_generation(&mut jobs, &mut TestDeviceKeyGen)
+        .is_err());
+    assert!(w.signer.nonce_slots().live_generation().is_none());
+    w.rotate();
+    w.standard();
+}
