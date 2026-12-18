@@ -128,14 +128,14 @@ impl FrostCoordinator {
         reply: GenerationNonces,
     ) -> Result<GenerationEffect, GenerationError> {
         let view = self.view(from)?;
-        if source == HelloSource::File && view.current().is_some() {
-            return Ok(GenerationEffect::Ignored);
-        }
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
         if source == HelloSource::File {
             view.validate(&reply, SyncNonceStreams::default())?;
+            if view.current().is_some() {
+                return Ok(GenerationEffect::Ignored);
+            }
             return self.install_snapshot(from, view.applied, reply);
         }
         let order = self.view_mut(from)?.issue()?;
@@ -150,13 +150,15 @@ impl FrostCoordinator {
         reply: GenerationNonces,
     ) -> Result<GenerationEffect, GenerationError> {
         let view = self.view(from)?;
+        // Even an ignored refusal can retire a session. Reject malformed
+        // snapshots before considering order or acting on the refusal.
+        view.validate(&reply, request)?;
         if order <= view.applied {
             return Ok(GenerationEffect::Ignored);
         }
         if order > view.issued {
             return Err(GenerationError::InvalidReply);
         }
-        view.validate(&reply, request)?;
         if view.current() != Some(reply.generation) {
             self.abandon_device_sessions(from);
         } else {
