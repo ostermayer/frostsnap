@@ -569,6 +569,19 @@ impl CoordSuperWallet {
         SendPlan::new(master_appkey, coins, vec![], Some(change_value), fee)
     }
 
+    /// Commit for the chosen signers only after checking the selected input
+    /// count. No change address is revealed when the plan exceeds their limit.
+    pub fn commit_send_for_signers(
+        &mut self,
+        plan: &SendPlan,
+        core: &frostsnap_core::coordinator::FrostCoordinator,
+        devices: &BTreeSet<frostsnap_core::DeviceId>,
+    ) -> Result<TransactionTemplate> {
+        core.check_signing_inputs(devices, plan.input_count())?;
+        let reserved = core.reserved_change_indices(plan.master_appkey(), Default::default());
+        self.commit_send(plan, reserved)
+    }
+
     /// Turn a [`SendPlan`] into a signable template. This is the wallet's single change-address
     /// allocation point: the lowest revealed-unused index not in `reserved_change`, revealing
     /// fresh only when nothing passes. `reserved_change` is the caller's view of in-flight
@@ -996,6 +1009,37 @@ pub(crate) mod test {
         let err = SendPlan::new(f.master_appkey, vec![input], recipient(9_500), None, 1_000)
             .expect_err("9,500 out and a 1,000 fee cannot come from 10,000");
         assert!(err.to_string().contains("does not balance"), "got: {err}");
+    }
+
+    #[test]
+    fn generation_spend_checks_the_limit_before_allocating_change() {
+        use frostsnap_core::coordinator::{generations::SignerProtocol, FrostCoordinator};
+        use frostsnap_core::DeviceId;
+        let mut f = Fixture::new();
+        for i in 0..91 {
+            f.fund(i, 100_000, i + 1);
+        }
+        let plan = f.plan_all(1.0).unwrap();
+        assert_eq!(plan.input_count(), 91);
+        let id = DeviceId([1; 33]);
+        let mut core = FrostCoordinator::new();
+        core.record_signer_protocol(id, SignerProtocol::OpenFrostGenerations)
+            .unwrap();
+        let before = f.last_revealed_internal();
+        let error = f
+            .wallet
+            .commit_send_for_signers(&plan, &core, &[id].into())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "This signer can sign at most 90 inputs per request"
+        );
+        assert_eq!(f.last_revealed_internal(), before);
+        let legacy = DeviceId([2; 33]);
+        assert!(f
+            .wallet
+            .commit_send_for_signers(&plan, &core, &[legacy].into())
+            .is_ok());
     }
 
     #[test]
