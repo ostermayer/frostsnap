@@ -11,6 +11,7 @@ use crate::nonce_stream::{GenerationId, NonceStreamSegment};
 
 mod exchange;
 pub use exchange::SyncHandle;
+mod orders;
 mod signing;
 mod sync;
 pub(crate) use signing::usable_count;
@@ -91,13 +92,13 @@ pub(crate) struct DeviceView {
     syncs: BTreeMap<u64, SyncHandle>,
     applied: u64,
     reservations: BTreeMap<SignSessionId, Reservation>,
-    sign_orders: BTreeMap<SignSessionId, u64>,
+    sign_orders: BTreeMap<SignSessionId, VecDeque<u64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
 struct Reservation {
     generation: GenerationId,
-    sent: Option<(u64, [u8; 32])>,
+    sent_digest: Option<[u8; 32]>,
 }
 
 impl DeviceView {
@@ -258,7 +259,7 @@ impl FrostCoordinator {
                         session,
                         Reservation {
                             generation,
-                            sent: None,
+                            sent_digest: None,
                         },
                     );
                 }
@@ -271,7 +272,7 @@ impl FrostCoordinator {
             if finished {
                 view.sign_orders.remove(&session);
                 if let Some(record) = view.reservations.get_mut(&session) {
-                    record.sent = None;
+                    record.sent_digest = None;
                 }
             } else {
                 view.reservations.remove(&session);

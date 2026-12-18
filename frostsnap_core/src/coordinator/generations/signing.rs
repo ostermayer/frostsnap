@@ -92,7 +92,8 @@ impl FrostCoordinator {
         Ok((request, consume))
     }
 
-    /// Call when sending. A retransmission belongs to the original exchange.
+    /// Call at each send. Exact retransmissions share a nonce reservation
+    /// but each has its own place in the reply order.
     pub fn try_request_device_sign(
         &mut self,
         session_id: SignSessionId,
@@ -131,7 +132,7 @@ impl FrostCoordinator {
         {
             return Err(invalid);
         }
-        Ok(reservation.sent.ok_or(invalid)?.0)
+        view.oldest_send(session).ok_or(invalid)
     }
 
     pub fn recv_generation_refusal(
@@ -142,21 +143,22 @@ impl FrostCoordinator {
         let session = reply.refused.ok_or(GenerationError::InvalidReply)?;
         // Abandonment releases reservations on every device. Another
         // signer's outstanding reply can still teach us its generation.
-        let order = *self
-            .view(from)?
-            .sign_orders
+        let settled = self
+            .active_signing_sessions
             .get(&session)
-            .ok_or(GenerationError::InvalidReply)?;
-        let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
-        self.view_mut(from)?.sign_orders.remove(&session);
-        if effect == GenerationEffect::Ignored {
-            let settled = self
-                .active_signing_sessions
-                .get(&session)
-                .is_some_and(|s| s.received_from().any(|id| id == from));
-            if !settled {
-                self.abandon_generation_session(session);
+            .is_some_and(|s| s.received_from().any(|id| id == from));
+        let view = self.view(from)?;
+        let Some(order) = view.oldest_send(session) else {
+            if settled {
+                view.validate(&reply, SyncNonceStreams::default())?;
+                return Ok(GenerationEffect::Ignored);
             }
+            return Err(GenerationError::InvalidReply);
+        };
+        let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
+        self.view_mut(from)?.retire_send(session, order);
+        if effect == GenerationEffect::Ignored && !settled {
+            self.abandon_generation_session(session);
         }
         Ok(effect)
     }
@@ -186,62 +188,10 @@ impl FrostCoordinator {
             return Err(GenerationError::InvalidWindow);
         }
         let view = self.view_mut(from)?;
+        view.retire_send(session, order);
         view.streams.insert(segment.stream_id, segment.clone());
         view.advance_order(order);
         Ok(())
-    }
-}
-
-impl DeviceView {
-    // A verified share settles its own stream even when a later reply
-    // has already advanced the cutoff for generation snapshots.
-    pub(super) fn advance_order(&mut self, order: u64) {
-        self.applied = self.applied.max(order);
-        self.prune_orders();
-    }
-
-    pub(super) fn prune_orders(&mut self) {
-        self.sign_orders.retain(|session, order| {
-            *order > self.applied || self.reservations.contains_key(session)
-        });
-    }
-
-    // A resend consumes no more nonces. Its refusal can still arrive
-    // after a share for the original order, before any later snapshot.
-    fn record_resend(&mut self, session: SignSessionId) -> Result<bool, GenerationError> {
-        let order = self.issue()?;
-        self.sign_orders.insert(session, order);
-        Ok(false)
-    }
-
-    fn mark_sent(
-        &mut self,
-        session: SignSessionId,
-        request: &RequestSign,
-    ) -> Result<bool, GenerationError> {
-        let invalid = GenerationError::InvalidRequest;
-        let reservation = self.reservations.get(&session).ok_or(invalid)?;
-        if Some(reservation.generation) != self.current() {
-            return Err(invalid);
-        }
-        let req = &request.device_sign_req;
-        let digest = req.request_digest(session).map_err(|_| invalid)?;
-        if let Some((_, saved)) = reservation.sent {
-            if saved != digest {
-                return Err(invalid);
-            }
-            return self.record_resend(session);
-        }
-        let stream = self.streams.get(&req.nonces.stream_id).ok_or(invalid)?;
-        if stream.index != req.nonces.index
-            || request.group_sign_req.n_signatures() > usable_count(stream)
-        {
-            return Err(GenerationError::InvalidWindow);
-        }
-        let order = self.issue()?;
-        self.reservations.get_mut(&session).ok_or(invalid)?.sent = Some((order, digest));
-        self.sign_orders.insert(session, order);
-        Ok(true)
     }
 }
 

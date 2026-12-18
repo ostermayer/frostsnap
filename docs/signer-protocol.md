@@ -269,6 +269,13 @@ A protocol version is a `frostsnap_comms::signer_protocol::SignerProtocolVersion
 `v{n}`. The Frostsnap app accepts v1 only. The library's `SUPPORTED_SIGNER_PROTOCOLS` also
 includes OpenFROST generations for coordinators that enable it.
 
+### OpenFROST generations and reply order
+
+A coordinator records each send to a signer, including exact resends. The signer returns
+the same session id for each copy. Replies to an exact retransmission are matched to its sends oldest first.
+A valid share or refusal retires one send. A resend uses the original nonce reservation.
+A delayed reply cannot use a newer send's order to supersede an intervening reply.
+
 ### What v1 promises
 
 v1 is the message set of Frostsnap firmware 0.4, without the parts only Frostsnap firmware has:

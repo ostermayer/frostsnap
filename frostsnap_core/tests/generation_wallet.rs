@@ -264,3 +264,6 @@ mod restart;
 
 #[path = "wallet/indexes.rs"]
 mod indexes;
+
+#[path = "wallet/retransmit.rs"]
+mod retransmit;

@@ -31,7 +31,7 @@ pub(super) fn valid_window(segment: &NonceStreamSegment, count: u32) -> bool {
 }
 
 impl DeviceView {
-    fn validate(
+    pub(super) fn validate(
         &self,
         reply: &GenerationNonces,
         request: SyncNonceStreams,
