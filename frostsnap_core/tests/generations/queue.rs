@@ -105,3 +105,19 @@ fn a_refusal_survives_failed_readback_until_reopening() {
     assert!(w.signer.take_generation_jobs().is_none());
     assert_eq!(reply, w.standard());
 }
+
+#[test]
+fn excess_syncs_preserve_the_oldest_requests_and_the_latest_window() {
+    let mut w = Wallet::new();
+    let stream = w.standard()[0].stream_id;
+    let first = 31;
+    let last = first + GENERATION_SLOTS as u32;
+    for count in first..=last {
+        let request = wide(w.live, stream, count);
+        queue(&mut w, CoordinatorSigning::SyncNonceStreams(request));
+    }
+    for count in (first..last - 1).chain([last]) {
+        assert_eq!(next(&mut w, None)[0].nonces.len(), count as usize);
+    }
+    assert!(w.signer.take_generation_jobs().is_none());
+}

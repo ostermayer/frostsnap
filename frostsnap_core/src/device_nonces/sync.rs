@@ -82,18 +82,21 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             .collect())
     }
 
+    fn queue_refusal(&mut self, session: SignSessionId) {
+        // Keep only public ids. Read live slots afresh when polling.
+        if self.refusals.len() == GENERATION_SLOTS {
+            self.refusals.pop_front();
+        }
+        self.refusals.push_back(session);
+    }
+
     pub(crate) fn sync_jobs(
         &mut self,
         req: SyncNonceStreams,
         refused: Option<SignSessionId>,
     ) -> Result<(), NoncesUnavailable> {
         if let Some(session) = refused {
-            // The request or approval just checked live slots. Queue only
-            // the public id and read the slots afresh when polling.
-            if self.refusals.len() == GENERATION_SLOTS {
-                self.refusals.pop_front();
-            }
-            self.refusals.push_back(session);
+            self.queue_refusal(session);
             return Ok(());
         }
         let generation = self.live.ok_or(NoncesUnavailable::InvalidGeneration)?;
