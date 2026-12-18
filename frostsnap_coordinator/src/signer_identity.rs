@@ -13,6 +13,33 @@ pub enum SignerIdentity {
 }
 
 impl SignerIdentity {
+    /// Bind the validated USB or offline announcement before requesting any nonces.
+    pub fn record_protocol(
+        &self,
+        core: &mut frostsnap_core::coordinator::FrostCoordinator,
+        device: frostsnap_core::DeviceId,
+    ) -> anyhow::Result<()> {
+        use frostsnap_comms::signer_protocol::{
+            SIGNER_PROTOCOL_OPENFROST_GENERATIONS, SIGNER_PROTOCOL_V1,
+        };
+        use frostsnap_core::coordinator::generations::SignerProtocol;
+        let protocol = match self {
+            Self::Frostsnap(_) => SignerProtocol::V1,
+            Self::ThirdParty(announcement) => {
+                announcement
+                    .validate()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                match announcement.protocol {
+                    SIGNER_PROTOCOL_V1 => SignerProtocol::V1,
+                    SIGNER_PROTOCOL_OPENFROST_GENERATIONS => SignerProtocol::OpenFrostGenerations,
+                    _ => anyhow::bail!("unsupported signer protocol"),
+                }
+            }
+        };
+        core.record_signer_protocol(device, protocol)?;
+        Ok(())
+    }
+
     pub fn features(&self) -> FirmwareFeatures {
         match self {
             SignerIdentity::Frostsnap(firmware) => firmware.features(),

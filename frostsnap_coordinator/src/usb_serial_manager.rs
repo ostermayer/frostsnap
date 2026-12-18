@@ -190,6 +190,49 @@ impl UsbSerialManager {
             .collect::<HashSet<_>>()
     }
 
+    /// Register protocol changes before the application processes device events.
+    pub fn poll_with_coordinator(
+        &mut self,
+        core: &mut frostsnap_core::coordinator::FrostCoordinator,
+    ) -> anyhow::Result<Vec<DeviceChange>> {
+        let changes = self.poll_ports();
+        for change in &changes {
+            if let DeviceChange::Connected { id, identity, .. } = change {
+                identity.record_protocol(core, *id)?;
+            }
+        }
+        Ok(changes)
+    }
+
+    // An open can already be queued when a device reannounces. On a mixed
+    // chain even broadcasts must carry only the intended protocol's ids.
+    fn filter_nonce_destinations(&self, message: &mut CoordinatorSendMessage) {
+        use frostsnap_core::message::{signing::CoordinatorSigning, CoordinatorToDeviceMessage};
+        let CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Signing(request)) =
+            &message.message_body
+        else {
+            return;
+        };
+        let generations = match request {
+            CoordinatorSigning::SyncNonceStreams(_) => true,
+            CoordinatorSigning::OpenNonceStreams(_) => false,
+            CoordinatorSigning::RequestSign(_) => return,
+        };
+        let mut allowed = BTreeSet::new();
+        for (id, port) in &self.device_ports {
+            if port.identity.features().nonce_generations == generations {
+                allowed.insert(*id);
+            }
+        }
+        match &mut message.target_destinations {
+            Destination::Particular(ids) => ids.retain(|id| allowed.contains(id)),
+            dest @ Destination::All if allowed.len() != self.device_ports.len() => {
+                *dest = Destination::Particular(allowed);
+            }
+            _ => {}
+        }
+    }
+
     pub fn poll_ports(&mut self) -> Vec<DeviceChange> {
         let span = span!(Level::DEBUG, "poll_ports");
         let _enter = span.enter();
@@ -391,6 +434,7 @@ impl UsbSerialManager {
         }
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
+            self.filter_nonce_destinations(&mut send);
             let mut ports_to_send_on = HashSet::new();
             // Upgrades and the genuine check are for Frostsnap firmware only.
             let frostsnap_only = matches!(
