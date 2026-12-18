@@ -10,7 +10,8 @@ use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
 use frostsnap_comms::signer_protocol::{
-    validate_signer_name, AnnouncementError, SignerAnnouncement,
+    validate_signer_name, AnnouncementError, SignerAnnouncement, SignerProtocolVersion,
+    SIGNER_PROTOCOL_V1,
 };
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
@@ -33,6 +34,7 @@ use tracing::{event, span, Level};
 /// Manages the communication between coordinator and USB serial device ports given Some `S` serial
 /// system API.
 pub struct UsbSerialManager {
+    signer_protocols: &'static [SignerProtocolVersion],
     serial_impl: Box<dyn Serial>,
     /// Ports that pass [`is_signer_port`]
     connected: HashSet<String>,
@@ -94,7 +96,13 @@ fn has_frostsnap_usb_id(desc: &PortDesc) -> bool {
 /// Why a signer's announcement is left unacked, if it is: it breaks the field rules, or it names a
 /// protocol version this app doesn't speak. An unsupported signer must never reach Ready or be sent
 /// requests it might misread.
-fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
+fn announcement_rejection(
+    announcement: &SignerAnnouncement,
+    supported: &[SignerProtocolVersion],
+) -> Option<String> {
+    if !supported.contains(&announcement.protocol) {
+        return Some(AnnouncementError::UnsupportedProtocol(announcement.protocol).to_string());
+    }
     announcement.validate().err().map(|e| e.to_string())
 }
 
@@ -120,6 +128,7 @@ impl UsbSerialManager {
         let (sender, receiver) = std::sync::mpsc::channel();
         Self {
             serial_impl,
+            signer_protocols: &[SIGNER_PROTOCOL_V1],
             connected: Default::default(),
             pending: Default::default(),
             awaiting_magic: Default::default(),
@@ -138,6 +147,12 @@ impl UsbSerialManager {
             ports_with_signers: Default::default(),
             frostsnap_id_ports: Default::default(),
         }
+    }
+
+    /// Only acknowledge versions the caller can serve. Defaults to v1.
+    pub fn with_signer_protocols(mut self, versions: &'static [SignerProtocolVersion]) -> Self {
+        self.signer_protocols = versions;
+        self
     }
 
     pub fn with_firmware_bin(mut self, firmware_bin: ValidatedFirmwareBin) -> Self {
@@ -774,7 +789,7 @@ impl UsbSerialManager {
                                 {
                                     record.insert(message.from, announcement.clone());
                                 }
-                                match announcement_rejection(&announcement) {
+                                match announcement_rejection(&announcement, self.signer_protocols) {
                                     None => self.handle_announce(
                                         port_name,
                                         message.from,

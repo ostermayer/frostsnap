@@ -2,7 +2,9 @@ pub mod fake_ports;
 
 use fake_ports::{FakeDevice, FakePorts};
 use frostsnap_comms::{
-    signer_protocol::{SignerAnnouncement, SIGNER_PROTOCOL_OPENFROST_GENERATIONS},
+    signer_protocol::{
+        SignerAnnouncement, SIGNER_PROTOCOL_OPENFROST_GENERATIONS, SUPPORTED_SIGNER_PROTOCOLS,
+    },
     CoordinatorSendBody, CoordinatorSendMessage, Destination, DeviceSendBody,
 };
 use frostsnap_coordinator::{
@@ -54,7 +56,11 @@ fn connection(id: DeviceId) -> (UsbSerialManager, FakePorts) {
         product: Some("FROST Signer".into()),
     };
     ports.plug(port, vec![device]);
-    (UsbSerialManager::new(Box::new(ports.clone())), ports)
+    (
+        UsbSerialManager::new(Box::new(ports.clone()))
+            .with_signer_protocols(SUPPORTED_SIGNER_PROTOCOLS),
+        ports,
+    )
 }
 
 fn is_open(body: &Option<CoordinatorSendBody>) -> bool {
@@ -173,4 +179,28 @@ fn check_target(message: CoordinatorSendMessage, legacy: DeviceId, modern: Devic
         panic!()
     };
     assert_eq!(ids, [expected].into());
+}
+
+#[test]
+fn app_accepts_v1_only() {
+    use frostsnap_comms::signer_protocol::SIGNER_PROTOCOL_V1;
+    let (manager, ports) = connection(DeviceId([7; 33]));
+    let mut manager = manager.with_signer_protocols(&[SIGNER_PROTOCOL_V1]);
+    for _ in 0..10 {
+        assert!(manager.poll_ports().is_empty());
+    }
+    assert!(!ports
+        .received("usb")
+        .iter()
+        .any(|b| matches!(b, Some(CoordinatorSendBody::AnnounceAck))));
+}
+
+#[test]
+fn app_bridge_keeps_its_device_set() {
+    fn mirror(
+        state: frostsnap_coordinator::nonce_replenish::NonceReplenishState,
+    ) -> std::collections::HashSet<DeviceId> {
+        state.devices
+    }
+    let _ = mirror;
 }

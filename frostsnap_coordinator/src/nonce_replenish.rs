@@ -42,7 +42,7 @@ impl NonceReplenishProtocol {
 
         Self {
             state: NonceReplenishState {
-                devices,
+                devices: devices.into_iter().collect(),
                 completed_streams: 0,
                 total_streams,
                 abort: false,
@@ -190,7 +190,7 @@ impl UiProtocol for NonceReplenishProtocol {
 
 #[derive(Clone, Debug)]
 pub struct NonceReplenishState {
-    pub devices: BTreeSet<DeviceId>,
+    pub devices: std::collections::HashSet<DeviceId>,
     pub completed_streams: u32,
     pub total_streams: u32,
     pub abort: bool,
