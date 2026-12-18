@@ -140,12 +140,8 @@ impl FrostCoordinator {
         from: DeviceId,
         session: SignSessionId,
         segment: Option<&NonceStreamSegment>,
-    ) -> Result<bool, GenerationError> {
+    ) -> Result<(), GenerationError> {
         let order = self.pending_order(from, session)?;
-        if order <= self.view(from)?.applied {
-            self.cancel_sign_session(session);
-            return Ok(false);
-        }
         let segment = segment.ok_or(GenerationError::InvalidWindow)?;
         let active = &self.active_signing_sessions[&session];
         let reserved = active
@@ -161,8 +157,10 @@ impl FrostCoordinator {
         }
         let view = self.view_mut(from)?;
         view.streams.insert(segment.stream_id, segment.clone());
-        view.applied = order;
-        Ok(true)
+        // A verified share settles its own stream even when a later reply
+        // has already advanced the cutoff for generation snapshots.
+        view.applied = view.applied.max(order);
+        Ok(())
     }
 }
 

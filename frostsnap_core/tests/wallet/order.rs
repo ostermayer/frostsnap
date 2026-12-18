@@ -36,7 +36,7 @@ fn no_entropy_means_no_signing_session() {
 }
 
 #[test]
-fn a_valid_but_superseded_signing_reply_does_not_count() {
+fn pending_shares_and_their_streams_settle_in_either_order() {
     let mut w = Wallet::new(1);
     let id = w.id();
     w.sync(1);
@@ -47,8 +47,9 @@ fn a_valid_but_superseded_signing_reply_does_not_count() {
     let first = w.answer(first);
     let second = w.answer(second);
     w.core.recv_device_message(id, second).unwrap();
-    assert!(w.core.recv_device_message(id, first).unwrap().is_empty());
-    assert!(w.core.get_sign_session(older).is_none());
+    w.core.recv_device_message(id, first).unwrap();
+    assert!(w.core.finished_signing_sessions().contains_key(&older));
+    assert!(w.core.nonces_available(id).values().all(|&n| n == 30));
     assert!(w.core.finished_signing_sessions().contains_key(&newer));
 }
 
@@ -107,5 +108,22 @@ fn a_generation_change_before_a_late_refusal_cannot_roll_the_cache_back() {
     let expected = snapshot.generation;
     w.hello(HelloSource::Live, snapshot);
     assert!(w.core.recv_device_message(id, delayed).is_err());
+    assert_eq!(w.core.generation(id), Some(expected));
+}
+
+#[test]
+fn a_file_hello_does_not_hide_the_first_sync() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let file = w.snapshot();
+    let ticket = w.core.sync_nonce_streams(id, 0).unwrap();
+    w.rotate();
+    let reply = w.snapshot();
+    let expected = reply.generation;
+    assert_eq!(w.hello(HelloSource::File, file), GenerationEffect::Applied);
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &ticket, reply).unwrap(),
+        GenerationEffect::Applied
+    );
     assert_eq!(w.core.generation(id), Some(expected));
 }

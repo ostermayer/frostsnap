@@ -135,6 +135,10 @@ impl FrostCoordinator {
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
+        if source == HelloSource::File {
+            view.validate(&reply, SyncNonceStreams::default())?;
+            return self.install_snapshot(from, view.applied, reply);
+        }
         let order = self.view_mut(from)?.issue()?;
         self.apply_generation(from, order, SyncNonceStreams::default(), reply)
     }

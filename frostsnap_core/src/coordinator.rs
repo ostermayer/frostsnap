@@ -973,12 +973,9 @@ impl FrostCoordinator {
                 }
 
                 let legacy = self.signer_protocol(from) == generations::SignerProtocol::V1;
-                if !legacy
-                    && !self
-                        .accept_replenishment(from, session_id, replenish_nonces.as_ref())
-                        .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?
-                {
-                    return Ok(vec![]);
+                if !legacy {
+                    self.accept_replenishment(from, session_id, replenish_nonces.as_ref())
+                        .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
                 }
                 outgoing.push(CoordinatorSend::ToUser(CoordinatorToUserMessage::Signing(
                     CoordinatorToUserSigningMessage::GotShare { session_id, from },
