@@ -255,3 +255,6 @@ mod exchanges;
 
 #[path = "wallet/wide.rs"]
 mod wide;
+
+#[path = "wallet/legacy.rs"]
+mod legacy;

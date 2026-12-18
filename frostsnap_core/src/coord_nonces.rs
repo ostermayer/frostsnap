@@ -125,8 +125,19 @@ impl NonceCache {
         stream_id: NonceStreamId,
         up_to_but_not_including: u32,
     ) -> bool {
+        let legacy = !self.generations.devices.contains_key(&device_id);
         if let Some(device_streams) = self.streams_mut(device_id) {
             if let Some(local_segment) = device_streams.get_mut(&stream_id) {
+                // A late v1 reply may have replaced the reserved window
+                // with an earlier one. Advance to the original endpoint
+                // even when the cached prefix no longer reaches it.
+                if legacy && up_to_but_not_including > local_segment.index {
+                    let used = (up_to_but_not_including - local_segment.index) as usize;
+                    let cached = used.min(local_segment.nonces.len());
+                    local_segment.nonces.drain(..cached);
+                    local_segment.index = up_to_but_not_including;
+                    return true;
+                }
                 return local_segment.delete_up_to(up_to_but_not_including);
             }
         }
