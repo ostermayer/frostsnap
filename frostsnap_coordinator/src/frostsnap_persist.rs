@@ -11,7 +11,7 @@ use frostsnap_core::{
     coordinator::{self, restoration::RestorationMutation},
     DeviceId,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, VecDeque};
 use tracing::{event, Level};
 
@@ -29,6 +29,11 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
                tied_to_key TEXT,
                tied_to_restoration TEXT,
                version INTEGER NOT NULL
+             )",
+            // The v1 mutation enum and its session encoding remain frozen.
+            "CREATE TABLE fs_generation_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                state BLOB NOT NULL
              )",
         ];
 
@@ -65,6 +70,18 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
             let _ = coordinator.apply_mutation(mutation);
         }
 
+        let saved: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT state FROM fs_generation_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(bytes) = saved {
+            let (state, used) = bincode::decode_from_slice(&bytes, bincode::config::standard())?;
+            anyhow::ensure!(used == bytes.len(), "trailing generation state");
+            coordinator.restore_generation_state(state);
+        }
         Ok(coordinator)
     }
 
@@ -73,6 +90,10 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
         conn: &mut rusqlite::Connection,
         update: Self::Update,
     ) -> anyhow::Result<()> {
+        // A crash must never leave the request counter behind a sent request
+        // or restore a session whose generation was retired.
+        let savepoint = conn.savepoint()?;
+        let conn = &savepoint;
         for coordinator::StagedMutation {
             mutation,
             tied_to_key,
@@ -103,6 +124,14 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
                 }
             }
         }
+        if let Some(state) = self.generation_state() {
+            let bytes = bincode::encode_to_vec(state, bincode::config::standard())?;
+            conn.execute(
+                "INSERT OR REPLACE INTO fs_generation_state (id, state) VALUES (1, ?1)",
+                [bytes],
+            )?;
+        }
+        savepoint.commit()?;
         Ok(())
     }
 }
@@ -110,7 +139,8 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
 impl TakeStaged<VecDeque<coordinator::StagedMutation>> for FrostCoordinator {
     fn take_staged_update(&mut self) -> Option<VecDeque<coordinator::StagedMutation>> {
         let mutations = self.take_staged_mutations();
-        if mutations.is_empty() {
+        // Hello and sync may update only the generation snapshot.
+        if mutations.is_empty() && self.generation_state().is_none() {
             None
         } else {
             Some(mutations)
