@@ -100,17 +100,12 @@ impl FrostCoordinator {
         })
     }
 
-    fn pending_order(
-        &self,
-        device: DeviceId,
-        session: SignSessionId,
-    ) -> Result<u64, GenerationError> {
+    fn sent_order(&self, device: DeviceId, session: SignSessionId) -> Result<u64, GenerationError> {
         let view = self.view(device)?;
         let invalid = GenerationError::InvalidReply;
         let reservation = view.reservations.get(&session).ok_or(invalid)?;
-        let active = self.active_signing_sessions.get(&session).ok_or(invalid)?;
         if Some(reservation.generation) != view.current()
-            || active.received_from().any(|id| id == device)
+            || !self.active_signing_sessions.contains_key(&session)
         {
             return Err(invalid);
         }
@@ -123,7 +118,7 @@ impl FrostCoordinator {
         reply: GenerationNonces,
     ) -> Result<GenerationEffect, GenerationError> {
         let session = reply.refused.ok_or(GenerationError::InvalidReply)?;
-        let order = self.pending_order(from, session)?;
+        let order = self.sent_order(from, session)?;
         let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
         if effect == GenerationEffect::Ignored {
             self.abandon_generation_session(session);
@@ -138,9 +133,12 @@ impl FrostCoordinator {
         session: SignSessionId,
         segment: Option<&NonceStreamSegment>,
     ) -> Result<(), GenerationError> {
-        let order = self.pending_order(from, session)?;
+        let order = self.sent_order(from, session)?;
         let segment = segment.ok_or(GenerationError::InvalidWindow)?;
         let active = &self.active_signing_sessions[&session];
+        if active.received_from().any(|id| id == from) {
+            return Err(GenerationError::InvalidReply);
+        }
         let reserved = active
             .init
             .nonces

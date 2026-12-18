@@ -243,3 +243,6 @@ fn check_abandoned(core: &mut FrostCoordinator, expected: [frostsnap_core::SignS
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(sessions, expected.into());
 }
+
+#[path = "wallet/exchanges.rs"]
+mod exchanges;
