@@ -9,6 +9,9 @@ pub enum CoordinatorToUserMessage {
     },
     Signing(CoordinatorToUserSigningMessage),
     Restoration(super::restoration::ToUserRestoration),
+    SigningAbandoned {
+        session_id: SignSessionId,
+    },
     NonceSyncFinished {
         ticket: generations::NonceSync,
         effect: generations::GenerationEffect,

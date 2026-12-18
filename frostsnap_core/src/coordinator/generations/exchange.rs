@@ -66,25 +66,25 @@ impl FrostCoordinator {
         from: DeviceId,
         reply: GenerationNonces,
     ) -> Result<Vec<CoordinatorSend>, GenerationError> {
-        if reply.refused.is_some() {
+        let event = if reply.refused.is_some() {
             let effect = self.recv_generation_refusal(from, reply)?;
-            if effect == GenerationEffect::Ignored {
-                return Ok(vec![]);
-            }
-            return Ok(vec![CoordinatorSend::ToUser(
-                CoordinatorToUserMessage::ReplenishedNonces { device_id: from },
-            )]);
-        }
-        let ticket = self
-            .sync_exchanges
-            .get(&from)
-            .and_then(Option::as_ref)
-            .ok_or(GenerationError::InvalidReply)?
-            .ticket;
-        let effect = self.recv_nonce_sync(from, &ticket, reply)?;
-        Ok(vec![CoordinatorSend::ToUser(
-            CoordinatorToUserMessage::NonceSyncFinished { ticket, effect },
-        )])
+            (effect != GenerationEffect::Ignored)
+                .then_some(CoordinatorToUserMessage::ReplenishedNonces { device_id: from })
+        } else {
+            let ticket = self
+                .sync_exchanges
+                .get(&from)
+                .and_then(Option::as_ref)
+                .ok_or(GenerationError::InvalidReply)?
+                .ticket;
+            let effect = self.recv_nonce_sync(from, &ticket, reply)?;
+            Some(CoordinatorToUserMessage::NonceSyncFinished { ticket, effect })
+        };
+        Ok(self
+            .take_abandonments()
+            .chain(event)
+            .map(CoordinatorSend::ToUser)
+            .collect())
     }
 
     /// An offline import supplies its saved wallet ticket even after restart.

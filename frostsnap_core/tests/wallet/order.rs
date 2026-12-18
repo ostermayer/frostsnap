@@ -141,3 +141,21 @@ fn a_signer_can_only_have_one_sync_in_flight() {
     w.core.recv_nonce_sync(id, &first, snapshot).unwrap();
     assert!(w.core.sync_nonce_streams(id, 0).is_ok());
 }
+
+#[test]
+fn stale_refusal_still_reports_the_abandoned_session() {
+    use frostsnap_core::coordinator::{CoordinatorSend, CoordinatorToUserMessage};
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    w.sync(1);
+    let session = w.start(1);
+    w.request(session);
+    let mut refusal = w.snapshot();
+    refusal.refused = Some(session);
+    let current = w.snapshot();
+    w.hello(HelloSource::Live, current);
+    let msg = DeviceSigning::GenerationNonces(refusal);
+    let events = w.core.recv_device_message(id, msg.into()).unwrap();
+    assert!(matches!(events.as_slice(), [CoordinatorSend::ToUser(
+        CoordinatorToUserMessage::SigningAbandoned { session_id })] if *session_id == session));
+}

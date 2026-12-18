@@ -50,6 +50,7 @@ pub struct FrostCoordinator {
     pending_keygens: HashMap<KeygenId, KeyGenState>,
     nonce_cache: NonceCache,
     generation_warnings: Vec<DeviceId>,
+    abandonments: Vec<SignSessionId>,
     // Absent after restart, None after draining a live exchange.
     sync_exchanges: BTreeMap<DeviceId, Option<generations::SyncHandle>>,
     mutations: VecDeque<StagedMutation>,
@@ -1569,6 +1570,7 @@ impl FrostCoordinator {
     pub fn clear_tmp_data(&mut self) {
         self.pending_keygens.clear();
         self.generation_warnings.clear();
+        self.abandonments.clear();
         self.restoration.clear_tmp_data();
     }
 

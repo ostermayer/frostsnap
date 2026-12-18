@@ -59,6 +59,13 @@ impl SigningDispatcher {
         }
     }
 
+    fn abort(&mut self, reason: &str) {
+        self.aborted = Some(reason.into());
+        self.connected_but_need_request.clear();
+        self.outbox_to_devices.clear();
+        self.emit_state();
+    }
+
     pub fn set_signature_received(&mut self, from: DeviceId) {
         self.got_signatures.insert(from);
     }
@@ -100,32 +107,34 @@ impl SigningDispatcher {
 
 impl UiProtocol for SigningDispatcher {
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
-        if let CoordinatorToUserMessage::Signing(message) = message {
-            match message {
-                CoordinatorToUserSigningMessage::GotShare { from, session_id } => {
-                    if session_id != self.session_id {
-                        return false;
-                    }
-                    if self.got_signatures.insert(from) {
-                        self.emit_state()
-                    }
-                }
-                CoordinatorToUserSigningMessage::Signed {
-                    signatures,
-                    session_id,
-                } => {
-                    if session_id != self.session_id {
-                        return false;
-                    }
-                    self.finished_signatures = Some(signatures);
-                    event!(Level::INFO, "received signatures from all devices");
+        if self.aborted.is_some() {
+            return false;
+        }
+        use CoordinatorToUserSigningMessage::{GotShare, Signed};
+        match message {
+            CoordinatorToUserMessage::SigningAbandoned { session_id }
+                if session_id == self.session_id =>
+            {
+                self.abort("Signer declined. Start a new signing round.");
+            }
+            CoordinatorToUserMessage::Signing(GotShare { from, session_id })
+                if session_id == self.session_id =>
+            {
+                if self.got_signatures.insert(from) {
                     self.emit_state();
                 }
             }
-            true
-        } else {
-            false
+            CoordinatorToUserMessage::Signing(Signed {
+                signatures,
+                session_id,
+            }) if session_id == self.session_id => {
+                self.finished_signatures = Some(signatures);
+                event!(Level::INFO, "received signatures from all devices");
+                self.emit_state();
+            }
+            _ => return false,
         }
+        true
     }
 
     fn disconnected(&mut self, device_id: DeviceId) {
@@ -134,7 +143,8 @@ impl UiProtocol for SigningDispatcher {
     }
 
     fn connected(&mut self, device_id: DeviceId, state: DeviceMode) {
-        if !self.got_signatures.contains(&device_id)
+        if self.aborted.is_none()
+            && !self.got_signatures.contains(&device_id)
             && self.targets.contains(&device_id)
             && state == DeviceMode::Ready
         {
@@ -160,8 +170,7 @@ impl UiProtocol for SigningDispatcher {
     }
 
     fn cancel(&mut self) {
-        self.aborted = Some("Signing canceled".into());
-        self.emit_state()
+        self.abort("Signing canceled");
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

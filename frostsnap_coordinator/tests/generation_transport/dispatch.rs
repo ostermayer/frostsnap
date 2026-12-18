@@ -60,3 +60,52 @@ fn invalid_request_is_fallible() {
     let id = SignSessionId([0; SignSessionId::LEN]);
     assert!(p.core.request_device_sign(id, p.id, KEY).is_err());
 }
+
+fn refusal(p: &mut Pair, session: SignSessionId) -> Vec<CoordinatorSend> {
+    let request = p.core.request_device_sign(session, p.id, KEY).unwrap();
+    p.signer.open_generation(&mut p.rng).unwrap();
+    let CoordinatorSend::ToDevice { message, .. } = request.into() else {
+        panic!()
+    };
+    p.signer
+        .recv_coordinator_message(message, &mut p.rng)
+        .unwrap();
+    let mut jobs = p.signer.take_generation_jobs().unwrap();
+    let reply = (0..200)
+        .find_map(|_| p.signer.poll_generation(&mut jobs, &mut TestPrf).unwrap())
+        .unwrap();
+    assert_eq!(reply.refused, Some(session));
+    p.core
+        .recv_device_message(p.id, DeviceSigning::GenerationNonces(reply).into())
+        .unwrap()
+}
+
+#[test]
+fn refusal_stops_the_dispatcher_and_reconnect_cannot_restart_it() {
+    let (mut p, mut dispatcher) = signing();
+    dispatcher.connected(p.id, DeviceMode::Ready);
+    dispatcher
+        .outbox_to_devices
+        .push(CoordinatorSendMessage::to(
+            p.id,
+            CoordinatorSendBody::AnnounceAck,
+        ));
+    for event in refusal(&mut p, dispatcher.session_id) {
+        let CoordinatorSend::ToUser(event) = event else {
+            panic!()
+        };
+        dispatcher.process_to_user_message(event);
+    }
+    assert!(matches!(
+        dispatcher.is_complete(),
+        Some(frostsnap_coordinator::Completion::Abort { .. })
+    ));
+    assert!(dispatcher
+        .aborted
+        .as_ref()
+        .unwrap()
+        .contains("new signing round"));
+    assert!(dispatcher.poll().is_empty());
+    dispatcher.connected(p.id, DeviceMode::Ready);
+    assert!(dispatcher.connected_but_need_request.is_empty());
+}

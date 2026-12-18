@@ -129,7 +129,7 @@ impl FrostCoordinator {
         let order = self.pending_order(from, session)?;
         let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
         if effect == GenerationEffect::Ignored {
-            self.cancel_sign_session(session);
+            self.abandon_generation_session(session);
         }
         Ok(effect)
     }

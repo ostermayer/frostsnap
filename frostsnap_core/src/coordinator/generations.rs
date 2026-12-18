@@ -204,6 +204,21 @@ impl FrostCoordinator {
             .ok_or(GenerationError::WrongProtocol)
     }
 
+    fn abandon_generation_session(&mut self, session: SignSessionId) {
+        if self.active_signing_sessions.contains_key(&session) {
+            self.cancel_sign_session(session);
+            self.abandonments.push(session);
+        }
+    }
+
+    /// Forward these events after explicit hello, sync or refusal handling.
+    /// The generic receive path already returns them with its other events.
+    pub fn take_abandonments(&mut self) -> impl Iterator<Item = CoordinatorToUserMessage> + '_ {
+        self.abandonments
+            .drain(..)
+            .map(|session_id| CoordinatorToUserMessage::SigningAbandoned { session_id })
+    }
+
     fn abandon_device_sessions(&mut self, id: DeviceId) {
         let sessions: Vec<_> = self
             .active_signing_sessions
@@ -212,7 +227,7 @@ impl FrostCoordinator {
             .map(|(&session, _)| session)
             .collect();
         for session in sessions {
-            self.cancel_sign_session(session);
+            self.abandon_generation_session(session);
         }
     }
 

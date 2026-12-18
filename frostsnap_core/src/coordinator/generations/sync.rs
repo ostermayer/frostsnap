@@ -163,7 +163,7 @@ impl FrostCoordinator {
             self.cancel_displaced_reservations(from, &reply);
         }
         if let Some(session) = reply.refused {
-            self.cancel_sign_session(session);
+            self.abandon_generation_session(session);
         }
         self.install_snapshot(from, order, reply)
     }
@@ -217,7 +217,7 @@ impl FrostCoordinator {
             })
             .collect();
         for session in displaced {
-            self.cancel_sign_session(session);
+            self.abandon_generation_session(session);
         }
     }
 }

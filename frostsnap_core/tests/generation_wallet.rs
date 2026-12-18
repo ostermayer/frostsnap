@@ -179,6 +179,7 @@ fn generation_change_retires_sent_and_unsent_sessions() {
     w.hello(HelloSource::Live, hello);
     assert!(w.core.get_sign_session(sent).is_none());
     assert!(w.core.get_sign_session(unsent).is_none());
+    check_abandoned(&mut w.core, [sent, unsent]);
     assert!(w.core.recv_device_message(id, late).is_err());
     let fresh = w.core.nonces_available(id);
     assert_eq!(fresh.len(), 4);
@@ -214,4 +215,20 @@ fn warnings_reach_the_wallet_through_hello_sync_and_refusal() {
         [(id, TWO_COPIES_WARNING); 4]
     );
     assert!(w.core.take_generation_warnings().next().is_none());
+}
+
+fn check_abandoned(core: &mut FrostCoordinator, expected: [frostsnap_core::SignSessionId; 2]) {
+    let sessions = core
+        .take_abandonments()
+        .map(|event| {
+            let frostsnap_core::coordinator::CoordinatorToUserMessage::SigningAbandoned {
+                session_id,
+            } = event
+            else {
+                panic!()
+            };
+            session_id
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(sessions, expected.into());
 }
