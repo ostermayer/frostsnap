@@ -127,3 +127,17 @@ fn a_file_hello_does_not_hide_the_first_sync() {
     );
     assert_eq!(w.core.generation(id), Some(expected));
 }
+
+#[test]
+fn a_signer_can_only_have_one_sync_in_flight() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let first = w.core.sync_nonce_streams(id, 0).unwrap();
+    assert_eq!(
+        w.core.sync_nonce_streams(id, 0),
+        Err(GenerationError::Pending)
+    );
+    let snapshot = w.snapshot();
+    w.core.recv_nonce_sync(id, &first, snapshot).unwrap();
+    assert!(w.core.sync_nonce_streams(id, 0).is_ok());
+}

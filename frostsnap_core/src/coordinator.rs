@@ -50,6 +50,8 @@ pub struct FrostCoordinator {
     pending_keygens: HashMap<KeygenId, KeyGenState>,
     nonce_cache: NonceCache,
     generation_warnings: Vec<DeviceId>,
+    // Absent after restart, None after draining a live exchange.
+    sync_exchanges: BTreeMap<DeviceId, Option<generations::SyncHandle>>,
     mutations: VecDeque<StagedMutation>,
     active_signing_sessions: BTreeMap<SignSessionId, ActiveSignSession>,
     active_sign_session_order: Vec<SignSessionId>,

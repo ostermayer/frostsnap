@@ -3,9 +3,9 @@ use super::*;
 /// Keep this ticket in the wallet's exchange record. Only the request goes on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, bincode::Encode, bincode::Decode)]
 pub struct NonceSync {
-    device: DeviceId,
-    order: u64,
-    request: SyncNonceStreams,
+    pub(super) device: DeviceId,
+    pub(super) order: u64,
+    pub(super) request: SyncNonceStreams,
 }
 
 impl NonceSync {
@@ -94,32 +94,31 @@ impl FrostCoordinator {
         device: DeviceId,
         count: usize,
     ) -> Result<NonceSync, GenerationError> {
-        let view = self.view(device)?;
-        if !self.pending_streams(device).is_empty() {
-            return Err(GenerationError::Pending);
-        }
-        let request = SyncNonceStreams {
-            generation: view.current(),
-            wide: view.wide_window(count, &self.all_used_nonce_streams())?,
-        };
-        let order = self.view_mut(device)?.issue()?;
-        Ok(NonceSync {
-            device,
-            request,
-            order,
-        })
+        Ok(self.dispatch_nonce_sync(device, count)?.ticket())
     }
 
-    pub fn recv_nonce_sync(
-        &mut self,
-        from: DeviceId,
-        ticket: &NonceSync,
-        reply: GenerationNonces,
-    ) -> Result<GenerationEffect, GenerationError> {
-        if ticket.device != from || reply.refused.is_some() {
-            return Err(GenerationError::InvalidReply);
+    /// Preflight every signer in a batch before issuing any ticket.
+    pub fn check_nonce_sync(
+        &self,
+        device: DeviceId,
+        count: usize,
+    ) -> Result<SyncNonceStreams, GenerationError> {
+        let view = self.view(device)?;
+        if self
+            .sync_exchanges
+            .get(&device)
+            .is_some_and(Option::is_some)
+            || !self.pending_streams(device).is_empty()
+        {
+            return Err(GenerationError::Pending);
         }
-        self.apply_generation(from, ticket.order, ticket.request, reply)
+        if view.issued == u64::MAX {
+            return Err(GenerationError::Exhausted);
+        }
+        Ok(SyncNonceStreams {
+            generation: view.current(),
+            wide: view.wide_window(count, &self.all_used_nonce_streams())?,
+        })
     }
 
     pub fn recv_generation_hello(

@@ -44,8 +44,17 @@ fn only_a_countable_reply_can_replace_a_generation() {
     let first = w.core.sync_nonce_streams(id, 1).unwrap();
     let old = w.snapshot();
     w.rotate();
-    let second = w.core.sync_nonce_streams(id, 1).unwrap();
+    assert_eq!(
+        w.core.sync_nonce_streams(id, 1),
+        Err(GenerationError::Pending)
+    );
     let new = w.snapshot();
+    w.hello(HelloSource::Live, new.clone());
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &first, old.clone()).unwrap(),
+        GenerationEffect::Ignored
+    );
+    let second = w.core.sync_nonce_streams(id, 1).unwrap();
     assert_eq!(
         w.core.recv_nonce_sync(id, &second, new.clone()).unwrap(),
         GenerationEffect::Applied
@@ -115,7 +124,7 @@ fn incomplete_or_unrequested_windows_never_advance_the_reply_order() {
     let mut w = Wallet::new(1);
     let id = w.id();
     let first = w.core.sync_nonce_streams(id, 1).unwrap();
-    let next = w.core.sync_nonce_streams(id, 1).unwrap();
+    let next = first;
     let good = w.snapshot();
     let mut bad = good.clone();
     bad.segments.pop();

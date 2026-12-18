@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct NonceReplenishProtocol {
     state: NonceReplenishState,
     pending_messages: BTreeMap<DeviceId, VecDeque<OpenNonceStreams>>,
-    syncs: BTreeMap<DeviceId, NonceSync>,
+    syncs: BTreeMap<DeviceId, SyncHandle>,
     awaiting_response: BTreeSet<DeviceId>,
     completed_streams: u32,
     sink: Box<dyn Sink<NonceReplenishState>>,
@@ -73,7 +73,7 @@ impl NonceReplenishProtocol {
             if core.signer_protocol(id) == SignerProtocol::OpenFrostGenerations {
                 protocol
                     .syncs
-                    .insert(id, core.sync_nonce_streams(id, inputs)?);
+                    .insert(id, core.dispatch_nonce_sync(id, inputs)?);
                 protocol.state.total_streams += GENERATION_SLOTS as u32;
             }
         }
@@ -87,13 +87,18 @@ impl NonceReplenishProtocol {
         from: DeviceId,
         reply: GenerationNonces,
     ) -> Result<GenerationEffect, GenerationError> {
-        if self.state.abort || !self.awaiting_response.contains(&from) {
+        if !self.awaiting_response.contains(&from) {
             return Err(GenerationError::InvalidReply);
         }
         let ticket = self.syncs.get(&from).ok_or(GenerationError::InvalidReply)?;
-        let effect = core.recv_nonce_sync(from, ticket, reply)?;
+        let effect = core.recv_nonce_sync(from, &ticket.ticket(), reply)?;
         self.syncs.remove(&from);
-        self.complete_streams(from, GENERATION_SLOTS as u32);
+        if effect == GenerationEffect::Ignored {
+            self.awaiting_response.remove(&from);
+            self.cancel();
+        } else {
+            self.complete_streams(from, GENERATION_SLOTS as u32);
+        }
         Ok(effect)
     }
 
@@ -109,7 +114,7 @@ impl NonceReplenishProtocol {
         let mut messages = Vec::new();
         for (&id, ticket) in &self.syncs {
             if self.awaiting_response.insert(id) {
-                let request = CoordinatorSigning::SyncNonceStreams(ticket.request());
+                let request = CoordinatorSigning::SyncNonceStreams(ticket.ticket().request());
                 let body = CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Signing(request));
                 messages.push(CoordinatorSendMessage::to(id, body));
             }
@@ -124,6 +129,9 @@ impl NonceReplenishProtocol {
 
 impl UiProtocol for NonceReplenishProtocol {
     fn cancel(&mut self) {
+        for handle in self.syncs.values() {
+            handle.cancel();
+        }
         self.state.abort = true;
         self.emit_state();
     }
@@ -142,8 +150,7 @@ impl UiProtocol for NonceReplenishProtocol {
 
     fn disconnected(&mut self, id: DeviceId) {
         if self.state.devices.contains(&id) {
-            self.state.abort = true;
-            self.emit_state();
+            self.cancel();
         }
     }
 

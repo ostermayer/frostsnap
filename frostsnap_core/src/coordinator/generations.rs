@@ -9,6 +9,8 @@ use crate::device_nonces::{GENERATION_SLOTS, MAX_GENERATION_ITEMS};
 use crate::message::signing::{GenerationNonces, SyncNonceStreams, WideWindow};
 use crate::nonce_stream::{GenerationId, NonceStreamSegment};
 
+mod exchange;
+pub use exchange::SyncHandle;
 mod signing;
 mod sync;
 pub(crate) use signing::usable_count;
