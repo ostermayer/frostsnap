@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use tracing::{event, Level};
 
 mod coordinator_to_user;
+pub mod generations;
 pub mod keys;
 pub mod restoration;
 pub mod signing;
@@ -48,6 +49,7 @@ pub struct FrostCoordinator {
     key_order: Vec<KeyId>,
     pending_keygens: HashMap<KeygenId, KeyGenState>,
     nonce_cache: NonceCache,
+    generation_warnings: Vec<DeviceId>,
     mutations: VecDeque<StagedMutation>,
     active_signing_sessions: BTreeMap<SignSessionId, ActiveSignSession>,
     active_sign_session_order: Vec<SignSessionId>,
@@ -313,6 +315,14 @@ impl FrostCoordinator {
                 self.keys.remove(&key_id)?;
                 self.key_order.retain(|&entry| entry != key_id);
                 self.restoration.clear_up_key_deletion(key_id);
+                for session in self
+                    .active_signing_sessions
+                    .iter()
+                    .filter_map(|(id, s)| (s.key_id == key_id).then_some(*id))
+                    .collect::<Vec<_>>()
+                {
+                    self.forget_reservations(session);
+                }
                 self.active_signing_sessions
                     .retain(|_, session| session.key_id != key_id);
                 let active_signing_sessions = &self.active_signing_sessions;
@@ -379,6 +389,7 @@ impl FrostCoordinator {
                     .enumerate()
                     .find(|(_, ssid)| **ssid == session_id)?;
                 self.active_sign_session_order.remove(index);
+                self.forget_reservations(session_id);
                 let session_state = self
                     .active_signing_sessions
                     .remove(&session_id)
@@ -622,15 +633,31 @@ impl FrostCoordinator {
         let message_kind = message.kind();
         match message {
             DeviceToCoordinatorMessage::Signing(
-                crate::message::signing::DeviceSigning::GenerationNonces(_),
-            ) => Err(Error::coordinator_invalid_message(
-                message_kind,
-                "this coordinator cannot accept signer generations",
-            )),
+                crate::message::signing::DeviceSigning::GenerationNonces(reply),
+            ) => {
+                let effect = self
+                    .recv_generation_refusal(from, reply)
+                    .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
+                if effect == generations::GenerationEffect::Ignored {
+                    return Ok(vec![]);
+                }
+                if effect == generations::GenerationEffect::TwoCopies {
+                    self.generation_warnings.push(from);
+                }
+                Ok(vec![CoordinatorSend::ToUser(
+                    CoordinatorToUserMessage::ReplenishedNonces { device_id: from },
+                )])
+            }
             DeviceToCoordinatorMessage::Signing(
                 crate::message::signing::DeviceSigning::NonceResponse { segments },
             ) => {
                 let mut outgoing = vec![];
+                if self.signer_protocol(from) != generations::SignerProtocol::V1 {
+                    return Err(Error::coordinator_invalid_message(
+                        message_kind,
+                        "expected generation nonces",
+                    ));
+                }
                 for new_segment in segments {
                     self.nonce_cache
                         .check_can_extend(from, &new_segment)
@@ -950,6 +977,14 @@ impl FrostCoordinator {
                     }
                 }
 
+                let legacy = self.signer_protocol(from) == generations::SignerProtocol::V1;
+                if !legacy
+                    && !self
+                        .accept_replenishment(from, session_id, replenish_nonces.as_ref())
+                        .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?
+                {
+                    return Ok(vec![]);
+                }
                 outgoing.push(CoordinatorSend::ToUser(CoordinatorToUserMessage::Signing(
                     CoordinatorToUserSigningMessage::GotShare { session_id, from },
                 )));
@@ -962,7 +997,7 @@ impl FrostCoordinator {
                     },
                 ));
 
-                if let Some(replenish_nonces) = replenish_nonces {
+                if let Some(replenish_nonces) = replenish_nonces.as_ref().filter(|_| legacy) {
                     self.mutate(Mutation::Signing(SigningMutation::NewNonces {
                         device_id: from,
                         nonce_segment: replenish_nonces.clone(),
@@ -1140,6 +1175,7 @@ impl FrostCoordinator {
             .check(complete_key.master_appkey, key_data.purpose)
             .map_err(StartSignError::SignTask)?;
 
+        let uses_generations = self.check_generation_task(signing_devices, &checked_sign_task)?;
         let sign_items = checked_sign_task.sign_items();
         let n_signatures = sign_items.len();
 
@@ -1166,6 +1202,13 @@ impl FrostCoordinator {
             .collect::<BTreeMap<_, _>>();
 
         let frost = frost::new_without_nonce_generation::<Sha256>();
+        let mut random = uses_generations
+            .then(|| generations::signing_rng(rng))
+            .transpose()?;
+        let mut source: &mut dyn rand_core::RngCore = match &mut random {
+            Some(random) => random,
+            None => rng,
+        };
         let sessions = sign_items
             .iter()
             .enumerate()
@@ -1180,7 +1223,7 @@ impl FrostCoordinator {
                     app_shared_key.clone(),
                     sign_item.clone(),
                     indexed_nonces,
-                    rng,
+                    &mut source,
                 )
             })
             .collect::<Vec<_>>();
@@ -1194,6 +1237,9 @@ impl FrostCoordinator {
                 .collect(),
             access_structure_id,
         };
+        if uses_generations {
+            generations::check_aggregates(&group_request)?;
+        }
         let session_id = group_request.session_id();
 
         let device_requests = nonces_by_device
@@ -1217,6 +1263,7 @@ impl FrostCoordinator {
             local_session,
         )));
 
+        self.reserve_generations(session_id, signing_devices);
         Ok(session_id)
     }
 
@@ -1226,54 +1273,8 @@ impl FrostCoordinator {
         device_id: DeviceId,
         encryption_key: SymmetricKey,
     ) -> RequestDeviceSign {
-        let active_sign_session = self
-            .active_signing_sessions
-            .get(&session_id)
-            .expect("signing session doesn't exist");
-
-        let nonces_for_device = *active_sign_session
-            .init
-            .nonces
-            .get(&device_id)
-            .expect("device must be part of the signing session");
-
-        let key_id = active_sign_session.key_id;
-        let consume_nonces = active_sign_session
-            .consume_nonces(device_id)
-            .expect("device must be part of the signing session");
-
-        let complete_key = &self.keys.get(&key_id).expect("key exists").complete_key;
-
-        let group_sign_req = active_sign_session.init.group_request.clone();
-        let (rootkey, coord_share_decryption_contrib) = complete_key
-            .coord_share_decryption_contrib(
-                group_sign_req.access_structure_id,
-                device_id,
-                encryption_key,
-            )
-            .expect("must be able to decrypt rootkey");
-
-        // `ConsumeNonces` goes first, or `SentSignReq` would consume the nonces itself and leave it
-        // a no-op that never gets staged.
-        self.mutate(Mutation::Signing(consume_nonces));
-        self.mutate(Mutation::Signing(SigningMutation::SentSignReq {
-            device_id,
-            session_id,
-        }));
-
-        let request_sign = RequestSign {
-            group_sign_req,
-            device_sign_req: DeviceSignReq {
-                nonces: nonces_for_device,
-                rootkey,
-                coord_share_decryption_contrib,
-            },
-        };
-
-        RequestDeviceSign {
-            device_id,
-            request_sign,
-        }
+        self.try_request_device_sign(session_id, device_id, encryption_key)
+            .expect("valid session, participating device and encryption key")
     }
 
     pub fn maybe_request_nonce_replenishment(
@@ -1284,6 +1285,9 @@ impl FrostCoordinator {
     ) -> NonceReplenishRequest {
         let replenish_requests = devices
             .iter()
+            .filter(|device_id| {
+                self.signer_protocol(**device_id) == generations::SignerProtocol::V1
+            })
             .map(|device_id| {
                 (
                     *device_id,
@@ -1578,6 +1582,7 @@ impl FrostCoordinator {
 
     pub fn clear_tmp_data(&mut self) {
         self.pending_keygens.clear();
+        self.generation_warnings.clear();
         self.restoration.clear_tmp_data();
     }
 
@@ -1878,6 +1883,7 @@ impl CoordAccessStructure {
 
 #[derive(Debug, Clone)]
 pub enum StartSignError {
+    Generation(generations::GenerationError),
     UnknownKey { key_id: KeyId },
     DeviceNotPartOfKey { device_id: DeviceId },
     NotEnoughDevicesSelected { selected: usize, threshold: u16 },
@@ -1891,6 +1897,7 @@ pub enum StartSignError {
 impl fmt::Display for StartSignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartSignError::Generation(error) => error.fmt(f),
             StartSignError::NotEnoughDevicesSelected {
                 selected,
                 threshold,

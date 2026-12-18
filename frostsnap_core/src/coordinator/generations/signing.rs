@@ -1,0 +1,218 @@
+use super::*;
+use crate::device_nonces::MAX_NONCE_SKIP;
+use rand_core::SeedableRng;
+use zeroize::Zeroizing;
+
+impl FrostCoordinator {
+    /// Check a coin selection before building a transaction or reserving change.
+    pub fn check_signing_inputs(
+        &self,
+        devices: &BTreeSet<DeviceId>,
+        count: usize,
+    ) -> Result<(), GenerationError> {
+        if devices.iter().any(|id| self.view(*id).is_ok()) {
+            if count == 0 {
+                return Err(GenerationError::InvalidWindow);
+            }
+            if count > MAX_GENERATION_ITEMS as usize {
+                return Err(GenerationError::TooManyInputs);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::coordinator) fn check_generation_task(
+        &self,
+        devices: &BTreeSet<DeviceId>,
+        task: &crate::CheckedSignTask,
+    ) -> Result<bool, StartSignError> {
+        let enabled = devices.iter().any(|id| self.view(*id).is_ok());
+        if enabled {
+            if let crate::SignTask::BitcoinTransaction {
+                tx_template: tx, ..
+            } = &task.inner
+            {
+                self.check_signing_inputs(devices, tx.iter_our_inputs().count())
+                    .map_err(StartSignError::Generation)?;
+            }
+        }
+        Ok(enabled)
+    }
+
+    fn prepare_device_request(
+        &self,
+        session: SignSessionId,
+        device: DeviceId,
+        encryption_key: SymmetricKey,
+    ) -> Result<(RequestSign, SigningMutation), GenerationError> {
+        let invalid = GenerationError::InvalidRequest;
+        let state = self.active_signing_sessions.get(&session).ok_or(invalid)?;
+        let nonces = *state.init.nonces.get(&device).ok_or(invalid)?;
+        let consume = state.consume_nonces(device).ok_or(invalid)?;
+        let key = &self.keys.get(&state.key_id).ok_or(invalid)?.complete_key;
+        let group_sign_req = state.init.group_request.clone();
+        let (rootkey, coord_share_decryption_contrib) = key
+            .coord_share_decryption_contrib(
+                group_sign_req.access_structure_id,
+                device,
+                encryption_key,
+            )
+            .ok_or(invalid)?;
+        let device_sign_req = DeviceSignReq {
+            nonces,
+            rootkey,
+            coord_share_decryption_contrib,
+        };
+        let request = RequestSign {
+            group_sign_req,
+            device_sign_req,
+        };
+        Ok((request, consume))
+    }
+
+    /// Call when sending. A retransmission belongs to the original exchange.
+    pub fn try_request_device_sign(
+        &mut self,
+        session_id: SignSessionId,
+        device_id: DeviceId,
+        encryption_key: SymmetricKey,
+    ) -> Result<RequestDeviceSign, GenerationError> {
+        let (request_sign, consume) =
+            self.prepare_device_request(session_id, device_id, encryption_key)?;
+        if let Ok(view) = self.view_mut(device_id) {
+            view.mark_sent(session_id, &request_sign.device_sign_req)?;
+        }
+        // Stage consumption first. The v1 SentSignReq replay also consumes the
+        // reservation, which would otherwise suppress the key-independent log entry.
+        self.mutate(Mutation::Signing(consume));
+        self.mutate(Mutation::Signing(SigningMutation::SentSignReq {
+            device_id,
+            session_id,
+        }));
+        Ok(RequestDeviceSign {
+            device_id,
+            request_sign,
+        })
+    }
+
+    fn pending_order(
+        &self,
+        device: DeviceId,
+        session: SignSessionId,
+    ) -> Result<u64, GenerationError> {
+        let view = self.view(device)?;
+        let invalid = GenerationError::InvalidReply;
+        let reservation = view.reservations.get(&session).ok_or(invalid)?;
+        let active = self.active_signing_sessions.get(&session).ok_or(invalid)?;
+        if Some(reservation.generation) != view.current()
+            || active.received_from().any(|id| id == device)
+        {
+            return Err(invalid);
+        }
+        Ok(reservation.sent.ok_or(invalid)?.0)
+    }
+
+    pub fn recv_generation_refusal(
+        &mut self,
+        from: DeviceId,
+        reply: GenerationNonces,
+    ) -> Result<GenerationEffect, GenerationError> {
+        let session = reply.refused.ok_or(GenerationError::InvalidReply)?;
+        let order = self.pending_order(from, session)?;
+        let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
+        if effect == GenerationEffect::Ignored {
+            self.cancel_sign_session(session);
+        }
+        Ok(effect)
+    }
+
+    // Only called after every share verified against this session's reserved nonces.
+    pub(in crate::coordinator) fn accept_replenishment(
+        &mut self,
+        from: DeviceId,
+        session: SignSessionId,
+        segment: Option<&NonceStreamSegment>,
+    ) -> Result<bool, GenerationError> {
+        let order = self.pending_order(from, session)?;
+        if order <= self.view(from)?.applied {
+            self.cancel_sign_session(session);
+            return Ok(false);
+        }
+        let segment = segment.ok_or(GenerationError::InvalidWindow)?;
+        let active = &self.active_signing_sessions[&session];
+        let reserved = active
+            .init
+            .nonces
+            .get(&from)
+            .ok_or(GenerationError::InvalidReply)?;
+        if segment.stream_id != reserved.stream_id
+            || reserved.index.checked_add(active.progress.len() as u32) != Some(segment.index)
+            || !sync::valid_window(segment, NONCE_BATCH_SIZE)
+        {
+            return Err(GenerationError::InvalidWindow);
+        }
+        let view = self.view_mut(from)?;
+        view.streams.insert(segment.stream_id, segment.clone());
+        view.applied = order;
+        Ok(true)
+    }
+}
+
+impl DeviceView {
+    fn mark_sent(
+        &mut self,
+        session: SignSessionId,
+        request: &DeviceSignReq,
+    ) -> Result<(), GenerationError> {
+        let invalid = GenerationError::InvalidRequest;
+        let reservation = self.reservations.get(&session).ok_or(invalid)?;
+        if Some(reservation.generation) != self.current() {
+            return Err(invalid);
+        }
+        let digest = request.request_digest(session).map_err(|_| invalid)?;
+        if let Some((_, saved)) = reservation.sent {
+            return (saved == digest).then_some(()).ok_or(invalid);
+        }
+        let order = self.issue()?;
+        self.reservations.get_mut(&session).ok_or(invalid)?.sent = Some((order, digest));
+        Ok(())
+    }
+}
+
+// A complete generation window is shorter than the skip bound. Sending or
+// abandoning requests can only shrink its unused suffix.
+pub(crate) fn usable_count(segment: &NonceStreamSegment) -> usize {
+    let capacity = (u32::MAX - NONCE_BATCH_SIZE - 1).saturating_sub(segment.index);
+    segment
+        .nonces
+        .len()
+        .min(capacity.min(MAX_NONCE_SKIP + 1) as usize)
+}
+
+pub(in crate::coordinator) fn check_aggregates(
+    request: &GroupSignReq,
+) -> Result<(), StartSignError> {
+    let mut seen = BTreeSet::new();
+    for nonce in &request.agg_nonces {
+        let bytes = nonce.to_bytes();
+        if bytes
+            .chunks_exact(bytes.len() / 2)
+            .any(|p| p.iter().all(|&b| b == 0))
+            || !seen.insert(bytes)
+        {
+            return Err(StartSignError::Generation(GenerationError::InvalidRequest));
+        }
+    }
+    Ok(())
+}
+
+// schnorr_fun takes an infallible RngCore. Seed it before making any
+// reservations, so an entropy error cannot leave a half-created session.
+pub(in crate::coordinator) fn signing_rng(
+    rng: &mut impl rand_core::RngCore,
+) -> Result<rand_chacha::ChaCha20Rng, StartSignError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rng.try_fill_bytes(&mut *seed)
+        .map_err(|_| StartSignError::Generation(GenerationError::Entropy))?;
+    Ok(rand_chacha::ChaCha20Rng::from_seed(*seed))
+}

@@ -3,10 +3,32 @@ use alloc::collections::*;
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct NonceCache {
+    pub(crate) generations: crate::coordinator::generations::GenerationState,
     by_device: BTreeMap<DeviceId, BTreeMap<NonceStreamId, NonceStreamSegment>>,
 }
 
 impl NonceCache {
+    pub(crate) fn drop_legacy_streams(&mut self, id: DeviceId) {
+        self.by_device.remove(&id);
+    }
+
+    fn streams(&self, id: DeviceId) -> Option<&BTreeMap<NonceStreamId, NonceStreamSegment>> {
+        match self.generations.devices.get(&id) {
+            Some(view) => Some(&view.streams),
+            None => self.by_device.get(&id),
+        }
+    }
+
+    fn streams_mut(
+        &mut self,
+        id: DeviceId,
+    ) -> Option<&mut BTreeMap<NonceStreamId, NonceStreamSegment>> {
+        match self.generations.devices.get_mut(&id) {
+            Some(view) => Some(&mut view.streams),
+            None => self.by_device.get_mut(&id),
+        }
+    }
+
     pub fn extend_segment(
         &mut self,
         device_id: DeviceId,
@@ -39,6 +61,14 @@ impl NonceCache {
         }
     }
 
+    fn usable(&self, device: DeviceId, stream: &NonceStreamSegment) -> usize {
+        if self.generations.devices.contains_key(&device) {
+            crate::coordinator::generations::usable_count(stream)
+        } else {
+            stream.nonces.len()
+        }
+    }
+
     pub fn new_signing_session(
         &self,
         devices: &BTreeSet<DeviceId>,
@@ -48,7 +78,7 @@ impl NonceCache {
         let mut nonces_chosen: BTreeMap<DeviceId, SigningReqSubSegment> = BTreeMap::default();
 
         for &device in devices {
-            let by_device = self.by_device.get(&device).into_iter().flatten();
+            let by_device = self.streams(device).into_iter().flatten();
             let mut nonces_available = 0;
             for (stream_id, stream_segment) in by_device {
                 if used_streams.contains(stream_id) {
@@ -57,11 +87,14 @@ impl NonceCache {
                 if stream_segment.index_after_last().is_none() {
                     continue;
                 }
+                let usable = self.usable(device, stream_segment);
+                if n_nonces > usable {
+                    nonces_available = nonces_available.max(usable);
+                    continue;
+                }
                 if let Some(sub_segment) = stream_segment.signing_req_sub_segment(n_nonces) {
                     nonces_chosen.insert(device, sub_segment);
                     break;
-                } else {
-                    nonces_available = nonces_available.max(stream_segment.nonces.len());
                 }
             }
 
@@ -82,7 +115,7 @@ impl NonceCache {
         device_id: DeviceId,
         stream_id: NonceStreamId,
     ) -> Option<u32> {
-        Some(self.by_device.get(&device_id)?.get(&stream_id)?.index)
+        Some(self.streams(device_id)?.get(&stream_id)?.index)
     }
 
     /// Returns whether a change happened or not
@@ -92,7 +125,7 @@ impl NonceCache {
         stream_id: NonceStreamId,
         up_to_but_not_including: u32,
     ) -> bool {
-        if let Some(device_streams) = self.by_device.get_mut(&device_id) {
+        if let Some(device_streams) = self.streams_mut(device_id) {
             if let Some(local_segment) = device_streams.get_mut(&stream_id) {
                 assert!(
                     local_segment.index <= up_to_but_not_including,
@@ -113,13 +146,14 @@ impl NonceCache {
         used_streams: &BTreeSet<NonceStreamId>,
     ) -> BTreeMap<NonceStreamId, u32> {
         let mut available = BTreeMap::default();
-        if let Some(streams) = self.by_device.get(&device_id) {
+        if let Some(streams) = self.streams(device_id) {
             for (stream_id, stream) in streams {
                 if used_streams.contains(stream_id) {
                     continue;
                 }
-                if !stream.nonces.is_empty() {
-                    available.insert(*stream_id, stream.nonces.len() as u32);
+                let count = self.usable(device_id, stream);
+                if count != 0 {
+                    available.insert(*stream_id, count as u32);
                 }
             }
         }
@@ -134,6 +168,9 @@ impl NonceCache {
         rng: &mut impl rand_core::RngCore,
     ) -> impl IntoIterator<Item = CoordNonceStreamState> {
         let mut stream_ids = vec![];
+        if self.generations.devices.contains_key(&device_id) {
+            return stream_ids;
+        }
         let streams = self
             .by_device
             .get(&device_id)
