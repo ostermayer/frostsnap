@@ -19,7 +19,7 @@ pub struct GenerationJobs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PendingSync {
+pub(super) struct PendingSync {
     generation: GenerationId,
     wide: Option<WideWindow>,
     refused: Option<SignSessionId>,
@@ -96,9 +96,6 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             self.refusals.push_back(session);
             return Ok(());
         }
-        if self.pending.is_some() {
-            return Err(NoncesUnavailable::PendingGeneration);
-        }
         let generation = self.live.ok_or(NoncesUnavailable::InvalidGeneration)?;
         let wide = req.wide.filter(|w| {
             req.generation == self.live
@@ -106,41 +103,38 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         });
         // Validate now but defer copying seeds until the first poll.
         self.live_slots()?;
-        self.pending = Some(alloc::boxed::Box::new(GenerationJobs {
-            batch: NonceJobBatch::new(Vec::new()),
-            sync: Some(PendingSync {
-                generation,
-                wide,
-                refused,
-            }),
-        }));
+        // One sync per signer is normal. On overflow preserve the oldest
+        // outstanding requests and coalesce the tail into the newest one.
+        if self.pending.len() == GENERATION_SLOTS {
+            self.pending.pop_back();
+        }
+        self.pending.push_back(PendingSync {
+            generation,
+            wide,
+            refused,
+        });
         Ok(())
     }
 
     pub(crate) fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
         // Alternate whenever both queues have work. A flood of invalid
         // requests cannot keep an already queued sync from completing.
-        if self.sync_due && self.pending.is_some() {
+        let generation = self.live?;
+        let sync = if self.refusals.is_empty() || (self.sync_due && !self.pending.is_empty()) {
             self.sync_due = false;
-            return self.take_sync();
-        }
-        if let Some(session) = self.refusals.pop_front() {
-            self.sync_due = self.pending.is_some();
-            return Some(GenerationJobs {
-                batch: NonceJobBatch::new(Vec::new()),
-                sync: Some(PendingSync {
-                    generation: self.live?,
-                    wide: None,
-                    refused: Some(session),
-                }),
-            });
-        }
-        self.take_sync()
-    }
-
-    fn take_sync(&mut self) -> Option<GenerationJobs> {
-        let jobs = self.pending.take()?;
-        (jobs.sync?.generation == self.live?).then_some(*jobs)
+            self.pending.pop_front()?
+        } else {
+            self.sync_due = !self.pending.is_empty();
+            PendingSync {
+                generation,
+                wide: None,
+                refused: self.refusals.pop_front(),
+            }
+        };
+        (sync.generation == generation).then(|| GenerationJobs {
+            batch: NonceJobBatch::new(Vec::new()),
+            sync: Some(sync),
+        })
     }
 
     pub(crate) fn poll_generation(

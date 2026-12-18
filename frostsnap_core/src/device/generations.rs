@@ -39,6 +39,7 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     }
 
     /// Stage this in a transaction. Commit it and discard old jobs before serving messages.
+    /// After a failed read-back, drain any retained refusals from the new generation.
     pub fn open_generation(
         &mut self,
         rng: &mut (impl rand_core::RngCore + rand_core::CryptoRng),

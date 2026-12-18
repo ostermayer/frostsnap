@@ -119,7 +119,7 @@ impl<S: Clone> Clone for AbSlots<S> {
         Self {
             slots: self.slots.clone(),
             live: None,
-            pending: None,
+            pending: Default::default(),
             refusals: Default::default(),
             sync_due: false,
             last_used: self.last_used,
@@ -140,7 +140,7 @@ impl GenerationContinuity {
 impl<S: NonceStreamSlot> AbSlots<S> {
     /// Hand off authority to the process-wide session before dropping unlocked state.
     pub fn suspend_generation(&mut self) -> Option<GenerationContinuity> {
-        self.pending = None;
+        self.pending.clear();
         self.refusals.clear();
         self.sync_due = false;
         self.live.take().map(GenerationContinuity)
@@ -160,7 +160,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
 
     /// Revoke authority on an uncertain commit. The caller must discard queued work.
     pub fn invalidate_generation(&mut self) {
-        self.pending = None;
+        self.pending.clear();
         self.refusals.clear();
         self.sync_due = false;
         self.live = None;
@@ -170,16 +170,24 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         self.live
     }
 
+    fn prepare_rotation(&mut self) -> Option<GenerationId> {
+        self.pending.clear();
+        self.sync_due = false;
+        // After a failed read-back only refusal ids survive. They carry no
+        // seed material and must be answered from the replacement generation.
+        if self.live.is_some() {
+            self.refusals.clear();
+        }
+        self.live.take()
+    }
+
     /// Stage inside the caller's atomic transaction. Discard this in-memory
     /// authority if commit fails. Loading slots alone never grants authority.
     pub fn open_generation(
         &mut self,
         rng: &mut (impl RngCore + rand_core::CryptoRng),
     ) -> Result<GenerationId, NoncesUnavailable> {
-        self.pending = None;
-        self.refusals.clear();
-        self.sync_due = false;
-        let previous = self.live.take();
+        let previous = self.prepare_rotation();
         if self.slots.len() != GENERATION_SLOTS {
             return Err(NoncesUnavailable::InvalidGeneration);
         }

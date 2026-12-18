@@ -49,3 +49,59 @@ fn a_queued_sync_gets_a_turn_amid_refusals() {
     assert_eq!(next(&mut w, None), windows);
     assert_eq!(next(&mut w, Some(second)), windows);
 }
+
+#[test]
+fn pending_sync_does_not_block_an_open_or_second_sync() {
+    let mut w = Wallet::new();
+    let windows = w.standard();
+    let first = wide(w.live, windows[0].stream_id, 31);
+    let second = wide(w.live, windows[1].stream_id, 32);
+    queue(&mut w, CoordinatorSigning::SyncNonceStreams(first));
+    queue(&mut w, CoordinatorSigning::SyncNonceStreams(second));
+    queue(
+        &mut w,
+        CoordinatorSigning::OpenNonceStreams(OpenNonceStreams { streams: vec![] }),
+    );
+    assert_eq!(next(&mut w, None)[0].nonces.len(), 31);
+    assert_eq!(next(&mut w, None)[1].nonces.len(), 32);
+    assert_eq!(next(&mut w, None), windows);
+    assert!(w.signer.take_generation_jobs().is_none());
+}
+
+#[test]
+fn an_open_while_a_snapshot_waits_gets_a_full_reply() {
+    let mut w = Wallet::new();
+    let windows = w.standard();
+    queue(
+        &mut w,
+        CoordinatorSigning::SyncNonceStreams(Default::default()),
+    );
+    queue(
+        &mut w,
+        CoordinatorSigning::OpenNonceStreams(OpenNonceStreams { streams: vec![] }),
+    );
+    assert_eq!(next(&mut w, None), windows);
+    assert_eq!(next(&mut w, None), windows);
+}
+
+#[test]
+fn a_refusal_survives_failed_readback_until_reopening() {
+    use storage::Fault;
+    let mut w = Wallet::new();
+    let windows = w.standard();
+    let request = w.spend(&windows[0], 0, 1);
+    let phase = w.prompt(&request.message);
+    let refused = refuse(&mut w, &windows[1]);
+    queue(
+        &mut w,
+        CoordinatorSigning::SyncNonceStreams(Default::default()),
+    );
+    w.store.inject(Fault::DropWrite);
+    assert!(w.signer.sign_ack(phase, &mut TestDeviceKeyGen).is_err());
+    assert!(w.signer.take_generation_jobs().is_none());
+    w.store.inject(Fault::None);
+    w.rotate();
+    let reply = next(&mut w, Some(refused));
+    assert!(w.signer.take_generation_jobs().is_none());
+    assert_eq!(reply, w.standard());
+}

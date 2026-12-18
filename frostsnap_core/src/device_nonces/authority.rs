@@ -173,17 +173,15 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         // Err leaves the previous slot intact. After Ok we cannot trust either
         // state until the read-back confirms every staged byte.
         let saved = cell.read_slot_versioned();
-        if saved.as_ref() != Some(&staged) {
-            self.live = None;
-            self.pending = None;
-            return Err(NoncesUnavailable::Storage);
+        if saved.as_ref() == Some(&staged) {
+            if let Some(SlotVersion::V1(slot)) = saved {
+                return Ok(slot);
+            }
         }
-        let Some(SlotVersion::V1(slot)) = saved else {
-            self.live = None;
-            self.pending = None;
-            return Err(NoncesUnavailable::Storage);
-        };
-        Ok(slot)
+        self.live = None;
+        self.pending.clear();
+        self.sync_due = false;
+        Err(NoncesUnavailable::Storage)
     }
 }
 

@@ -29,10 +29,10 @@ fn failed_readback_drops_the_pending_nonce_jobs_immediately() {
     let mut slots = AbSlots::new(cells);
     slots.live = Some(id);
     slots.sync_jobs(Default::default(), None).unwrap();
-    assert!(slots.pending.is_some());
+    assert!(!slots.pending.is_empty());
     let mut staged = slots.slots[0].0.clone();
     staged.index += 1;
     assert!(slots.write_and_verify(0, SlotVersion::V1(staged)).is_err());
     assert!(slots.live_generation().is_none());
-    assert!(slots.pending.is_none());
+    assert!(slots.pending.is_empty());
 }

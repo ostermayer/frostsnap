@@ -217,17 +217,18 @@ fn a_generation_job_never_enters_the_legacy_prompt_queue() {
 }
 
 #[test]
-fn generation_jobs_must_be_taken_and_do_not_survive_rotation() {
+fn queued_generation_jobs_do_not_survive_rotation() {
     let mut w = Wallet::new();
     let req = CoordinatorSigning::SyncNonceStreams(Default::default());
     let req = CoordinatorToDeviceMessage::Signing(req);
     w.signer
         .recv_coordinator_message(req.clone(), &mut w.rng)
         .unwrap();
-    assert!(w
-        .signer
+    w.signer
         .recv_coordinator_message(req.clone(), &mut w.rng)
-        .is_err());
+        .unwrap();
+    let first = w.signer.take_generation_jobs().unwrap();
+    w.finish(first, None);
     let batch = w.signer.take_generation_jobs().unwrap();
     assert!(w.signer.take_generation_jobs().is_none());
     w.finish(batch, None);
