@@ -277,6 +277,7 @@ pub struct AbSlots<S> {
     slots: Vec<S>,
     live: Option<GenerationId>,
     pending: Option<alloc::boxed::Box<GenerationJobs>>,
+    refusal: Option<alloc::boxed::Box<GenerationJobs>>,
     last_used: u32,
 }
 
@@ -291,6 +292,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             slots,
             live: None,
             pending: None,
+            refusal: None,
             last_used,
         }
     }

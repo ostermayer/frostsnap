@@ -30,7 +30,8 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     }
 
     /// After receiving a v2 signing message or approving a prompt, take any
-    /// queued sync or refusal before dispatching another message. These return
+    /// queued replies before dispatching another message. A refusal can
+    /// interrupt a queued sync, so drain both in priority order. These return
     /// an empty immediate outbox. Only poll_generation can finish the reply.
     pub fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
         self.nonce_slots.take_generation_jobs()

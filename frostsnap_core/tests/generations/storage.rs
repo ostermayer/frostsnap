@@ -235,3 +235,20 @@ fn generation_jobs_must_be_taken_and_do_not_survive_rotation() {
     w.rotate();
     assert!(w.signer.take_generation_jobs().is_none());
 }
+
+#[test]
+fn refusal_precedes_an_already_queued_sync() {
+    let mut w = Wallet::new();
+    let windows = w.standard();
+    let mut req = w.spend(&windows[0], 0, 1).message;
+    req.device_sign_req.nonces.stream_id = NonceStreamId([0; 16]);
+    let id = req.group_sign_req.session_id();
+    let sync = CoordinatorSigning::SyncNonceStreams(Default::default());
+    w.signer
+        .recv_coordinator_message(CoordinatorToDeviceMessage::Signing(sync), &mut w.rng)
+        .unwrap();
+    let refusal = w.jobs(CoordinatorSigning::RequestSign(Box::new(req)));
+    assert_eq!(w.finish(refusal, Some(id)), windows);
+    let queued = w.signer.take_generation_jobs().unwrap();
+    assert_eq!(w.finish(queued, None), windows);
+}

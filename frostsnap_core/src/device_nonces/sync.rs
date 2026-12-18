@@ -76,7 +76,13 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         req: SyncNonceStreams,
         refused: Option<SignSessionId>,
     ) -> Result<(), NoncesUnavailable> {
-        if self.pending.is_some() {
+        if (if refused.is_some() {
+            &self.refusal
+        } else {
+            &self.pending
+        })
+        .is_some()
+        {
             return Err(NoncesUnavailable::PendingGeneration);
         }
         let generation = self.live.ok_or(NoncesUnavailable::InvalidGeneration)?;
@@ -85,7 +91,12 @@ impl<S: NonceStreamSlot> AbSlots<S> {
                 && (NONCE_BATCH_SIZE + 1..=MAX_GENERATION_ITEMS).contains(&w.count)
         });
         let tasks = self.live_slots()?.iter().map(|s| s.window(wide)).collect();
-        self.pending = Some(alloc::boxed::Box::new(GenerationJobs {
+        let queue = if refused.is_some() {
+            &mut self.refusal
+        } else {
+            &mut self.pending
+        };
+        *queue = Some(alloc::boxed::Box::new(GenerationJobs {
             batch: NonceJobBatch::new(tasks),
             sync: Some(PendingSync {
                 generation,
@@ -97,7 +108,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     }
 
     pub(crate) fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
-        let jobs = self.pending.take()?;
+        let jobs = self.refusal.take().or_else(|| self.pending.take())?;
         (jobs.sync?.generation == self.live?).then_some(*jobs)
     }
 
