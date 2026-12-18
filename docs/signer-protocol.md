@@ -178,6 +178,11 @@ and MUST NOT start or end with a space. The app neither acks nor registers an an
 breaks these rules, or that names a protocol version the app doesn't support (section 4). It logs
 it, ignores any name the signer sends, and the signer stays out.
 
+Check the device id's protocol history before sending `AnnounceAck`. If a coordinator has
+recorded OpenFROST generations (v2, `0x4f02`) for that id, it MUST NOT acknowledge or register a
+later v1 announcement from the same id. This rule also applies when the id returns with a
+Frostsnap firmware digest. A downgrade would let the coordinator name nonce streams again.
+
 An announcement starts a new connection, even under an id the app knows. If the app refuses an
 announcement from an id registered on the port it arrived on, that registration ends as if the
 device had gone, and whatever the app had queued for it is dropped. A registration on another
@@ -261,7 +266,8 @@ them after the handshake, and starts over.
 ## 4. Versioning
 
 A protocol version is a `frostsnap_comms::signer_protocol::SignerProtocolVersion`, shown as
-`v{n}`. This app supports `SUPPORTED_SIGNER_PROTOCOLS`, which is v1 only.
+`v{n}`. The Frostsnap app accepts v1 only. The library's `SUPPORTED_SIGNER_PROTOCOLS` also
+includes OpenFROST generations for coordinators that enable it.
 
 ### What v1 promises
 

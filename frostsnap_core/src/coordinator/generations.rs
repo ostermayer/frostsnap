@@ -160,8 +160,9 @@ impl FrostCoordinator {
         }
     }
 
-    /// Old wallets and Frostsnap firmware default to v1. Never let an older
-    /// announcement reactivate coordinator-named streams after an upgrade.
+    /// Call before registration or acknowledgement. Reject a v1 announcement
+    /// for an id with v2 history, including a return to Frostsnap firmware.
+    /// A downgrade would reactivate coordinator-named streams.
     pub fn record_signer_protocol(
         &mut self,
         id: DeviceId,
