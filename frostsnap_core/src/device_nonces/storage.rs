@@ -119,6 +119,7 @@ impl<S: Clone> Clone for AbSlots<S> {
         Self {
             slots: self.slots.clone(),
             live: None,
+            active: None,
             pending: Default::default(),
             refusals: Default::default(),
             sync_due: false,
@@ -140,6 +141,7 @@ impl GenerationContinuity {
 impl<S: NonceStreamSlot> AbSlots<S> {
     /// Hand off authority to the process-wide session before dropping unlocked state.
     pub fn suspend_generation(&mut self) -> Option<GenerationContinuity> {
+        self.active = None;
         self.pending.clear();
         self.refusals.clear();
         self.sync_due = false;
@@ -160,6 +162,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
 
     /// Revoke authority on an uncertain commit. The caller must discard queued work.
     pub fn invalidate_generation(&mut self) {
+        self.active = None;
         self.pending.clear();
         self.refusals.clear();
         self.sync_due = false;
@@ -171,13 +174,11 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     }
 
     fn prepare_rotation(&mut self) -> Option<GenerationId> {
+        self.active = None;
         self.pending.clear();
         self.sync_due = false;
-        // After a failed read-back only refusal ids survive. They carry no
-        // seed material and must be answered from the replacement generation.
-        if self.live.is_some() {
-            self.refusals.clear();
-        }
+        // A refusal names a session, so a replacement generation can
+        // answer it. Drop the old work but keep the ids until delivery.
         self.live.take()
     }
 

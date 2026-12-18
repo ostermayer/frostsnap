@@ -2,6 +2,10 @@ use super::*;
 use crate::device::NONCE_BATCH_SIZE;
 use crate::message::signing::{GenerationNonces, SyncNonceStreams, WideWindow};
 use alloc::collections::BTreeSet;
+#[cfg(not(target_has_atomic = "ptr"))]
+use alloc::rc::Rc as Shared;
+#[cfg(target_has_atomic = "ptr")]
+use alloc::sync::Arc as Shared;
 
 pub const MAX_GENERATION_ITEMS: u32 = 90;
 
@@ -15,7 +19,24 @@ pub const MAX_GENERATION_ITEMS: u32 = 90;
 #[derive(Debug, PartialEq)]
 pub struct GenerationJobs {
     batch: NonceJobBatch,
-    sync: Option<PendingSync>,
+    ticket: Ticket,
+}
+
+// A handle must identify exactly one in-flight reply, even on reopening
+// the same generation. Only the signer and its caller share this token.
+#[derive(Debug, Clone, Default)]
+struct Ticket(Shared<()>);
+
+impl PartialEq for Ticket {
+    fn eq(&self, other: &Self) -> bool {
+        Shared::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Active {
+    ticket: Ticket,
+    sync: PendingSync,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,21 +103,16 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             .collect())
     }
 
-    fn queue_refusal(&mut self, session: SignSessionId) {
-        // Keep only public ids. Read live slots afresh when polling.
-        if self.refusals.len() == GENERATION_SLOTS {
-            self.refusals.pop_front();
-        }
-        self.refusals.push_back(session);
-    }
-
     pub(crate) fn sync_jobs(
         &mut self,
         req: SyncNonceStreams,
         refused: Option<SignSessionId>,
     ) -> Result<(), NoncesUnavailable> {
         if let Some(session) = refused {
-            self.queue_refusal(session);
+            if self.refusals.len() == GENERATION_SLOTS {
+                return Err(NoncesUnavailable::PendingGeneration);
+            }
+            self.refusals.push_back(session);
             return Ok(());
         }
         let generation = self.live.ok_or(NoncesUnavailable::InvalidGeneration)?;
@@ -104,13 +120,10 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             req.generation == self.live
                 && (NONCE_BATCH_SIZE + 1..=MAX_GENERATION_ITEMS).contains(&w.count)
         });
-        // Validate now but defer copying seeds until the first poll.
-        self.live_slots()?;
-        // One sync per signer is normal. On overflow preserve the oldest
-        // outstanding requests and coalesce the tail into the newest one.
         if self.pending.len() == GENERATION_SLOTS {
-            self.pending.pop_back();
+            return Err(NoncesUnavailable::PendingGeneration);
         }
+        self.live_slots()?;
         self.pending.push_back(PendingSync {
             generation,
             wide,
@@ -120,24 +133,53 @@ impl<S: NonceStreamSlot> AbSlots<S> {
     }
 
     pub(crate) fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
-        // Alternate whenever both queues have work. A flood of invalid
-        // requests cannot keep an already queued sync from completing.
         let generation = self.live?;
-        let sync = if self.refusals.is_empty() || (self.sync_due && !self.pending.is_empty()) {
+        if self.active.is_none() {
+            let sync = self.next_reply(generation)?;
+            self.active = Some(Active {
+                ticket: Ticket::default(),
+                sync,
+            });
+        }
+        let active = self.active.as_ref()?;
+        if Shared::strong_count(&active.ticket.0) != 1 {
+            return None;
+        }
+        Some(GenerationJobs {
+            batch: NonceJobBatch::new(Vec::new()),
+            ticket: active.ticket.clone(),
+        })
+    }
+
+    fn next_reply(&mut self, generation: GenerationId) -> Option<PendingSync> {
+        // Keep the entry until the caller receives the complete reply.
+        // Alternate when both queues have work to prevent starvation.
+        if self.refusals.is_empty() || (self.sync_due && !self.pending.is_empty()) {
             self.sync_due = false;
-            self.pending.pop_front()?
+            self.pending.front().copied()
         } else {
             self.sync_due = !self.pending.is_empty();
-            PendingSync {
+            Some(PendingSync {
                 generation,
                 wide: None,
-                refused: self.refusals.pop_front(),
-            }
-        };
-        (sync.generation == generation).then(|| GenerationJobs {
-            batch: NonceJobBatch::new(Vec::new()),
-            sync: Some(sync),
-        })
+                refused: self.refusals.front().copied(),
+            })
+        }
+    }
+
+    fn finish_reply(&mut self, sync: PendingSync, batch: &mut NonceJobBatch) -> GenerationNonces {
+        self.active = None;
+        if sync.refused.is_some() {
+            self.refusals.pop_front();
+        } else {
+            self.pending.pop_front();
+        }
+        let tasks = core::mem::take(&mut batch.tasks);
+        GenerationNonces {
+            generation: sync.generation,
+            refused: sync.refused,
+            segments: tasks.into_iter().map(NonceJob::into_segment).collect(),
+        }
     }
 
     pub(crate) fn poll_generation(
@@ -146,12 +188,12 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         prf: &mut impl DeviceSecretDerivation,
     ) -> Result<Option<GenerationNonces>, NoncesUnavailable> {
         let batch = &mut jobs.batch;
-        let sync = jobs.sync.ok_or(NoncesUnavailable::InvalidGeneration)?;
-        if self.live != Some(sync.generation) {
-            batch.tasks.clear();
-            jobs.sync = None;
-            return Err(NoncesUnavailable::InvalidGeneration);
-        }
+        let sync = self
+            .active
+            .as_ref()
+            .filter(|a| a.ticket == jobs.ticket && Some(a.sync.generation) == self.live)
+            .ok_or(NoncesUnavailable::InvalidGeneration)?
+            .sync;
         if batch.tasks.is_empty() {
             batch.tasks = self.window_jobs(sync.wide)?;
         }
@@ -162,13 +204,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         if batch.refresh(&live, sync.wide) {
             return Ok(None);
         }
-        jobs.sync = None;
-        let tasks = core::mem::take(&mut batch.tasks);
-        Ok(Some(GenerationNonces {
-            generation: sync.generation,
-            refused: sync.refused,
-            segments: tasks.into_iter().map(NonceJob::into_segment).collect(),
-        }))
+        Ok(Some(self.finish_reply(sync, batch)))
     }
 }
 

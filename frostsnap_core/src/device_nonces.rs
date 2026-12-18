@@ -279,6 +279,7 @@ pub trait NonceStreamSlot {
 pub struct AbSlots<S> {
     slots: Vec<S>,
     live: Option<GenerationId>,
+    active: Option<sync::Active>,
     pending: alloc::collections::VecDeque<sync::PendingSync>,
     refusals: alloc::collections::VecDeque<SignSessionId>,
     sync_due: bool,
@@ -295,6 +296,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         Self {
             slots,
             live: None,
+            active: None,
             pending: Default::default(),
             refusals: Default::default(),
             sync_due: false,

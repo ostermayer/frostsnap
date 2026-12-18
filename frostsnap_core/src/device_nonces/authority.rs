@@ -179,6 +179,7 @@ impl<S: NonceStreamSlot> AbSlots<S> {
             }
         }
         self.live = None;
+        self.active = None;
         self.pending.clear();
         self.sync_due = false;
         Err(NoncesUnavailable::Storage)

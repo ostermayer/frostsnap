@@ -54,6 +54,8 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     /// queued replies before dispatching another message. A refusal can
     /// interrupt a queued sync. Subsequent replies alternate. These return
     /// an empty immediate outbox. Only poll_generation can finish the reply.
+    /// Finish one handle at a time. Dropping it makes the request available
+    /// again. A full queue rejects new work until a reply completes.
     pub fn take_generation_jobs(&mut self) -> Option<GenerationJobs> {
         self.nonce_slots.take_generation_jobs()
     }
