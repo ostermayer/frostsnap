@@ -131,15 +131,15 @@ impl FrostCoordinator {
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
+        view.validate(&reply, SyncNonceStreams::default())?;
         if source == HelloSource::File {
-            view.validate(&reply, SyncNonceStreams::default())?;
             if view.current().is_some() {
                 return Ok(GenerationEffect::Ignored);
             }
             return self.install_snapshot(from, view.applied, reply);
         }
         let order = self.view_mut(from)?.issue()?;
-        self.apply_generation(from, order, SyncNonceStreams::default(), reply)
+        self.apply_checked_snapshot(from, order, reply)
     }
 
     pub(super) fn apply_generation(
@@ -159,7 +159,16 @@ impl FrostCoordinator {
         if order > view.issued {
             return Err(GenerationError::InvalidReply);
         }
-        if view.current() != Some(reply.generation) {
+        self.apply_checked_snapshot(from, order, reply)
+    }
+
+    fn apply_checked_snapshot(
+        &mut self,
+        from: DeviceId,
+        order: u64,
+        reply: GenerationNonces,
+    ) -> Result<GenerationEffect, GenerationError> {
+        if self.view(from)?.current() != Some(reply.generation) {
             self.abandon_device_sessions(from);
         } else {
             self.cancel_displaced_reservations(from, &reply);

@@ -138,3 +138,21 @@ fn superseded_refusal_after_a_share_keeps_the_session_alive() {
         assert!(w.core.take_abandonments().next().is_none());
     }
 }
+
+#[test]
+fn invalid_live_hello_leaves_the_next_order_unchanged() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let mut before = w.core.clone();
+    let mut invalid = w.snapshot();
+    invalid.segments.pop();
+    assert_eq!(
+        w.core.recv_generation_hello(id, HelloSource::Live, invalid),
+        Err(GenerationError::InvalidReply)
+    );
+    assert_eq!(
+        w.core.sync_nonce_streams(id, 0).unwrap(),
+        before.sync_nonce_streams(id, 0).unwrap()
+    );
+    assert!(w.core == before);
+}
