@@ -258,3 +258,6 @@ mod wide;
 
 #[path = "wallet/legacy.rs"]
 mod legacy;
+
+#[path = "wallet/restart.rs"]
+mod restart;

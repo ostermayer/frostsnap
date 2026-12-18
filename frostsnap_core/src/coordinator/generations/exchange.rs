@@ -7,7 +7,7 @@ use std::sync::{
 
 /// The transport owns a handle so cancellation also reaches the generic
 /// receive path. It must drain the old frame before reusing the channel.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, bincode::Encode, bincode::Decode)]
 pub struct SyncHandle {
     ticket: NonceSync,
     original: NonceSync,
@@ -36,6 +36,18 @@ impl SyncHandle {
     }
 }
 
+enum Source {
+    Live,
+    Offline,
+}
+
+impl DeviceView {
+    pub(super) fn restore_syncs(&mut self) {
+        self.syncs
+            .retain(|order, sync| *order > self.applied && !sync.cancelled());
+    }
+}
+
 impl FrostCoordinator {
     /// Issue at transport handoff. Only one unlabelled reply may be outstanding.
     pub fn dispatch_nonce_sync(
@@ -55,8 +67,17 @@ impl FrostCoordinator {
             original: ticket,
             cancelled: Arc::default(),
         };
-        self.sync_exchanges.insert(device, Some(handle.clone()));
+        self.track_sync(handle.clone())?;
         Ok(handle)
+    }
+
+    fn track_sync(&mut self, handle: SyncHandle) -> Result<(), GenerationError> {
+        let ticket = handle.ticket;
+        self.view_mut(ticket.device)?
+            .syncs
+            .insert(ticket.order, handle.clone());
+        self.sync_exchanges.insert(ticket.device, Some(handle));
+        Ok(())
     }
 
     /// End this particular exchange on cancellation, failure or transport loss.
@@ -64,24 +85,39 @@ impl FrostCoordinator {
     /// unlabelled replies, drain or discard the old frames before sending again.
     /// File imports must always use their own saved ticket.
     pub fn end_nonce_sync(&mut self, ticket: &NonceSync) -> bool {
+        let Ok(view) = self.view_mut(ticket.device) else {
+            return false;
+        };
+        let Some(current) = view
+            .syncs
+            .values()
+            .find(|h| h.ticket == *ticket || h.original == *ticket)
+            .map(|h| h.ticket)
+        else {
+            return false;
+        };
+        view.syncs.remove(&current.order);
+        self.release_live(&current);
+        true
+    }
+
+    fn release_live(&mut self, ticket: &NonceSync) -> bool {
         let Some(exchange) = self.sync_exchanges.get_mut(&ticket.device) else {
             return false;
         };
-        if !exchange
-            .as_ref()
-            .is_some_and(|h| h.ticket == *ticket || h.original == *ticket)
-        {
-            return false;
+        if exchange.as_ref().is_some_and(|h| h.ticket == *ticket) {
+            *exchange = None;
+            return true;
         }
-        *exchange = None;
-        true
+        false
     }
 
     /// Only after the old channel has been flushed or destroyed. Until then
     /// even a cancelled exchange owns the next unlabelled reply.
     pub fn nonce_channel_flushed(&mut self, device: DeviceId) {
-        if let Some(exchange) = self.sync_exchanges.get_mut(&device) {
-            *exchange = None;
+        if let Some(Some(live)) = self.sync_exchanges.get(&device) {
+            let ticket = live.ticket;
+            self.end_nonce_sync(&ticket);
         }
     }
 
@@ -124,7 +160,7 @@ impl FrostCoordinator {
             // handle and completion ticket for the transport.
             live.ticket = self.sync_nonce_streams(id, wide.count as usize)?;
             let next = live.ticket.request;
-            self.sync_exchanges.insert(id, Some(live));
+            self.track_sync(live)?;
             return Ok(CoordinatorSend::ToDevice {
                 destinations: [id].into(),
                 message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::SyncNonceStreams(
@@ -140,19 +176,22 @@ impl FrostCoordinator {
         ))
     }
 
-    // Close a matching live attempt before validating its reply. Even a
-    // malformed response consumes it. A saved offline ticket can outlive
-    // this process, in which case only the persisted order is available.
-    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> bool {
-        let Some(exchange) = self.sync_exchanges.get_mut(&ticket.device) else {
-            return true;
+    // Match the entire wallet-issued ticket. An older offline response
+    // may count while the live transport is waiting on a newer order.
+    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> Option<Source> {
+        let view = self.view_mut(ticket.device).ok()?;
+        let saved = view.syncs.get(&ticket.order)?;
+        if saved.ticket != *ticket {
+            return None;
+        }
+        let cancelled = saved.cancelled();
+        view.syncs.remove(&ticket.order);
+        let source = if self.release_live(ticket) {
+            Source::Live
+        } else {
+            Source::Offline
         };
-        let Some(live) = exchange.as_ref().filter(|live| live.ticket == *ticket) else {
-            return false;
-        };
-        let accept = !live.cancelled();
-        *exchange = None;
-        accept
+        (!cancelled).then_some(source)
     }
 
     /// An offline import supplies its saved wallet ticket even after restart.
@@ -168,9 +207,9 @@ impl FrostCoordinator {
         if ticket.device != from {
             return Err(GenerationError::InvalidReply);
         }
-        if !self.close_sync_attempt(ticket) {
+        let Some(source) = self.close_sync_attempt(ticket) else {
             return Ok(GenerationEffect::Ignored);
-        }
+        };
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
@@ -179,7 +218,9 @@ impl FrostCoordinator {
         if effect != GenerationEffect::Ignored && !covered {
             return Err(GenerationError::NeedsSync);
         }
-        self.sync_exchanges.remove(&from);
+        if matches!(source, Source::Live) {
+            self.sync_exchanges.remove(&from);
+        }
         Ok(effect)
     }
 

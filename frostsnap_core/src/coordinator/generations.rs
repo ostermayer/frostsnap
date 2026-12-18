@@ -86,6 +86,7 @@ pub(crate) struct DeviceView {
     recent: VecDeque<GenerationId>,
     pub(crate) streams: BTreeMap<NonceStreamId, NonceStreamSegment>,
     issued: u64,
+    syncs: BTreeMap<u64, SyncHandle>,
     applied: u64,
     reservations: BTreeMap<SignSessionId, Reservation>,
 }
@@ -145,8 +146,10 @@ impl FrostCoordinator {
     }
 
     /// Call once after replaying the v1 log, before processing any messages.
-    pub fn restore_generation_state(&mut self, state: GenerationState) {
-        for id in state.devices.keys() {
+    pub fn restore_generation_state(&mut self, mut state: GenerationState) {
+        self.sync_exchanges.clear();
+        for (id, view) in &mut state.devices {
+            view.restore_syncs();
             self.nonce_cache.drop_legacy_streams(*id);
         }
         self.nonce_cache.generations = state;
