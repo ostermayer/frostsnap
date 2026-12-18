@@ -80,21 +80,12 @@ impl FrostCoordinator {
     /// unlabelled replies, drain or discard the old frames before sending again.
     /// File imports must always use their own saved ticket.
     pub fn end_nonce_sync(&mut self, ticket: &NonceSync) -> bool {
-        let Ok(view) = self.view_mut(ticket.device) else {
+        let Some(saved) = self.take_sync(ticket) else {
             return false;
         };
-        let Some(current) = view
-            .syncs
-            .values()
-            .find(|h| h.ticket == *ticket || h.original == *ticket)
-            .map(|h| h.ticket)
-        else {
-            return false;
-        };
-        view.syncs.remove(&current.order);
-        if self.release_live(&current) {
+        if self.release_live(&saved.ticket) {
             // Only explicit termination can leave an unlabelled reply to drain.
-            self.sync_exchanges.insert(current.device, None);
+            self.sync_exchanges.insert(ticket.device, None);
         }
         true
     }
@@ -190,22 +181,23 @@ impl FrostCoordinator {
         })
     }
 
-    // Match the entire wallet-issued ticket. An older offline response
-    // may count while the live transport is waiting on a newer order.
-    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> bool {
-        let Ok(view) = self.view_mut(ticket.device) else {
-            return false;
-        };
-        let Some(saved) = view.syncs.get(&ticket.order) else {
-            return false;
-        };
-        if saved.ticket != *ticket {
-            return false;
-        }
-        let cancelled = saved.cancelled();
-        view.syncs.remove(&ticket.order);
-        self.release_live(ticket);
-        !cancelled
+    // A wide retry keeps the wallet's original ticket. Use the matched
+    // attempt's own generation, requested window and order for the reply.
+    fn take_sync(&mut self, ticket: &NonceSync) -> Option<SyncHandle> {
+        let view = self.view_mut(ticket.device).ok()?;
+        let order = view
+            .syncs
+            .values()
+            .find(|h| h.ticket == *ticket || h.original == *ticket)?
+            .ticket
+            .order;
+        view.syncs.remove(&order)
+    }
+
+    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> Option<NonceSync> {
+        let saved = self.take_sync(ticket)?;
+        self.release_live(&saved.ticket);
+        (!saved.cancelled()).then_some(saved.ticket)
     }
 
     /// An offline import supplies its saved wallet ticket even after restart.
@@ -221,13 +213,13 @@ impl FrostCoordinator {
         if ticket.device != from {
             return Err(GenerationError::InvalidReply);
         }
-        if !self.close_sync_attempt(ticket) {
+        let Some(ticket) = self.close_sync_attempt(ticket) else {
             return Ok(GenerationEffect::Ignored);
-        }
+        };
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
-        let covered = self.covers_window(ticket, &reply);
+        let covered = self.covers_window(&ticket, &reply);
         let effect = self.apply_generation(from, ticket.order, ticket.request, reply)?;
         if effect != GenerationEffect::Ignored && !covered {
             return Err(GenerationError::NeedsSync);

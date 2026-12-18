@@ -196,3 +196,46 @@ fn restore_prunes_only_reservations_missing_from_the_log() {
     }
     assert_eq!(w.core.session_generation(absent, id), None);
 }
+
+fn wide_retry(
+    w: &mut Wallet,
+) -> (
+    NonceSync,
+    frostsnap_core::message::signing::GenerationNonces,
+) {
+    use frostsnap_core::{coordinator::CoordinatorSend, message::CoordinatorToDeviceMessage};
+    let id = w.id();
+    w.sync(1);
+    let original = w.core.sync_nonce_streams(id, 31).unwrap();
+    w.rotate();
+    let rotated = DeviceSigning::GenerationNonces(w.read(id, original.request())).into();
+    let events = w.core.recv_device_message(id, rotated).unwrap();
+    let [CoordinatorSend::ToDevice {
+        message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::SyncNonceStreams(retry)),
+        ..
+    }] = events.as_slice()
+    else {
+        panic!("expected wide retry")
+    };
+    (original, w.read(id, *retry))
+}
+
+#[test]
+fn restored_wide_retry_accepts_the_original_ticket_once() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    let (original, reply) = wide_retry(&mut w);
+    restart(&mut w);
+    let newer = w.core.sync_nonce_streams(id, 0).unwrap();
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &original, reply.clone()),
+        Ok(GenerationEffect::Applied)
+    );
+    assert_eq!(w.core.check_signing_inputs(&[id].into(), 31), Ok(()));
+    assert!(w.core.end_nonce_sync(&newer));
+    restart(&mut w);
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &original, reply),
+        Ok(GenerationEffect::Ignored)
+    );
+}
