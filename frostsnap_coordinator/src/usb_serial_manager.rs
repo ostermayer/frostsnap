@@ -20,6 +20,7 @@ use frostsnap_comms::{
     FIRMWARE_NEXT_CHUNK_READY_SIGNAL, FIRMWARE_UPGRADE_CHUNK_LEN,
 };
 use frostsnap_comms::{CoordinatorSendMessage, MAGIC_BYTES_PERIOD};
+use frostsnap_core::coordinator::FrostCoordinator;
 use frostsnap_core::message::DeviceToCoordinatorMessage;
 use frostsnap_core::{DeviceId, Gist};
 use std::collections::BTreeMap;
@@ -210,13 +211,7 @@ impl UsbSerialManager {
         &mut self,
         core: &mut frostsnap_core::coordinator::FrostCoordinator,
     ) -> anyhow::Result<Vec<DeviceChange>> {
-        let changes = self.poll_ports();
-        for change in &changes {
-            if let DeviceChange::Connected { id, identity, .. } = change {
-                identity.record_protocol(core, *id)?;
-            }
-        }
-        Ok(changes)
+        Ok(self.poll_inner(Some(core)))
     }
 
     // An open can already be queued when a device reannounces. On a mixed
@@ -249,6 +244,10 @@ impl UsbSerialManager {
     }
 
     pub fn poll_ports(&mut self) -> Vec<DeviceChange> {
+        self.poll_inner(None)
+    }
+
+    fn poll_inner(&mut self, mut core: Option<&mut FrostCoordinator>) -> Vec<DeviceChange> {
         let span = span!(Level::DEBUG, "poll_ports");
         let _enter = span.enter();
         let mut device_changes = vec![];
@@ -416,7 +415,7 @@ impl UsbSerialManager {
 
         // Read one frame from each ready port
         for port_name in self.ready.keys().cloned().collect::<Vec<_>>() {
-            self.read_frame(&port_name, &mut device_changes);
+            self.read_frame(&port_name, &mut device_changes, core.as_deref_mut());
         }
 
         for (device_id, device_port) in &self.device_ports {
@@ -553,7 +552,12 @@ impl UsbSerialManager {
     }
 
     /// Reads and handles one frame from `port_name`, if one is waiting.
-    fn read_frame(&mut self, port_name: &str, device_changes: &mut Vec<DeviceChange>) {
+    fn read_frame(
+        &mut self,
+        port_name: &str,
+        device_changes: &mut Vec<DeviceChange>,
+        core: Option<&mut FrostCoordinator>,
+    ) {
         let Some(device_port) = self.ready.get_mut(port_name) else {
             return;
         };
@@ -571,7 +575,7 @@ impl UsbSerialManager {
             Ok(None) => return,
             Ok(Some(frame)) => frame,
         };
-        self.handle_frame(port_name, frame, device_changes);
+        self.handle_frame(port_name, frame, device_changes, core);
     }
 
     fn handle_frame(
@@ -579,6 +583,7 @@ impl UsbSerialManager {
         port_name: &str,
         frame: ReceiveSerial<Downstream>,
         device_changes: &mut Vec<DeviceChange>,
+        core: Option<&mut FrostCoordinator>,
     ) {
         match frame {
             ReceiveSerial::MagicBytes(_) => {
@@ -729,7 +734,8 @@ impl UsbSerialManager {
                                     self.forget_device_on(port_name, message.from, device_changes);
                                     return;
                                 }
-                                self.handle_announce(
+                                self.register_announcement(
+                                    core,
                                     port_name,
                                     message.from,
                                     SignerIdentity::Frostsnap(FirmwareVersion::new(
@@ -790,7 +796,8 @@ impl UsbSerialManager {
                                     record.insert(message.from, announcement.clone());
                                 }
                                 match announcement_rejection(&announcement, self.signer_protocols) {
-                                    None => self.handle_announce(
+                                    None => self.register_announcement(
+                                        core,
                                         port_name,
                                         message.from,
                                         SignerIdentity::ThirdParty(announcement),
@@ -826,6 +833,27 @@ impl UsbSerialManager {
             }
             _ => { /* unused */ }
         }
+    }
+
+    fn register_announcement(
+        &mut self,
+        core: Option<&mut FrostCoordinator>,
+        port: &str,
+        id: DeviceId,
+        identity: SignerIdentity,
+        changes: &mut Vec<DeviceChange>,
+    ) {
+        if let Some(core) = core {
+            if let Err(error) = identity.record_protocol(core, id) {
+                self.forget_device_on(port, id, changes);
+                changes.push(DeviceChange::ProtocolRejected {
+                    id,
+                    reason: error.to_string(),
+                });
+                return;
+            }
+        }
+        self.handle_announce(port, id, identity, changes);
     }
 
     fn handle_announce(
@@ -1169,6 +1197,10 @@ impl UsbSender {
 
 #[derive(Debug, Clone)]
 pub enum DeviceChange {
+    ProtocolRejected {
+        id: DeviceId,
+        reason: String,
+    },
     Connected {
         id: DeviceId,
         identity: SignerIdentity,

@@ -204,3 +204,37 @@ fn app_bridge_keeps_its_device_set() {
     }
     let _ = mirror;
 }
+
+#[test]
+fn downgrade_is_reported_before_acknowledgement() {
+    let id = DeviceId([7; 33]);
+    let (mut manager, ports) = connection(id);
+    let mut core = FrostCoordinator::new();
+    for _ in 0..10 {
+        manager.poll_with_coordinator(&mut core).unwrap();
+    }
+    let announcement = SignerAnnouncement {
+        protocol: frostsnap_comms::signer_protocol::SIGNER_PROTOCOL_V1,
+        maker: "Acme".into(),
+        model: "S1".into(),
+        software_version: "1".into(),
+    };
+    ports.say("usb", id, DeviceSendBody::AnnounceSigner(announcement));
+    let mut events = vec![];
+    for _ in 0..10 {
+        events.extend(manager.poll_with_coordinator(&mut core).unwrap());
+    }
+    assert!(manager.identity_for_device(id).is_none());
+    assert_eq!(
+        ports
+            .received("usb")
+            .iter()
+            .filter(|b| matches!(b, Some(CoordinatorSendBody::AnnounceAck)))
+            .count(),
+        1
+    );
+    use frostsnap_coordinator::DeviceChange::*;
+    assert!(
+        matches!(events.as_slice(), [Disconnected { id: first }, ProtocolRejected { id: second, .. }] if *first == id && *second == id)
+    );
+}
