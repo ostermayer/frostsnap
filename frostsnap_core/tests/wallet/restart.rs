@@ -129,3 +129,25 @@ fn late_refusal_after_another_party_abandons_can_update_only_its_view() {
     assert!(w.core.take_abandonments().next().is_none());
     assert!(w.core.recv_device_message(last, late.into()).is_err());
 }
+
+#[test]
+fn a_newer_signature_supersedes_an_offline_sync_after_restore() {
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    w.sync(1);
+    let old = w.core.sync_nonce_streams(id, 0).unwrap();
+    let old_reply = w.snapshot();
+    let session = w.start(1);
+    let request = w.request(session);
+    let reply = w.answer(request);
+    w.core.recv_device_message(id, reply).unwrap();
+    let generation = w.core.generation(id);
+    let available = w.core.nonces_available(id);
+    restart(&mut w);
+    assert_eq!(
+        w.core.recv_nonce_sync(id, &old, old_reply),
+        Ok(GenerationEffect::Ignored)
+    );
+    assert_eq!(w.core.generation(id), generation);
+    assert_eq!(w.core.nonces_available(id), available);
+}

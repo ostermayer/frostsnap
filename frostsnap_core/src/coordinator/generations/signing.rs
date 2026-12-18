@@ -187,15 +187,19 @@ impl FrostCoordinator {
         }
         let view = self.view_mut(from)?;
         view.streams.insert(segment.stream_id, segment.clone());
-        // A verified share settles its own stream even when a later reply
-        // has already advanced the cutoff for generation snapshots.
-        view.applied = view.applied.max(order);
-        view.prune_orders();
+        view.advance_order(order);
         Ok(())
     }
 }
 
 impl DeviceView {
+    // A verified share settles its own stream even when a later reply
+    // has already advanced the cutoff for generation snapshots.
+    pub(super) fn advance_order(&mut self, order: u64) {
+        self.applied = self.applied.max(order);
+        self.prune_orders();
+    }
+
     pub(super) fn prune_orders(&mut self) {
         self.sign_orders.retain(|session, order| {
             *order > self.applied || self.reservations.contains_key(session)
