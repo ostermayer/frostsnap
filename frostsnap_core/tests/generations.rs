@@ -285,3 +285,6 @@ fn seed_debug_is_redacted() {
     let seed = frostsnap_core::device_nonces::ChaChaSeed::from_bytes([42; 32]);
     assert_eq!(format!("{seed:?}"), "ChaChaSeed([REDACTED])");
 }
+
+#[path = "generations/refusals.rs"]
+mod refusals;
