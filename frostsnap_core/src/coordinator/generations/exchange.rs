@@ -36,11 +36,6 @@ impl SyncHandle {
     }
 }
 
-enum Source {
-    Live,
-    Offline,
-}
-
 impl DeviceView {
     pub(super) fn restore_syncs(&mut self) {
         self.syncs
@@ -97,17 +92,19 @@ impl FrostCoordinator {
             return false;
         };
         view.syncs.remove(&current.order);
-        self.release_live(&current);
+        if self.release_live(&current) {
+            // Only explicit termination can leave an unlabelled reply to drain.
+            self.sync_exchanges.insert(current.device, None);
+        }
         true
     }
 
     fn release_live(&mut self, ticket: &NonceSync) -> bool {
-        let Some(exchange) = self.sync_exchanges.get_mut(&ticket.device) else {
-            return false;
-        };
-        if exchange.as_ref().is_some_and(|h| h.ticket == *ticket) {
-            *exchange = None;
-            return true;
+        if let Some(Some(live)) = self.sync_exchanges.get(&ticket.device) {
+            if live.ticket == *ticket {
+                self.sync_exchanges.remove(&ticket.device);
+                return true;
+            }
         }
         false
     }
@@ -115,9 +112,10 @@ impl FrostCoordinator {
     /// Only after the old channel has been flushed or destroyed. Until then
     /// even a cancelled exchange owns the next unlabelled reply.
     pub fn nonce_channel_flushed(&mut self, device: DeviceId) {
-        if let Some(Some(live)) = self.sync_exchanges.get(&device) {
-            let ticket = live.ticket;
-            self.end_nonce_sync(&ticket);
+        if let Some(Some(live)) = self.sync_exchanges.remove(&device) {
+            if let Ok(view) = self.view_mut(device) {
+                view.syncs.remove(&live.ticket.order);
+            }
         }
     }
 
@@ -134,7 +132,10 @@ impl FrostCoordinator {
         } else {
             match self.sync_exchanges.get(&from) {
                 Some(Some(live)) => Some(self.sync_reply(live.clone(), reply)?),
-                Some(None) => return Ok(Vec::new()),
+                Some(None) => {
+                    self.sync_exchanges.remove(&from);
+                    return Ok(Vec::new());
+                }
                 None => return Err(GenerationError::InvalidReply),
             }
         };
@@ -191,20 +192,20 @@ impl FrostCoordinator {
 
     // Match the entire wallet-issued ticket. An older offline response
     // may count while the live transport is waiting on a newer order.
-    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> Option<Source> {
-        let view = self.view_mut(ticket.device).ok()?;
-        let saved = view.syncs.get(&ticket.order)?;
+    fn close_sync_attempt(&mut self, ticket: &NonceSync) -> bool {
+        let Ok(view) = self.view_mut(ticket.device) else {
+            return false;
+        };
+        let Some(saved) = view.syncs.get(&ticket.order) else {
+            return false;
+        };
         if saved.ticket != *ticket {
-            return None;
+            return false;
         }
         let cancelled = saved.cancelled();
         view.syncs.remove(&ticket.order);
-        let source = if self.release_live(ticket) {
-            Source::Live
-        } else {
-            Source::Offline
-        };
-        (!cancelled).then_some(source)
+        self.release_live(ticket);
+        !cancelled
     }
 
     /// An offline import supplies its saved wallet ticket even after restart.
@@ -220,9 +221,9 @@ impl FrostCoordinator {
         if ticket.device != from {
             return Err(GenerationError::InvalidReply);
         }
-        let Some(source) = self.close_sync_attempt(ticket) else {
+        if !self.close_sync_attempt(ticket) {
             return Ok(GenerationEffect::Ignored);
-        };
+        }
         if reply.refused.is_some() {
             return Err(GenerationError::InvalidReply);
         }
@@ -230,9 +231,6 @@ impl FrostCoordinator {
         let effect = self.apply_generation(from, ticket.order, ticket.request, reply)?;
         if effect != GenerationEffect::Ignored && !covered {
             return Err(GenerationError::NeedsSync);
-        }
-        if matches!(source, Source::Live) {
-            self.sync_exchanges.remove(&from);
         }
         Ok(effect)
     }

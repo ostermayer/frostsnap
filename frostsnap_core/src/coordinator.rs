@@ -52,7 +52,7 @@ pub struct FrostCoordinator {
     nonce_cache: NonceCache,
     generation_warnings: Vec<DeviceId>,
     abandonments: Vec<SignSessionId>,
-    // A None entry discards further replies to an ended exchange.
+    // A None entry drains one late reply after explicit termination.
     sync_exchanges: BTreeMap<DeviceId, Option<generations::SyncHandle>>,
     mutations: VecDeque<StagedMutation>,
     active_signing_sessions: BTreeMap<SignSessionId, ActiveSignSession>,

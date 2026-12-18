@@ -267,3 +267,6 @@ mod indexes;
 
 #[path = "wallet/retransmit.rs"]
 mod retransmit;
+
+#[path = "wallet/markers.rs"]
+mod markers;
