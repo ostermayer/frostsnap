@@ -145,8 +145,14 @@ impl NonceJobBatch {
 /// This is passed through HMAC to derive the actual ChaChaSeed.
 pub type RatchetSeedMaterial = [u8; 32];
 
-#[derive(bincode::Encode, bincode::Decode, Copy, Clone, Debug, PartialEq)]
+#[derive(bincode::Encode, bincode::Decode, Copy, Clone, PartialEq)]
 pub struct ChaChaSeed([u8; 32]);
+
+impl core::fmt::Debug for ChaChaSeed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ChaChaSeed([REDACTED])")
+    }
+}
 
 impl ChaChaSeed {
     pub fn new(rng: &mut impl RngCore) -> Self {

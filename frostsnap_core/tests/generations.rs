@@ -279,3 +279,9 @@ fn approval_cannot_be_relabelled_by_the_caller() {
 
 #[path = "generations/amounts.rs"]
 mod amounts;
+
+#[test]
+fn seed_debug_is_redacted() {
+    let seed = frostsnap_core::device_nonces::ChaChaSeed::from_bytes([42; 32]);
+    assert_eq!(format!("{seed:?}"), "ChaChaSeed([REDACTED])");
+}
