@@ -236,10 +236,8 @@ impl UsbSerialManager {
         }
         match &mut message.target_destinations {
             Destination::Particular(ids) => ids.retain(|id| allowed.contains(id)),
-            dest @ Destination::All if allowed.len() != self.device_ports.len() => {
-                *dest = Destination::Particular(allowed);
-            }
-            _ => {}
+            // Explicit ids let unqueue_for revoke even a single-version broadcast.
+            dest @ Destination::All => *dest = Destination::Particular(allowed),
         }
     }
 
@@ -1394,3 +1392,6 @@ mod test {
         assert!(manager.registered_devices.is_empty());
     }
 }
+
+#[cfg(test)]
+mod nonce_tests;
