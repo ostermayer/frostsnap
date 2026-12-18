@@ -252,3 +252,21 @@ fn refusal_precedes_an_already_queued_sync() {
     let queued = w.signer.take_generation_jobs().unwrap();
     assert_eq!(w.finish(queued, None), windows);
 }
+
+#[test]
+fn signer_continuity_requires_generation_mode_and_matching_slots() {
+    let mut w = Wallet::new();
+    let token = w.signer.suspend_generation().unwrap();
+    assert!(w.signer.suspend_generation().is_none());
+    assert_eq!(token.generation(), w.live);
+    w.signer.resume_generation(token).unwrap();
+    w.standard();
+    let token = w.signer.suspend_generation().unwrap();
+    w.rotate();
+    assert!(w.signer.resume_generation(token).is_err());
+    w.rotate();
+    let token = w.signer.suspend_generation().unwrap();
+    let mut legacy = w.signer.with_nonce_mode(NonceMode::CoordinatorNamed);
+    assert!(legacy.resume_generation(token).is_err());
+    assert!(legacy.suspend_generation().is_none());
+}

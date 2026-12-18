@@ -18,6 +18,26 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         self
     }
 
+    /// Drop queued work and hand the running process sole authority across a lock.
+    pub fn suspend_generation(&mut self) -> Option<device_nonces::GenerationContinuity> {
+        if self.nonce_mode != NonceMode::SignerGenerations {
+            return None;
+        }
+        self.nonce_slots.suspend_generation()
+    }
+
+    /// Resume only after verifying the sealed bytes against the digest last
+    /// committed by this process. Discard old jobs and never resume a restore.
+    pub fn resume_generation(
+        &mut self,
+        continuity: device_nonces::GenerationContinuity,
+    ) -> Result<(), NoncesUnavailable> {
+        if self.nonce_mode != NonceMode::SignerGenerations {
+            return Err(NoncesUnavailable::InvalidGeneration);
+        }
+        self.nonce_slots.resume_generation(continuity)
+    }
+
     /// Stage this in a transaction. Commit it and discard old jobs before serving messages.
     pub fn open_generation(
         &mut self,

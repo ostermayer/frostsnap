@@ -76,12 +76,8 @@ impl<S: NonceStreamSlot> AbSlots<S> {
         req: SyncNonceStreams,
         refused: Option<SignSessionId>,
     ) -> Result<(), NoncesUnavailable> {
-        if (if refused.is_some() {
-            &self.refusal
-        } else {
-            &self.pending
-        })
-        .is_some()
+        if (refused.is_some() && self.refusal.is_some())
+            || (refused.is_none() && self.pending.is_some())
         {
             return Err(NoncesUnavailable::PendingGeneration);
         }
