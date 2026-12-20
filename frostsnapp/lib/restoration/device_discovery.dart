@@ -8,6 +8,7 @@ import 'package:frostsnap/restoration/state.dart';
 import 'package:frostsnap/restoration/target_device.dart';
 import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/src/rust/api/recovery.dart';
+import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_key_mismatch.dart';
 
 class RecoveryFlowWithDiscovery extends StatefulWidget {
@@ -67,7 +68,13 @@ class DeviceDiscoveryWidget extends StatefulWidget {
 class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
   StreamSubscription<WaitForSingleDeviceState>? _stateSubscription;
   WaitForSingleDeviceState? _currentState;
-  String? _errorMessage;
+
+  /// Kept together so the title and button always match the message: a
+  /// refused share and a check that failed call for different ones.
+  ({String title, String message, String retry})? _error;
+
+  // A route on its way out is still mounted until its exit animation ends.
+  bool get _onScreen => mounted && (ModalRoute.of(context)?.isActive ?? false);
 
   @override
   void initState() {
@@ -114,11 +121,34 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
   }
 
   Future<void> _handleDeviceWithShare(deviceId, RecoverShare share) async {
-    final error = await _validateShare(share);
-
-    if (error != null) {
+    final String? error;
+    try {
+      error = await _validateShare(share);
+    } catch (e) {
+      if (!_onScreen) return;
       setState(() {
-        _errorMessage = error;
+        _error = (
+          title: "Couldn't check this device",
+          // The error is often a raw platform or bridge message, so it goes
+          // after what to do, on its own line.
+          message:
+              'Try again. If it keeps failing, plug in another device and '
+              'try again.\n\n${displayExceptionMessage(e)}',
+          retry: 'Try Again',
+        );
+      });
+      return;
+    }
+    // The user may have left while the check ran.
+    if (!_onScreen) return;
+
+    if (error case final message?) {
+      setState(() {
+        _error = (
+          title: 'Incompatible Device',
+          message: message,
+          retry: 'Try Another Device',
+        );
       });
       return;
     }
@@ -191,9 +221,7 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return FullscreenDialogScaffold(
-      title: Text(
-        _errorMessage != null ? 'Incompatible Device' : 'Restore from device',
-      ),
+      title: Text(_error?.title ?? 'Restore from device'),
       leading: IconButton(
         icon: Icon(Icons.arrow_back_rounded),
         onPressed: () => Navigator.of(context).pop(),
@@ -204,8 +232,8 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
   }
 
   Widget _buildContent(ThemeData theme) {
-    if (_errorMessage != null) {
-      return _buildErrorCard(theme);
+    if (_error case final error?) {
+      return _buildErrorCard(theme, error);
     }
 
     return switch (_currentState) {
@@ -216,7 +244,10 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
     };
   }
 
-  Widget _buildErrorCard(ThemeData theme) {
+  Widget _buildErrorCard(
+    ThemeData theme,
+    ({String title, String message, String retry}) error,
+  ) {
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 400),
       child: Column(
@@ -224,9 +255,9 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
         children: [
           Icon(Icons.error_outline, size: 64, color: theme.colorScheme.error),
           const SizedBox(height: 16),
-          Text('Incompatible Device', style: theme.textTheme.headlineSmall),
+          Text(error.title, style: theme.textTheme.headlineSmall),
           const SizedBox(height: 12),
-          Text(_errorMessage!, textAlign: TextAlign.center),
+          Text(error.message, textAlign: TextAlign.center),
           const SizedBox(height: 24),
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -236,10 +267,10 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
                 onPressed: () {
                   setState(() {
                     startSubscription();
-                    _errorMessage = null;
+                    _error = null;
                   });
                 },
-                child: const Text('Try Another Device'),
+                child: Text(error.retry),
               ),
               FilledButton(
                 onPressed: () {
