@@ -271,10 +271,9 @@ includes OpenFROST generations for coordinators that enable it.
 
 ### OpenFROST generations and reply order
 
-A coordinator records each send to a signer, including exact resends. The signer returns
-the same session id for each copy. Replies to an exact retransmission are matched to its sends oldest first.
-A valid share or refusal retires one send. A resend uses the original nonce reservation.
-A delayed reply cannot use a newer send's order to supersede an intervening reply.
+An exact resend of a sign request is the same request. It gets no place of its own in the reply
+order. The coordinator judges every reply to it, share or refusal, as a reply to the first send.
+A reply to a resend never overrules a reply to a request sent in between.
 
 ### What v1 promises
 
