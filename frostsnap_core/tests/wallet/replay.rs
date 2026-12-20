@@ -88,3 +88,63 @@ fn check_conflict(w: &mut Wallet, id: DeviceId, mut reply: DeviceSigning) {
     signature_shares[1] = signature_shares[0];
     assert!(w.core.recv_device_message(id, reply.into()).is_err());
 }
+
+fn malformed_windows(reply: &DeviceSigning) -> Vec<DeviceSigning> {
+    let mut variants = Vec::new();
+    let DeviceSigning::SignatureShare {
+        replenish_nonces: Some(original),
+        ..
+    } = reply
+    else {
+        panic!("expected replenishment");
+    };
+    let mut stream = original.clone();
+    stream.stream_id.0[0] ^= 1;
+    let mut index = original.clone();
+    index.index += 1;
+    let mut short = original.clone();
+    short.nonces.pop_back().unwrap();
+    for replacement in [None, Some(stream), Some(index), Some(short)] {
+        let mut bad = reply.clone();
+        let DeviceSigning::SignatureShare {
+            replenish_nonces, ..
+        } = &mut bad
+        else {
+            unreachable!();
+        };
+        *replenish_nonces = replacement;
+        variants.push(bad);
+    }
+    variants
+}
+
+fn check_windows(w: &mut Wallet, id: DeviceId, reply: &DeviceSigning) {
+    let before = w.core.clone();
+    for bad in malformed_windows(reply) {
+        assert!(w.core.recv_device_message(id, bad.into()).is_err());
+        assert!(w.core == before);
+    }
+    check_replay(w, id, reply);
+}
+
+#[test]
+fn active_replay_checks_the_original_window() {
+    let mut w = Wallet::new(2);
+    w.sync(2);
+    let id = w.id();
+    let session = w.start(2);
+    let reply = sign(&mut w, id, session);
+    check_windows(&mut w, id, &reply);
+}
+
+#[test]
+fn finished_replay_checks_the_original_window_after_the_stream_moves() {
+    let mut w = Wallet::new(1);
+    w.sync(2);
+    let id = w.id();
+    let session = w.start(2);
+    let reply = sign(&mut w, id, session);
+    let next = w.start(1);
+    sign(&mut w, id, next);
+    check_windows(&mut w, id, &reply);
+}

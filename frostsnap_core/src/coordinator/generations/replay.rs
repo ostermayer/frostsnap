@@ -46,15 +46,41 @@ impl FrostCoordinator {
         }
     }
 
-    pub(in crate::coordinator) fn repeats_finished_shares(
+    pub(in crate::coordinator) fn check_share_replay(
         &self,
         session: SignSessionId,
         from: DeviceId,
         shares: &[SignatureShare],
-    ) -> bool {
-        let Some(done) = self.finished_signing_sessions.get(&session) else {
-            return false;
+        segment: Option<&NonceStreamSegment>,
+    ) -> Result<bool, GenerationError> {
+        let init = if let Some(active) = self.active_signing_sessions.get(&session) {
+            if !active.repeats_shares(from, shares) {
+                return Ok(false);
+            }
+            self.share_sender(active, from)
+                .ok_or(GenerationError::InvalidReply)?;
+            &active.init
+        } else {
+            let done = self
+                .finished_signing_sessions
+                .get(&session)
+                .ok_or(GenerationError::InvalidReply)?;
+            if !self.repeats_finished_shares(session, done, from, shares) {
+                return Err(GenerationError::InvalidReply);
+            }
+            &done.init
         };
+        init.checked_replenishment(from, segment)?;
+        Ok(true)
+    }
+
+    fn repeats_finished_shares(
+        &self,
+        session: SignSessionId,
+        done: &FinishedSignSession,
+        from: DeviceId,
+        shares: &[SignatureShare],
+    ) -> bool {
         if !done.init.nonces.contains_key(&from) || shares.len() != done.signatures.len() {
             return false;
         }

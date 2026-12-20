@@ -179,26 +179,40 @@ impl FrostCoordinator {
         segment: Option<&NonceStreamSegment>,
     ) -> Result<(), GenerationError> {
         let order = self.sent_order(from, session)?;
-        let segment = segment.ok_or(GenerationError::InvalidWindow)?;
         let active = &self.active_signing_sessions[&session];
         if active.received_from().any(|id| id == from) {
             return Err(GenerationError::InvalidReply);
         }
-        let reserved = active
-            .init
-            .nonces
-            .get(&from)
-            .ok_or(GenerationError::InvalidReply)?;
-        if segment.stream_id != reserved.stream_id
-            || reserved.index.checked_add(active.progress.len() as u32) != Some(segment.index)
-            || !sync::valid_window(segment, NONCE_BATCH_SIZE)
-        {
-            return Err(GenerationError::InvalidWindow);
-        }
+        let segment = active.init.checked_replenishment(from, segment)?;
         let view = self.view_mut(from)?;
         view.streams.insert(segment.stream_id, segment.clone());
         view.advance_order(order);
         Ok(())
+    }
+}
+
+impl StartSign {
+    // A late replay still refers to this reservation, even after a later
+    // session has advanced the stream or the signer has rotated generations.
+    pub(super) fn checked_replenishment<'a>(
+        &self,
+        from: DeviceId,
+        segment: Option<&'a NonceStreamSegment>,
+    ) -> Result<&'a NonceStreamSegment, GenerationError> {
+        let invalid = GenerationError::InvalidWindow;
+        let segment = segment.ok_or(invalid)?;
+        let reserved = self
+            .nonces
+            .get(&from)
+            .ok_or(GenerationError::InvalidReply)?;
+        let count = u32::try_from(self.group_request.n_signatures()).map_err(|_| invalid)?;
+        if segment.stream_id != reserved.stream_id
+            || reserved.index.checked_add(count) != Some(segment.index)
+            || !sync::valid_window(segment, NONCE_BATCH_SIZE)
+        {
+            return Err(invalid);
+        }
+        Ok(segment)
     }
 }
 

@@ -923,7 +923,17 @@ impl FrostCoordinator {
                 },
             ) => {
                 let legacy = self.signer_protocol(from) == generations::SignerProtocol::V1;
-                if !legacy && self.repeats_finished_shares(session_id, from, signature_shares) {
+                if !legacy
+                    && self
+                        .check_share_replay(
+                            session_id,
+                            from,
+                            signature_shares,
+                            replenish_nonces.as_ref(),
+                        )
+                        .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?
+                {
+                    // The original reply already settled the window and notified the wallet.
                     return Ok(Vec::new());
                 }
                 let active_sign_session = self.active_signing_sessions.get(&session_id).ok_or(
@@ -944,11 +954,6 @@ impl FrostCoordinator {
 
                 if signature_shares.len() != n_signatures {
                     return Err(Error::coordinator_invalid_message(message_kind, format!("signer did not provide the right number of signature shares. Got {}, expected {}", signature_shares.len(), sessions.len())));
-                }
-
-                if !legacy && active_sign_session.repeats_shares(from, signature_shares) {
-                    // The original reply already settled the nonce window and notified the wallet.
-                    return Ok(outgoing);
                 }
 
                 for (session_progress, signature_share) in sessions.iter().zip(signature_shares) {
