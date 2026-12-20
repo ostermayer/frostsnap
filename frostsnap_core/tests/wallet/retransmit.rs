@@ -151,3 +151,74 @@ fn refusal_after_completion_leaves_the_finished_session_intact() {
     );
     assert!(w.core == before);
 }
+
+fn receive_twice(w: &mut Wallet, id: DeviceId, first: DeviceSigning, second: DeviceSigning) {
+    let bytes =
+        |msg: &DeviceSigning| bincode::encode_to_vec(msg, bincode::config::standard()).unwrap();
+    assert!(bytes(&first) == bytes(&second));
+    w.core.recv_device_message(id, first.into()).unwrap();
+    let before = w.core.clone();
+    let events = w.core.recv_device_message(id, second.into()).unwrap();
+    assert!(events.is_empty());
+    assert!(w.core == before);
+}
+
+#[test]
+fn exact_share_replay_and_late_refusal_still_allow_completion() {
+    let mut w = Wallet::new(2);
+    w.sync(1);
+    let a = w.id();
+    let b = *w.signers.keys().next_back().unwrap();
+    let session = w.start(1);
+    let first = send(&mut w, a, session);
+    let retry = send(&mut w, a, session);
+    let hello = w.snapshot();
+    w.hello(HelloSource::Live, hello);
+    let last = send(&mut w, a, session);
+    let share = w.deliver(a, first);
+    let duplicate = w.deliver(a, retry);
+    receive_twice(&mut w, a, share, duplicate);
+    let refusal = rotate_and_refuse(&mut w, a, last);
+    let before = w.core.clone();
+    assert_eq!(
+        w.core.recv_generation_refusal(a, refusal),
+        Ok(GenerationEffect::Ignored)
+    );
+    assert!(w.core == before);
+    assert!(w
+        .core
+        .active_signing_sessions_by_ssid()
+        .contains_key(&session));
+    let request = send(&mut w, b, session);
+    let reply = w.deliver(b, request);
+    w.core.recv_device_message(b, reply.into()).unwrap();
+    assert!(w.core.finished_signing_sessions().contains_key(&session));
+}
+
+#[test]
+fn a_share_replay_must_match_every_recorded_item() {
+    let mut w = Wallet::new(2);
+    w.sync(2);
+    let id = w.id();
+    let session = w.start(2);
+    let first = send(&mut w, id, session);
+    let retry = send(&mut w, id, session);
+    let share = w.deliver(id, first);
+    let duplicate = w.deliver(id, retry);
+    let mut conflict = duplicate.clone();
+    let DeviceSigning::SignatureShare {
+        signature_shares, ..
+    } = &mut conflict
+    else {
+        panic!("expected two shares");
+    };
+    assert_ne!(signature_shares[0], signature_shares[1]);
+    signature_shares[1] = signature_shares[0];
+    w.core.recv_device_message(id, share.into()).unwrap();
+    let before = w.core.clone();
+    assert!(w.core.recv_device_message(id, conflict.into()).is_err());
+    assert!(w.core == before);
+    let events = w.core.recv_device_message(id, duplicate.into()).unwrap();
+    assert!(events.is_empty());
+    assert!(w.core == before);
+}

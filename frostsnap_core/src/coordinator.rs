@@ -942,6 +942,12 @@ impl FrostCoordinator {
                     return Err(Error::coordinator_invalid_message(message_kind, format!("signer did not provide the right number of signature shares. Got {}, expected {}", signature_shares.len(), sessions.len())));
                 }
 
+                let legacy = self.signer_protocol(from) == generations::SignerProtocol::V1;
+                if !legacy && active_sign_session.repeats_shares(from, signature_shares) {
+                    // The original reply already settled the nonce window and notified the wallet.
+                    return Ok(outgoing);
+                }
+
                 for (session_progress, signature_share) in sessions.iter().zip(signature_shares) {
                     let session = &session_progress.sign_session;
                     let xonly_frost_key = &session_progress.tweaked_frost_key();
@@ -969,7 +975,6 @@ impl FrostCoordinator {
                     }
                 }
 
-                let legacy = self.signer_protocol(from) == generations::SignerProtocol::V1;
                 if !legacy {
                     self.accept_replenishment(from, session_id, replenish_nonces.as_ref())
                         .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;

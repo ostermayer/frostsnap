@@ -32,6 +32,16 @@ impl FrostCoordinator {
 }
 
 impl ActiveSignSession {
+    pub(super) fn repeats_shares(&self, from: DeviceId, shares: &[SignatureShare]) -> bool {
+        !shares.is_empty()
+            && shares.len() == self.progress.len()
+            && self
+                .progress
+                .iter()
+                .zip(shares)
+                .all(|(item, share)| item.signature_shares.get(&from) == Some(share))
+    }
+
     // Older logs could contain two devices with the same index. Check the
     // entire selection again before combining even if every device replied.
     pub(super) fn combine_shares(
