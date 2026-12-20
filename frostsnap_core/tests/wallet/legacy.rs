@@ -61,3 +61,67 @@ fn assert_consumed(c: &FrostCoordinator, endpoint: u32) {
         if up_to_but_not_including == endpoint
     )));
 }
+
+#[test]
+fn v1_segment_empty_at_zero_or_far_away_changes_nothing() {
+    let original = Wallet::new(1).snapshot().segments.remove(0);
+    assert_eq!(original.index, 0);
+    let mut current = original.clone();
+    for index in [0, u32::MAX] {
+        let mut empty = original.clone();
+        empty.index = index;
+        empty.nonces.clear();
+        assert!(current.check_can_extend(&empty).is_ok());
+        assert_eq!(current.extend(empty), Ok(false));
+        assert_eq!(current, original);
+    }
+}
+
+#[test]
+fn v1_segment_empty_on_a_new_stream_does_not_create_a_cache_entry() {
+    let mut w = Wallet::new(1);
+    let mut empty = w.snapshot().segments.remove(0);
+    empty.nonces.clear();
+    let mut c = FrostCoordinator::new();
+    let before = c.clone();
+    deliver(&mut c, w.id(), empty);
+    assert!(c == before);
+}
+
+#[test]
+fn v1_segment_disjoint_and_shorter_returns_an_error() {
+    let mut w = Wallet::new(1);
+    let mut current = w.snapshot().segments.remove(0);
+    let original = current.clone();
+    let mut shorter = original.clone();
+    shorter.index = original.index_after_last().unwrap() + 1;
+    shorter.nonces.pop_back().unwrap();
+    assert!(current.check_can_extend(&shorter).is_err());
+    assert!(current.extend(shorter.clone()).is_err());
+    assert_eq!(current, original);
+    let mut c = FrostCoordinator::new();
+    deliver(&mut c, w.id(), current);
+    let before = c.clone();
+    let update = DeviceSigning::NonceResponse {
+        segments: vec![shorter],
+    };
+    assert!(c.recv_device_message(w.id(), update.into()).is_err());
+    assert!(c == before);
+}
+
+#[test]
+fn v1_segment_extension_preserves_overlaps_and_adjacent_ranges() {
+    let expected = Wallet::new(1).snapshot().segments.remove(0);
+    let slice = |start: usize, end: usize| NonceStreamSegment {
+        stream_id: expected.stream_id,
+        index: start as u32,
+        nonces: expected.nonces.range(start..end).copied().collect(),
+    };
+    let mut current = slice(3, 7);
+    assert_eq!(current.extend(slice(1, 5)), Ok(true));
+    assert_eq!(current.extend(slice(0, 1)), Ok(true));
+    assert_eq!(current.extend(slice(7, 9)), Ok(true));
+    assert_eq!(current.extend(slice(3, 8)), Ok(false));
+    assert_eq!(current.extend(slice(6, expected.nonces.len())), Ok(true));
+    assert_eq!(current, expected);
+}

@@ -34,6 +34,10 @@ impl NonceCache {
         device_id: DeviceId,
         new_segment: NonceStreamSegment,
     ) -> Result<bool, NonceSegmentIncompatible> {
+        // A no-op must not leave an unlogged stream in the cache.
+        if new_segment.nonces.is_empty() {
+            return Ok(false);
+        }
         let nonce_segments = self.by_device.entry(device_id).or_default();
 
         let segment = nonce_segments

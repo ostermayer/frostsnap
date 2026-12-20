@@ -53,58 +53,44 @@ impl NonceStreamSegment {
         true
     }
 
-    fn _extend(
-        &self,
-        other: NonceStreamSegment,
-    ) -> Result<NonceStreamSegment, NonceSegmentIncompatible> {
-        let mut curr = self.clone();
+    fn _extend(&self, other: Self) -> Result<Self, NonceSegmentIncompatible> {
+        use NonceSegmentIncompatible::*;
         if self.stream_id != other.stream_id {
-            return Err(NonceSegmentIncompatible::StreamIdDontMatch);
+            return Err(StreamIdDontMatch);
         }
-        other
-            .index_after_last()
-            .ok_or(NonceSegmentIncompatible::Overflows)?;
-
-        let connect = if other.index > curr.index {
-            curr.index + self.nonces.len() as u32 >= other.index
-        } else {
-            other.index + other.nonces.len() as u32 >= curr.index
-        };
-
-        if !connect || curr.nonces.is_empty() {
-            return Ok(if curr.nonces.len() > other.nonces.len() {
-                debug_assert!(false, "was unable to extend update");
-                curr
-            } else {
-                other
-            });
+        if other.nonces.is_empty() {
+            return Ok(self.clone());
+        }
+        let end = self.index_after_last().ok_or(Overflows)?;
+        let other_end = other.index_after_last().ok_or(Overflows)?;
+        if self.nonces.is_empty() || other.index > end || self.index > other_end {
+            if self.nonces.len() > other.nonces.len() {
+                return Err(ShorterDisjointSegment);
+            }
+            return Ok(other);
         }
 
-        let new_start = self.index.min(other.index);
-        let mut curr_end = self.index_after_last().expect("invariant") - 1;
-        let other_end = other.index_after_last().unwrap() - 1;
-        let new_end = curr_end.max(other_end);
+        Ok(self.merge_connected(&other, end))
+    }
 
-        while curr.index > new_start {
-            curr.index -= 1;
-            let other_nonce = other.get_nonce(curr.index).expect("must exist");
-            curr.nonces.push_front(other_nonce);
+    fn merge_connected(&self, other: &Self, end: u32) -> Self {
+        // Retain the cached nonces on overlap. Exclusive endpoints also
+        // cover adjacent windows without subtracting one from an index.
+        let prefix = self.index.saturating_sub(other.index) as usize;
+        let suffix = end.saturating_sub(other.index) as usize;
+        let nonces = other
+            .nonces
+            .iter()
+            .take(prefix)
+            .chain(&self.nonces)
+            .chain(other.nonces.iter().skip(suffix))
+            .copied()
+            .collect();
+        Self {
+            stream_id: self.stream_id,
+            index: self.index.min(other.index),
+            nonces,
         }
-
-        while curr_end < new_end {
-            curr_end += 1;
-            let other_nonce = other.get_nonce(curr_end).expect("must exist");
-            curr.nonces.push_back(other_nonce);
-        }
-
-        assert_eq!(curr.index, new_start, "should start at the right place now");
-        assert_eq!(
-            curr.index_after_last().unwrap() - 1,
-            new_end,
-            "should end at the right place now"
-        );
-
-        Ok(curr)
     }
 
     pub fn extend(&mut self, other: NonceStreamSegment) -> Result<bool, NonceSegmentIncompatible> {
@@ -123,18 +109,13 @@ impl NonceStreamSegment {
         self._extend(other.clone())?;
         Ok(())
     }
-
-    fn get_nonce(&self, index: u32) -> Option<binonce::Nonce> {
-        self.nonces
-            .get(index.checked_sub(self.index)? as usize)
-            .copied()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NonceSegmentIncompatible {
     StreamIdDontMatch,
     Overflows,
+    ShorterDisjointSegment,
 }
 
 impl core::fmt::Display for NonceSegmentIncompatible {
@@ -142,6 +123,10 @@ impl core::fmt::Display for NonceSegmentIncompatible {
         use NonceSegmentIncompatible::*;
         match self {
             StreamIdDontMatch => write!(f, "stream ids for nonce segments didn't match"),
+            ShorterDisjointSegment => write!(
+                f,
+                "a shorter disjoint segment cannot replace the cached nonces"
+            ),
             Overflows => write!(f, "the segment we are trying to connect overflows"),
         }
     }
