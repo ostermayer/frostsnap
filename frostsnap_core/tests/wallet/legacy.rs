@@ -232,3 +232,35 @@ fn v1_overflow_on_a_new_stream_in_a_share_is_rejected() {
         segment.index = u32::MAX;
     });
 }
+
+fn reject_address_request(purpose: KeyPurpose) {
+    let mut rng = StdRng::seed_from_u64(23);
+    let mut env = env::TestEnv::default();
+    let mut run = Run::start_after_keygen(1, 1, &mut env, &mut rng, purpose);
+    let id = run.coordinator.iter_keys().next().unwrap().key_id;
+    let request = run
+        .coordinator
+        .verify_address(id, frostsnap_core::tweak::NormalIndex::ZERO)
+        .unwrap();
+    let before = run.devices.clone();
+    run.extend(request);
+    assert!(matches!(
+        run.run_until_finished(&mut env, &mut rng),
+        Err(frostsnap_core::Error::InvalidMessage {
+            kind: "VerifyAddress",
+            ..
+        })
+    ));
+    assert!(env.verification_requests.is_empty());
+    assert_eq!(run.devices, before);
+}
+
+#[test]
+fn v1_verify_address_rejects_a_nostr_key() {
+    reject_address_request(KeyPurpose::Nostr);
+}
+
+#[test]
+fn v1_verify_address_rejects_a_test_key() {
+    reject_address_request(KeyPurpose::Test);
+}

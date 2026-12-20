@@ -412,17 +412,18 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
                 derivation_index,
             }) => {
                 let key_id = master_appkey.key_id();
-                // check we actually know about this key
-                let _key_data = self
-                    .keys
-                    .get(&key_id)
-                    .ok_or_else(|| {
-                        Error::signer_invalid_message(
-                            &message,
-                            format!("device doesn't have key for {key_id}"),
-                        )
-                    })?
-                    .clone();
+                let key = self.keys.get(&key_id).ok_or_else(|| {
+                    Error::signer_invalid_message(
+                        &message,
+                        format!("device doesn't have key for {key_id}"),
+                    )
+                })?;
+                let network = key.purpose.bitcoin_network().ok_or_else(|| {
+                    Error::signer_invalid_message(
+                        &message,
+                        "address verification requires a Bitcoin key",
+                    )
+                })?;
 
                 let bip32_path = tweak::BitcoinBip32Path::external(derivation_index);
                 let spk = bitcoin_transaction::LocalSpk {
@@ -430,12 +431,8 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
                     bip32_path,
                 };
 
-                let network = self
-                    .wallet_network(key_id)
-                    .expect("cannot verify address on key that doesn't support bitcoin");
-
-                let address =
-                    bitcoin::Address::from_script(&spk.spk(), network).expect("has address form");
+                let address = bitcoin::Address::from_script(&spk.spk(), network)
+                    .map_err(|err| Error::signer_invalid_message(&message, err))?;
 
                 Ok(vec![DeviceSend::ToUser(Box::new(
                     DeviceToUserMessage::VerifyAddress {
