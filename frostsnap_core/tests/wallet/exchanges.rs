@@ -1,8 +1,8 @@
 use super::*;
-use frostsnap_core::coordinator::{CoordinatorSend, CoordinatorToUserMessage};
+use frostsnap_core::message::DeviceToCoordinatorMessage;
 
 #[test]
-fn refusal_of_a_resend_abandons_a_partially_signed_session() {
+fn refusal_of_a_resend_after_a_share_keeps_the_session() {
     let mut w = Wallet::new(2);
     w.sync(1);
     let id = w.id();
@@ -13,12 +13,18 @@ fn refusal_of_a_resend_abandons_a_partially_signed_session() {
     w.core.recv_device_message(id, answer).unwrap();
     assert!(w.core.get_sign_session(session).is_some());
     w.rotate();
-    let refusal = w.answer(retry);
-    let events = w.core.recv_device_message(id, refusal).unwrap();
-    assert!(events.iter().any(|event| matches!(event,
-        CoordinatorSend::ToUser(CoordinatorToUserMessage::SigningAbandoned { session_id })
-            if *session_id == session)));
-    assert!(w.core.get_sign_session(session).is_none());
+    let DeviceToCoordinatorMessage::Signing(DeviceSigning::GenerationNonces(refusal)) =
+        w.answer(retry)
+    else {
+        panic!("expected refusal");
+    };
+    let before = w.core.clone();
+    assert_eq!(
+        w.core.recv_generation_refusal(id, refusal),
+        Ok(GenerationEffect::Ignored)
+    );
+    assert!(w.core == before);
+    assert!(w.core.get_sign_session(session).is_some());
     assert!(!w.core.finished_signing_sessions().contains_key(&session));
 }
 

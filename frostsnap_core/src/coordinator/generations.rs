@@ -94,7 +94,7 @@ pub(crate) struct DeviceView {
     syncs: BTreeMap<u64, SyncHandle>,
     applied: u64,
     reservations: BTreeMap<SignSessionId, Reservation>,
-    sign_orders: BTreeMap<SignSessionId, VecDeque<u64>>,
+    sign_orders: BTreeMap<SignSessionId, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]

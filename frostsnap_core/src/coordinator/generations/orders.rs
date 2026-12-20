@@ -9,28 +9,11 @@ impl DeviceView {
     }
 
     pub(super) fn prune_orders(&mut self) {
-        // Keep stale prefixes while a later send can still count. Dropping
-        // the prefix would give a delayed reply the later send's order.
-        self.sign_orders.retain(|session, orders| {
-            self.reservations.contains_key(session)
-                || orders.back().is_some_and(|order| *order > self.applied)
+        // A late refusal can still update this signer after a different
+        // signer caused the session to be abandoned.
+        self.sign_orders.retain(|session, order| {
+            self.reservations.contains_key(session) || *order > self.applied
         });
-    }
-
-    pub(super) fn oldest_send(&self, session: SignSessionId) -> Option<u64> {
-        self.sign_orders.get(&session)?.front().copied()
-    }
-
-    pub(super) fn retire_send(&mut self, session: SignSessionId, order: u64) {
-        // Applying the snapshot may already have pruned an abandoned session.
-        if let Some(orders) = self.sign_orders.get_mut(&session) {
-            if orders.front() == Some(&order) {
-                orders.pop_front();
-            }
-            if orders.is_empty() {
-                self.sign_orders.remove(&session);
-            }
-        }
     }
 
     pub(super) fn mark_sent(
@@ -45,22 +28,18 @@ impl DeviceView {
         }
         let req = &request.device_sign_req;
         let digest = req.request_digest(session).map_err(|_| invalid)?;
-        let first = reservation.sent_digest.is_none();
-        match reservation.sent_digest {
-            Some(saved) if saved != digest => return Err(invalid),
-            Some(_) => {}
-            None => self.check_reservation(request)?,
+        if let Some(saved) = reservation.sent_digest {
+            // The reply cannot distinguish an exact resend from the first send.
+            return (saved == digest).then_some(false).ok_or(invalid);
         }
+        self.check_reservation(request)?;
         let order = self.issue()?;
         self.reservations
             .get_mut(&session)
             .ok_or(invalid)?
             .sent_digest = Some(digest);
-        self.sign_orders
-            .entry(session)
-            .or_default()
-            .push_back(order);
-        Ok(first)
+        self.sign_orders.insert(session, order);
+        Ok(true)
     }
 
     fn check_reservation(&self, request: &RequestSign) -> Result<(), GenerationError> {

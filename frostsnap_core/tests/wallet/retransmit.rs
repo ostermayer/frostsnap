@@ -78,7 +78,76 @@ fn a_delayed_refusal_cannot_borrow_an_order_after_a_live_hello() {
     assert!(w.core.get_sign_session(session).is_some());
     assert_eq!(
         w.core.recv_generation_refusal(id, delayed),
-        Ok(GenerationEffect::Applied)
+        Ok(GenerationEffect::Ignored)
     );
+    assert!(w.core.get_sign_session(session).is_some());
+}
+
+#[test]
+fn many_resends_keep_the_first_order_and_leave_the_counter_unchanged() {
+    const RESENDS: usize = 256;
+    let mut w = Wallet::new(1);
+    let id = w.id();
+    w.sync(1);
+    let session = w.start(1);
+    let first = w.request(session);
+    let mut once = w.core.clone();
+    for _ in 0..RESENDS {
+        assert!(w.request(session) == first);
+    }
+    let unchanged = w.core == once;
+    // Probe the issued counter with the next ticket after freeing the stream.
+    w.core.cancel_sign_session(session);
+    once.cancel_sign_session(session);
+    assert_eq!(
+        w.core.sync_nonce_streams(id, 1).unwrap(),
+        once.sync_nonce_streams(id, 1).unwrap()
+    );
+    assert!(unchanged);
+}
+
+#[test]
+fn a_resend_does_not_give_a_refusal_priority_over_an_intervening_hello() {
+    let mut w = Wallet::new(1);
+    w.sync(1);
+    let id = w.id();
+    let session = w.start(1);
+    send(&mut w, id, session);
+    let live = w.snapshot();
+    let generation = live.generation;
+    w.hello(HelloSource::Live, live);
+    let retry = send(&mut w, id, session);
+    let refused = rotate_and_refuse(&mut w, id, retry);
+    assert_eq!(
+        w.core.recv_generation_refusal(id, refused),
+        Ok(GenerationEffect::Ignored)
+    );
+    assert_eq!(w.core.generation(id), Some(generation));
     assert!(w.core.get_sign_session(session).is_none());
+}
+
+#[test]
+fn refusal_after_completion_leaves_the_finished_session_intact() {
+    let mut w = Wallet::new(1);
+    w.sync(1);
+    let id = w.id();
+    let session = w.start(1);
+    let first = send(&mut w, id, session);
+    let retry = send(&mut w, id, session);
+    let answer = w.deliver(id, first);
+    w.core.recv_device_message(id, answer.into()).unwrap();
+    assert!(w.core.finished_signing_sessions().contains_key(&session));
+    let refused = rotate_and_refuse(&mut w, id, retry);
+    let before = w.core.clone();
+    assert_eq!(
+        w.core.recv_generation_refusal(id, refused.clone()),
+        Ok(GenerationEffect::Ignored)
+    );
+    let mut malformed = refused;
+    malformed.segments.clear();
+    assert_eq!(
+        w.core.recv_generation_refusal(id, malformed),
+        Err(GenerationError::InvalidReply)
+    );
+    assert!(w.core == before);
 }

@@ -92,8 +92,8 @@ impl FrostCoordinator {
         Ok((request, consume))
     }
 
-    /// Call at each send. Exact retransmissions share a nonce reservation
-    /// but each has its own place in the reply order.
+    /// Call at each send. Exact resends reuse the first send's nonce
+    /// reservation and reply order.
     pub fn try_request_device_sign(
         &mut self,
         session_id: SignSessionId,
@@ -132,7 +132,19 @@ impl FrostCoordinator {
         {
             return Err(invalid);
         }
-        view.oldest_send(session).ok_or(invalid)
+        view.sign_orders.get(&session).copied().ok_or(invalid)
+    }
+
+    fn share_received(&self, session: SignSessionId, from: DeviceId) -> bool {
+        // A finished session retains its selection. Completion required a
+        // verified share from each of those devices.
+        self.active_signing_sessions
+            .get(&session)
+            .is_some_and(|s| s.received_from().any(|id| id == from))
+            || self
+                .finished_signing_sessions
+                .get(&session)
+                .is_some_and(|s| s.init.nonces.contains_key(&from))
     }
 
     pub fn recv_generation_refusal(
@@ -143,12 +155,9 @@ impl FrostCoordinator {
         let session = reply.refused.ok_or(GenerationError::InvalidReply)?;
         // Abandonment releases reservations on every device. Another
         // signer's outstanding reply can still teach us its generation.
-        let settled = self
-            .active_signing_sessions
-            .get(&session)
-            .is_some_and(|s| s.received_from().any(|id| id == from));
+        let settled = self.share_received(session, from);
         let view = self.view(from)?;
-        let Some(order) = view.oldest_send(session) else {
+        let Some(&order) = view.sign_orders.get(&session) else {
             if settled {
                 view.validate(&reply, SyncNonceStreams::default())?;
                 return Ok(GenerationEffect::Ignored);
@@ -156,7 +165,6 @@ impl FrostCoordinator {
             return Err(GenerationError::InvalidReply);
         };
         let effect = self.apply_generation(from, order, SyncNonceStreams::default(), reply)?;
-        self.view_mut(from)?.retire_send(session, order);
         if effect == GenerationEffect::Ignored && !settled {
             self.abandon_generation_session(session);
         }
@@ -188,7 +196,6 @@ impl FrostCoordinator {
             return Err(GenerationError::InvalidWindow);
         }
         let view = self.view_mut(from)?;
-        view.retire_send(session, order);
         view.streams.insert(segment.stream_id, segment.clone());
         view.advance_order(order);
         Ok(())
