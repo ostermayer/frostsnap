@@ -60,7 +60,9 @@ fn replay_has_the_same_digest_shares_and_single_replenishment() {
     let bytes = |a| bincode::encode_to_vec(a, bincode::config::standard()).unwrap();
     assert_eq!(bytes(&first), bytes(&second));
     w.core.recv_device_message(id, second).unwrap();
-    assert!(w.core.recv_device_message(id, first).is_err());
+    let before = w.core.clone();
+    let events = w.core.recv_device_message(id, first).unwrap();
+    assert!(events.is_empty() && w.core == before);
     assert_eq!(
         w.core.finished_signing_sessions()[&session]
             .signatures

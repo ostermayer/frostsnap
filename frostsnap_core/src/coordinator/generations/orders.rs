@@ -28,16 +28,13 @@ impl DeviceView {
         }
         let req = &request.device_sign_req;
         let digest = req.request_digest(session).map_err(|_| invalid)?;
-        if let Some(saved) = reservation.sent_digest {
+        if let Some(saved) = reservation.digest {
             // The reply cannot distinguish an exact resend from the first send.
             return (saved == digest).then_some(false).ok_or(invalid);
         }
         self.check_reservation(request)?;
         let order = self.issue()?;
-        self.reservations
-            .get_mut(&session)
-            .ok_or(invalid)?
-            .sent_digest = Some(digest);
+        self.reservations.get_mut(&session).ok_or(invalid)?.digest = Some(digest);
         self.sign_orders.insert(session, order);
         Ok(true)
     }

@@ -13,6 +13,7 @@ mod exchange;
 pub use exchange::SyncHandle;
 mod format;
 mod orders;
+mod replay;
 mod signing;
 mod sync;
 pub(crate) use signing::usable_count;
@@ -100,7 +101,9 @@ pub(crate) struct DeviceView {
 #[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
 struct Reservation {
     generation: GenerationId,
-    sent_digest: Option<[u8; 32]>,
+    // Active sessions bind resends to the original request. Once finished,
+    // the same slot identifies this signer's verified shares instead.
+    digest: Option<[u8; 32]>,
 }
 
 impl DeviceView {
@@ -262,24 +265,10 @@ impl FrostCoordinator {
                         session,
                         Reservation {
                             generation,
-                            sent_digest: None,
+                            digest: None,
                         },
                     );
                 }
-            }
-        }
-    }
-
-    pub(super) fn close_reservations(&mut self, session: SignSessionId, finished: bool) {
-        for view in self.nonce_cache.generations.devices.values_mut() {
-            if finished {
-                view.sign_orders.remove(&session);
-                if let Some(record) = view.reservations.get_mut(&session) {
-                    record.sent_digest = None;
-                }
-            } else {
-                view.reservations.remove(&session);
-                view.prune_orders();
             }
         }
     }
