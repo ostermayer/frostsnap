@@ -983,7 +983,14 @@ impl FrostCoordinator {
                     }
                 }
 
-                if !legacy {
+                if legacy {
+                    if let Some(segment) = replenish_nonces {
+                        // Reject the entire reply before staging any of its shares.
+                        self.nonce_cache
+                            .check_can_extend(from, segment)
+                            .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
+                    }
+                } else {
                     self.accept_replenishment(from, session_id, replenish_nonces.as_ref())
                         .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
                 }

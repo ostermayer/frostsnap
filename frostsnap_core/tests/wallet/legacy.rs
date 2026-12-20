@@ -125,3 +125,51 @@ fn v1_segment_extension_preserves_overlaps_and_adjacent_ranges() {
     assert_eq!(current.extend(slice(6, expected.nonces.len())), Ok(true));
     assert_eq!(current, expected);
 }
+
+fn legacy_signer() -> Wallet {
+    let mut rng = StdRng::seed_from_u64(23);
+    let purpose = KeyPurpose::Bitcoin(bitcoin::Network::Regtest);
+    let mut env = env::TestEnv::default();
+    let run = Run::start_after_keygen_and_nonces(1, 1, &mut env, &mut rng, 1, purpose);
+    Wallet {
+        core: run.coordinator.clone(),
+        rng,
+        signers: run.devices.clone(),
+    }
+}
+
+fn v1_share_with_bad_segment(change: impl FnOnce(&mut NonceStreamSegment)) {
+    use frostsnap_core::message::DeviceToCoordinatorMessage::Signing;
+    let mut w = legacy_signer();
+    let id = w.id();
+    let session = w.start(1);
+    let request = w.request(session);
+    let reply = w.answer(request);
+    let mut bad = reply.clone();
+    let Signing(DeviceSigning::SignatureShare {
+        replenish_nonces: Some(segment),
+        ..
+    }) = &mut bad
+    else {
+        panic!("expected a v1 share with replenishment");
+    };
+    change(segment);
+    let before = w.core.clone();
+    assert!(w.core.recv_device_message(id, bad).is_err());
+    assert!(w.core == before);
+    w.core.recv_device_message(id, reply).unwrap();
+    assert!(w.core.finished_signing_sessions().contains_key(&session));
+}
+
+#[test]
+fn v1_share_rejects_overflow_before_staging_any_mutations() {
+    v1_share_with_bad_segment(|segment| segment.index = u32::MAX);
+}
+
+#[test]
+fn v1_share_rejects_shorter_disjoint_replenishment() {
+    v1_share_with_bad_segment(|segment| {
+        segment.index = segment.index_after_last().unwrap() + 1;
+        segment.nonces.truncate(1);
+    });
+}

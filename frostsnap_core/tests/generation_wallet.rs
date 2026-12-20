@@ -1,4 +1,5 @@
 mod common;
+mod env;
 #[path = "wallet/fixture.rs"]
 mod fixture;
 use fixture::*;
