@@ -173,3 +173,62 @@ fn v1_share_rejects_shorter_disjoint_replenishment() {
         segment.nonces.truncate(1);
     });
 }
+
+#[test]
+fn v1_overflow_check_and_insert_agree_on_new_streams() {
+    use frostsnap_core::{coord_nonces::NonceCache, nonce_stream::NonceSegmentIncompatible};
+    let mut w = Wallet::new(1);
+    let mut segment = w.snapshot().segments.remove(0);
+    let mut cache = NonceCache::default();
+    segment.index = u32::MAX;
+    assert_eq!(
+        cache.check_can_extend(w.id(), &segment),
+        Err(NonceSegmentIncompatible::Overflows)
+    );
+    let before = cache.clone();
+    assert_eq!(
+        cache.extend_segment(w.id(), segment.clone()),
+        Err(NonceSegmentIncompatible::Overflows)
+    );
+    assert_eq!(cache, before);
+    segment.index = u32::MAX - segment.nonces.len() as u32;
+    assert_eq!(cache.check_can_extend(w.id(), &segment), Ok(()));
+    assert_eq!(cache.extend_segment(w.id(), segment), Ok(true));
+}
+
+fn reject_overflow(c: &mut FrostCoordinator, id: DeviceId, mut segment: NonceStreamSegment) {
+    segment.index = u32::MAX;
+    let before = c.clone();
+    let bad = DeviceSigning::NonceResponse {
+        segments: vec![segment],
+    };
+    assert!(c.recv_device_message(id, bad.into()).is_err());
+    assert!(*c == before);
+}
+
+#[test]
+fn v1_overflow_on_an_unknown_device_is_rejected() {
+    let mut w = Wallet::new(1);
+    reject_overflow(
+        &mut FrostCoordinator::new(),
+        w.id(),
+        w.snapshot().segments.remove(0),
+    );
+}
+
+#[test]
+fn v1_overflow_on_a_second_stream_is_rejected() {
+    let mut w = Wallet::new(1);
+    let mut segments = w.snapshot().segments;
+    let mut core = FrostCoordinator::new();
+    deliver(&mut core, w.id(), segments.remove(0));
+    reject_overflow(&mut core, w.id(), segments.remove(0));
+}
+
+#[test]
+fn v1_overflow_on_a_new_stream_in_a_share_is_rejected() {
+    v1_share_with_bad_segment(|segment| {
+        segment.stream_id.0[0] ^= 1;
+        segment.index = u32::MAX;
+    });
+}

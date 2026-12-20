@@ -38,6 +38,10 @@ impl NonceCache {
         if new_segment.nonces.is_empty() {
             return Ok(false);
         }
+        // Reject an invalid endpoint before allocating a device or stream.
+        new_segment
+            .index_after_last()
+            .ok_or(NonceSegmentIncompatible::Overflows)?;
         let nonce_segments = self.by_device.entry(device_id).or_default();
 
         let segment = nonce_segments
@@ -56,13 +60,17 @@ impl NonceCache {
         device_id: DeviceId,
         new_segment: &NonceStreamSegment,
     ) -> Result<(), NonceSegmentIncompatible> {
-        match self.by_device.get(&device_id) {
-            Some(device_segments) => match device_segments.get(&new_segment.stream_id) {
-                Some(segment) => segment.check_can_extend(new_segment),
-                None => Ok(()),
-            },
-            None => Ok(()),
+        let current = self
+            .by_device
+            .get(&device_id)
+            .and_then(|streams| streams.get(&new_segment.stream_id));
+        if let Some(segment) = current {
+            return segment.check_can_extend(new_segment);
         }
+        new_segment
+            .index_after_last()
+            .ok_or(NonceSegmentIncompatible::Overflows)?;
+        Ok(())
     }
 
     fn usable(&self, device: DeviceId, stream: &NonceStreamSegment) -> usize {
