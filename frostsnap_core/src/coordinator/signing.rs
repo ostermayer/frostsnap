@@ -1,12 +1,34 @@
 use crate::{
-    nonce_stream::{NonceStreamId, NonceStreamSegment},
+    nonce_stream::{NonceSegmentIncompatible, NonceStreamId, NonceStreamSegment},
     DeviceId, KeyId, Kind, SignSessionId,
 };
 use alloc::vec::Vec;
 use frostsnap_macros::Kind as KindDerive;
 use schnorr_fun::frost::SignatureShare;
 
-use super::FrostCoordinator;
+use super::{FrostCoordinator, Mutation};
+
+impl FrostCoordinator {
+    pub(super) fn add_v1_nonces(
+        &mut self,
+        device_id: DeviceId,
+        nonce_segment: NonceStreamSegment,
+    ) -> Result<(), NonceSegmentIncompatible> {
+        if nonce_segment.nonces.is_empty() {
+            return Ok(());
+        }
+        match self.nonce_cache.check_can_extend(device_id, &nonce_segment) {
+            Ok(()) => self.mutate(Mutation::Signing(SigningMutation::NewNonces {
+                device_id,
+                nonce_segment,
+            })),
+            // Out-of-order replies can leave a longer window in the cache.
+            Err(NonceSegmentIncompatible::ShorterDisjointSegment) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, PartialEq, KindDerive)]
 pub enum SigningMutation {

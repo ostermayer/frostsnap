@@ -654,20 +654,13 @@ impl FrostCoordinator {
                         "expected generation nonces",
                     ));
                 }
-                for new_segment in segments {
-                    self.nonce_cache
-                        .check_can_extend(from, &new_segment)
-                        .map_err(|e| {
-                            Error::coordinator_invalid_message(
-                                message_kind,
-                                format!("couldn't extend nonces: {e}"),
-                            )
-                        })?;
-
-                    self.mutate(Mutation::Signing(SigningMutation::NewNonces {
-                        device_id: from,
-                        nonce_segment: new_segment,
-                    }));
+                for segment in segments {
+                    self.add_v1_nonces(from, segment).map_err(|e| {
+                        Error::coordinator_invalid_message(
+                            message_kind,
+                            format!("couldn't extend nonces: {e}"),
+                        )
+                    })?;
                 }
 
                 outgoing.push(CoordinatorSend::ToUser(
@@ -919,7 +912,7 @@ impl FrostCoordinator {
                 crate::message::signing::DeviceSigning::SignatureShare {
                     session_id,
                     ref signature_shares,
-                    ref replenish_nonces,
+                    replenish_nonces,
                 },
             ) => {
                 let legacy = self.signer_protocol(from) == generations::SignerProtocol::V1;
@@ -983,14 +976,7 @@ impl FrostCoordinator {
                     }
                 }
 
-                if legacy {
-                    if let Some(segment) = replenish_nonces {
-                        // Reject the entire reply before staging any of its shares.
-                        self.nonce_cache
-                            .check_can_extend(from, segment)
-                            .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
-                    }
-                } else {
+                if !legacy {
                     self.accept_replenishment(from, session_id, replenish_nonces.as_ref())
                         .map_err(|e| Error::coordinator_invalid_message(message_kind, e))?;
                 }
@@ -1006,11 +992,9 @@ impl FrostCoordinator {
                     },
                 ));
 
-                if let Some(replenish_nonces) = replenish_nonces.as_ref().filter(|_| legacy) {
-                    self.mutate(Mutation::Signing(SigningMutation::NewNonces {
-                        device_id: from,
-                        nonce_segment: replenish_nonces.clone(),
-                    }));
+                if let Some(segment) = replenish_nonces.filter(|_| legacy) {
+                    // A bad optional top-up cannot invalidate a verified v1 share.
+                    let _ = self.add_v1_nonces(from, segment);
                 }
 
                 if let Some(signatures) = self.complete_sign_session(session_id) {

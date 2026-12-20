@@ -3,10 +3,14 @@ use common::{Run, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{
     coordinator::{signing::SigningMutation, Mutation},
     device::KeyPurpose,
+    message::DeviceToCoordinatorMessage,
     nonce_stream::NonceStreamSegment,
     DeviceId, WireSignTask,
 };
 use rand::{rngs::StdRng, SeedableRng};
+
+#[path = "legacy_parity.rs"]
+mod parity;
 
 struct Env;
 impl common::Env for Env {}
@@ -89,7 +93,7 @@ fn v1_segment_empty_on_a_new_stream_does_not_create_a_cache_entry() {
 }
 
 #[test]
-fn v1_segment_disjoint_and_shorter_returns_an_error() {
+fn v1_segment_shorter_disjoint_response_keeps_the_cached_window() {
     let mut w = Wallet::new(1);
     let mut current = w.snapshot().segments.remove(0);
     let original = current.clone();
@@ -102,10 +106,7 @@ fn v1_segment_disjoint_and_shorter_returns_an_error() {
     let mut c = FrostCoordinator::new();
     deliver(&mut c, w.id(), current);
     let before = c.clone();
-    let update = DeviceSigning::NonceResponse {
-        segments: vec![shorter],
-    };
-    assert!(c.recv_device_message(w.id(), update.into()).is_err());
+    deliver(&mut c, w.id(), shorter);
     assert!(c == before);
 }
 
@@ -130,7 +131,14 @@ fn legacy_signer() -> Wallet {
     let mut rng = StdRng::seed_from_u64(23);
     let purpose = KeyPurpose::Bitcoin(bitcoin::Network::Regtest);
     let mut env = env::TestEnv::default();
-    let run = Run::start_after_keygen_and_nonces(1, 1, &mut env, &mut rng, 1, purpose);
+    let batch = frostsnap_core::device::NONCE_BATCH_SIZE;
+    let mut run = Run::generate_with_nonce_slots_and_batch_size(1, &mut rng, 1, batch);
+    run.keygen(1, purpose, &mut env, &mut rng);
+    run.extend(
+        run.coordinator
+            .maybe_request_nonce_replenishment(&run.device_set(), 1, &mut rng),
+    );
+    run.run_until_finished(&mut env, &mut rng).unwrap();
     Wallet {
         core: run.coordinator.clone(),
         rng,
@@ -138,37 +146,57 @@ fn legacy_signer() -> Wallet {
     }
 }
 
-fn v1_share_with_bad_segment(change: impl FnOnce(&mut NonceStreamSegment)) {
+fn v1_share_with_ignored_segment(change: impl FnOnce(&mut NonceStreamSegment)) {
     use frostsnap_core::message::DeviceToCoordinatorMessage::Signing;
     let mut w = legacy_signer();
     let id = w.id();
     let session = w.start(1);
     let request = w.request(session);
-    let reply = w.answer(request);
-    let mut bad = reply.clone();
+    let mut reply = w.answer(request);
     let Signing(DeviceSigning::SignatureShare {
         replenish_nonces: Some(segment),
         ..
-    }) = &mut bad
+    }) = &mut reply
     else {
         panic!("expected a v1 share with replenishment");
     };
     change(segment);
-    let before = w.core.clone();
-    assert!(w.core.recv_device_message(id, bad).is_err());
-    assert!(w.core == before);
-    w.core.recv_device_message(id, reply).unwrap();
+    assert_share_only(&mut w.core, id, reply);
     assert!(w.core.finished_signing_sessions().contains_key(&session));
 }
 
-#[test]
-fn v1_share_rejects_overflow_before_staging_any_mutations() {
-    v1_share_with_bad_segment(|segment| segment.index = u32::MAX);
+fn assert_share_only(c: &mut FrostCoordinator, id: DeviceId, reply: DeviceToCoordinatorMessage) {
+    let mut bare = reply.clone();
+    let DeviceToCoordinatorMessage::Signing(DeviceSigning::SignatureShare {
+        replenish_nonces, ..
+    }) = &mut bare
+    else {
+        panic!("expected a signature share");
+    };
+    *replenish_nonces = None;
+    c.take_staged_mutations();
+    let mut expected = c.clone();
+    expected.recv_device_message(id, bare).unwrap();
+    c.recv_device_message(id, reply).unwrap();
+    assert!(c.staged_mutations().iter().any(|m| matches!(
+        m.mutation,
+        Mutation::Signing(SigningMutation::GotSignatureSharesFromDevice { .. })
+    )));
+    assert!(!c.staged_mutations().iter().any(|m| matches!(
+        m.mutation,
+        Mutation::Signing(SigningMutation::NewNonces { .. })
+    )));
+    assert!(*c == expected);
 }
 
 #[test]
-fn v1_share_rejects_shorter_disjoint_replenishment() {
-    v1_share_with_bad_segment(|segment| {
+fn v1_share_ignores_overflowing_replenishment() {
+    v1_share_with_ignored_segment(|segment| segment.index = u32::MAX);
+}
+
+#[test]
+fn v1_share_ignores_shorter_disjoint_replenishment() {
+    v1_share_with_ignored_segment(|segment| {
         segment.index = segment.index_after_last().unwrap() + 1;
         segment.nonces.truncate(1);
     });
@@ -226,8 +254,8 @@ fn v1_overflow_on_a_second_stream_is_rejected() {
 }
 
 #[test]
-fn v1_overflow_on_a_new_stream_in_a_share_is_rejected() {
-    v1_share_with_bad_segment(|segment| {
+fn v1_overflow_on_a_new_stream_in_a_share_skips_only_the_segment() {
+    v1_share_with_ignored_segment(|segment| {
         segment.stream_id.0[0] ^= 1;
         segment.index = u32::MAX;
     });
