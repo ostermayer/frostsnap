@@ -46,9 +46,10 @@ pub struct SendPlan {
     recipients: Vec<TxOut>,
     change_value: Option<u64>,
     fee: u64,
-    /// The plan moves stranded coins to where a restore finds them, so a change address a
-    /// restore would not find defeats it: committing refuses one rather than charge the fee.
-    rescues_stranded: bool,
+    /// The plan is a consolidation: its one output holds everything it moves, so committing
+    /// refuses a change address a restore would not find rather than move the coins out of its
+    /// sight.
+    requires_findable_change: bool,
 }
 
 impl SendPlan {
@@ -85,7 +86,7 @@ impl SendPlan {
             recipients,
             change_value,
             fee,
-            rescues_stranded: false,
+            requires_findable_change: false,
         })
     }
 
@@ -144,8 +145,8 @@ pub enum ConsolidateError {
     InputLimitTooLow { max_inputs: usize },
     /// What the coins hold cannot pay the fee and still leave an output above dust.
     CannotPayFee { coins: usize, sum: u64, fee: u64 },
-    /// Every change address a restore would find is taken, so moving stranded coins would leave
-    /// them stranded and only pay the fee.
+    /// Every change address a restore would find is taken, so the consolidation's one output
+    /// would be out of a restore's sight.
     NoFindableChange,
 }
 
@@ -676,14 +677,14 @@ impl CoordSuperWallet {
         master_appkey: MasterAppkey,
         feerate: f32,
         max_inputs: Option<usize>,
+        in_flight: &[bitcoin::Transaction],
     ) -> Result<SendPlan> {
         let coins = self.all_unspent(master_appkey);
-        self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 2)
+        self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 2, in_flight)
     }
 
     /// Plan moving every stranded coin worth moving at `feerate` to a change address a restore
-    /// can reach. A single coin is enough, since moving it is the point. Refused when no such
-    /// address is free of the graph, the retired set and `in_flight`.
+    /// can reach. A single coin is enough, since moving it is the point.
     pub fn plan_consolidate_stranded(
         &mut self,
         master_appkey: MasterAppkey,
@@ -692,18 +693,14 @@ impl CoordSuperWallet {
         in_flight: &[bitcoin::Transaction],
     ) -> Result<SendPlan> {
         let coins = self.gap_stranded_coins(master_appkey);
-        let mut plan = self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 1)?;
-        plan.rescues_stranded = true;
-        // Said here, where the user picks a rate. The commit asks again: a signing session can
-        // take the address in between.
-        let change = self.change_index(master_appkey, &self.taken_spks(in_flight), |_| false)?;
-        self.refuse_unfindable_change(master_appkey, change)?;
-        Ok(plan)
+        self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 1, in_flight)
     }
 
     /// Every one of `coins` worth more than it costs to spend at `feerate` goes in, the largest
     /// `max_inputs` of them with a cap, and one change output, allocated by
-    /// [`Self::commit_send`] like any other, comes back. There is no recipient.
+    /// [`Self::commit_send`] like any other, comes back. There is no recipient. Refused when no
+    /// change address a restore would find is free of the graph, the retired set and
+    /// `in_flight`: that one output holds everything moved.
     ///
     /// A coin below its own spend cost is left where it is, because moving it destroys value and
     /// forfeits spending it later at a rate where it does pay. That is the same coin
@@ -716,6 +713,7 @@ impl CoordSuperWallet {
         feerate: f32,
         max_inputs: Option<usize>,
         min_inputs: usize,
+        in_flight: &[bitcoin::Transaction],
     ) -> Result<SendPlan> {
         let rate = FeeRate::from_sat_per_vb(feerate);
         let min_inputs = min_inputs.max(1);
@@ -774,7 +772,13 @@ impl CoordSuperWallet {
                 fee,
             })?;
 
-        SendPlan::new(master_appkey, coins, vec![], Some(change_value), fee)
+        let mut plan = SendPlan::new(master_appkey, coins, vec![], Some(change_value), fee)?;
+        plan.requires_findable_change = true;
+        // Said here, where the user picks a rate. The commit asks again: a signing session can
+        // take the address in between.
+        let change = self.change_index(master_appkey, &self.taken_spks(in_flight), |_| false)?;
+        self.refuse_unfindable_change(master_appkey, change)?;
+        Ok(plan)
     }
 
     /// Turn a [`SendPlan`] into a signable template. This is the wallet's single change-address
@@ -785,8 +789,8 @@ impl CoordSuperWallet {
     /// recipient of ours keeps its frontier, and a commit nobody signs leaves at most a revealed
     /// change index the next commit takes again. Once signing starts, the transaction is in
     /// `in_flight` — the coordinator's signing sessions, active and finished, every output of
-    /// them — until it is broadcast into the graph or forgotten into the retired set. A rescue of
-    /// stranded coins is refused when no change address a restore would find is free.
+    /// them — until it is broadcast into the graph or forgotten into the retired set. A
+    /// consolidation is refused when no change address a restore would find is free.
     ///
     /// The plan pinned its inputs' immutable identities, so committing re-canonicalizes only
     /// the plan's own outpoints to re-check the one mutable fact: each must still be unspent —
@@ -830,7 +834,7 @@ impl CoordSuperWallet {
                     .iter()
                     .any(|txo| txo.script_pubkey.as_script() == spk)
             })?;
-            if plan.rescues_stranded {
+            if plan.requires_findable_change {
                 self.refuse_unfindable_change(plan.master_appkey, index)?;
             }
             change = Some(index);
@@ -1295,7 +1299,7 @@ pub(crate) mod test {
 
         fn plan_all(&mut self, feerate: f32) -> Result<SendPlan> {
             self.wallet
-                .plan_consolidate_wallet(self.master_appkey, feerate, None)
+                .plan_consolidate_wallet(self.master_appkey, feerate, None, &[])
         }
 
         fn plan_stranded(&mut self, feerate: f32) -> Result<SendPlan> {
@@ -2136,6 +2140,46 @@ pub(crate) mod test {
         assert_eq!(change_index(&next, f.master_appkey), 1);
     }
 
+    /// A whole-wallet consolidation puts everything into its one change output, so that output
+    /// must be where a restore looks, as for a rescue of stranded coins.
+    #[test]
+    fn a_whole_wallet_consolidation_with_no_findable_change_is_refused() {
+        let no_findable_change = |err: anyhow::Error| {
+            assert_eq!(
+                err.downcast_ref::<ConsolidateError>(),
+                Some(&ConsolidateError::NoFindableChange),
+                "got: {err}"
+            );
+        };
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        f.fund(1, 500_000, 101);
+        retire_change(&mut f, 0..RISKY_GAP);
+        no_findable_change(f.plan_all(1.0).unwrap_err());
+
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        f.fund(1, 500_000, 101);
+        let last_findable = RISKY_GAP - 1;
+        retire_change(&mut f, 0..last_findable);
+        let plan = f
+            .plan_all(1.0)
+            .expect("the last change address a restore checks is free");
+        let template = f.wallet.commit_send(&plan, &[]).unwrap();
+        assert_eq!(change_index(&template, f.master_appkey), last_findable);
+
+        let session = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: crate::bitcoin::peek_spk(f.master_appkey, change(last_findable)),
+            }],
+        };
+        no_findable_change(f.wallet.commit_send(&plan, &[session]).unwrap_err());
+    }
+
     /// A bump of a signed transaction can go out while the original's session is still open.
     /// Forgetting the original then retires what it pays, which the bump pays too; but the bump
     /// spends the original's coin, so it replaces it, and sending it again is not reuse.
@@ -2676,7 +2720,7 @@ pub(crate) mod test {
 
         let plan = f
             .wallet
-            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(2))
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(2), &[])
             .unwrap();
         assert_eq!(
             plan.selected_outpoints().collect::<BTreeSet<_>>(),
@@ -2685,7 +2729,7 @@ pub(crate) mod test {
 
         let err = f
             .wallet
-            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(0))
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(0), &[])
             .unwrap_err();
         assert_eq!(
             err.downcast_ref::<SelectCoinsError>(),
@@ -2744,7 +2788,7 @@ pub(crate) mod test {
 
         let err = f
             .wallet
-            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(1))
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(1), &[])
             .unwrap_err();
         assert_eq!(
             err.downcast_ref::<ConsolidateError>(),
@@ -2763,7 +2807,7 @@ pub(crate) mod test {
 
         let err = f
             .wallet
-            .plan_consolidate_wallet(f.master_appkey, 3900.0, Some(1))
+            .plan_consolidate_wallet(f.master_appkey, 3900.0, Some(1), &[])
             .unwrap_err();
         assert_eq!(
             refusal(&err),

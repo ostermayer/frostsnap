@@ -73,12 +73,16 @@ impl SuperWallet {
         feerate: f32,
         max_inputs: Option<u32>,
     ) -> Result<SendPlan, ConsolidatePlanError> {
-        self.inner
-            .lock()
-            .unwrap()
-            .plan_consolidate_wallet(master_appkey, feerate, max_inputs.map(|n| n as usize))
-            .map(SendPlan)
-            .map_err(ConsolidatePlanError::from)
+        self.with_sessions(|wallet, in_flight| {
+            wallet.plan_consolidate_wallet(
+                master_appkey,
+                feerate,
+                max_inputs.map(|n| n as usize),
+                &in_flight.txs,
+            )
+        })
+        .map(SendPlan)
+        .map_err(ConsolidatePlanError::from)
     }
 
     /// Plan moving every stranded coin worth moving at `feerate` where a restore can find it:
