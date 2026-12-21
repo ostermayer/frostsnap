@@ -16,6 +16,7 @@ pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
 
+use frostsnap_coordinator::bitcoin::in_flight::InFlight;
 use frostsnap_coordinator::bitcoin::send::claimed_own_spks;
 use frostsnap_coordinator::frostsnap_core::coordinator::FrostCoordinator;
 use frostsnap_coordinator::persist::Persisted;
@@ -120,27 +121,17 @@ impl SuperWallet {
         self.chain_sync.reconnect();
     }
 
-    /// Every transaction in a signing session, of every key. Read before taking the wallet lock,
-    /// never while holding it: the coordinator is locked first wherever both are.
-    pub(crate) fn in_flight(&self) -> Vec<RTransaction> {
-        self.signing_sessions
-            .lock()
-            .unwrap()
-            .in_flight_transactions()
-    }
-
-    /// Marks each address a signing session pays as taken; the wallet cannot see sessions.
-    fn with_in_flight_taken(&self, mut infos: Vec<AddressInfo>) -> Vec<AddressInfo> {
-        let in_flight = self
-            .in_flight()
-            .into_iter()
-            .flat_map(|tx| tx.output)
-            .map(|txout| txout.script_pubkey)
-            .collect::<HashSet<_>>();
-        for info in &mut infos {
-            info.taken |= in_flight.contains(&info.address.script_pubkey());
-        }
-        infos
+    /// Runs `f` on the wallet with what the signing sessions hold, read under the same locks —
+    /// the coordinator's, then the wallet's — so no session starts or ends between the read and
+    /// `f`. The coordinator is locked first wherever both are.
+    pub(crate) fn with_sessions<R>(
+        &self,
+        f: impl FnOnce(&mut CoordSuperWallet, &InFlight) -> R,
+    ) -> R {
+        let coordinator = self.signing_sessions.lock().unwrap();
+        let mut wallet = self.inner.lock().unwrap();
+        let in_flight = wallet.in_flight(coordinator.in_flight_templates(self.network));
+        f(&mut wallet, &in_flight)
     }
 
     /// Push every wallet's transaction state to its stream. Called after anything that changes
@@ -160,57 +151,77 @@ impl SuperWallet {
         }
     }
 
-    /// Never hand out or pay the outputs of `txs` again: each is signed and can still reach the
-    /// network after its session is forgotten. Saved before anything is forgotten, so a failure
-    /// leaves the caller free to stop.
-    pub(crate) fn retire_outputs_of(&self, txs: &[RTransaction]) -> Result<()> {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            for tx in txs {
-                inner.retire(
-                    tx.output.iter().map(|txout| txout.script_pubkey.clone()),
-                    Some(tx.compute_txid()),
-                )?;
-            }
-        }
-        self.notify_all();
-        Ok(())
+    /// Never hand out or pay again the addresses of ours that `signed` pays: each is signed and
+    /// can still reach the network after its session is forgotten, so this runs first, and a
+    /// failure leaves the caller free to stop. One the wallet already has needs nothing. Saved in
+    /// one database transaction; the caller notifies the screens once its session is gone.
+    pub(crate) fn retire_forgotten<'a>(
+        &self,
+        signed: impl IntoIterator<Item = &'a TransactionTemplate>,
+    ) -> Result<()> {
+        self.inner.lock().unwrap().retire_forgotten(signed)
     }
 
     /// Refused when sending `psbt` would pay an address of ours twice: one another transaction
-    /// pays, retired, or paid by another signing session or broadcast. The check before a PSBT
-    /// leaves the app. Outputs the PSBT proves are `master_appkey`'s count as ours even past the
-    /// wallet's derived window.
+    /// pays, retired, or paid by another signing session or broadcast, or one a coin it spends
+    /// sits at. The check before a PSBT leaves the app. Outputs the PSBT proves are
+    /// `master_appkey`'s, or another key's of this network, count as ours even past the wallet's
+    /// derived window.
     #[frb(sync)]
     pub fn check_psbt_pays_no_used_address(
         &self,
         psbt: &Psbt,
         master_appkey: MasterAppkey,
     ) -> Result<()> {
-        let claimed = TransactionTemplate::from_psbt(psbt, &[master_appkey])
-            .map(|template| claimed_own_spks(&template))
-            .unwrap_or_default();
-        let in_flight = self.in_flight();
-        self.inner
-            .lock()
-            .unwrap()
-            .refuse_reuse_by(&psbt.unsigned_tx, &claimed, &in_flight)?;
+        self.with_sessions(|wallet, in_flight| {
+            let claimed = Self::psbt_claims(wallet, psbt, master_appkey, in_flight, HashSet::new());
+            Self::refuse_psbt(wallet, psbt, &claimed, in_flight)
+        })?;
         Ok(())
     }
 
+    /// The outputs of `psbt` that `master_appkey` or any other key of this network proves are
+    /// ours, with what the signing sessions proved and `known`. Every key counts: an output can
+    /// be another wallet's.
+    fn psbt_claims(
+        wallet: &CoordSuperWallet,
+        psbt: &Psbt,
+        master_appkey: MasterAppkey,
+        in_flight: &InFlight,
+        mut known: HashSet<bitcoin::ScriptBuf>,
+    ) -> HashSet<bitcoin::ScriptBuf> {
+        let mut keys = wallet.master_appkeys();
+        keys.insert(master_appkey);
+        let keys = keys.into_iter().collect::<Vec<_>>();
+        if let Ok(template) = TransactionTemplate::from_psbt(psbt, &keys) {
+            known.extend(claimed_own_spks(&template));
+        }
+        known.extend(in_flight.claimed_own.iter().cloned());
+        known
+    }
+
+    fn refuse_psbt(
+        wallet: &CoordSuperWallet,
+        psbt: &Psbt,
+        claimed: &HashSet<bitcoin::ScriptBuf>,
+        in_flight: &InFlight,
+    ) -> Result<(), frostsnap_coordinator::bitcoin::send::SendToUsedAddressError> {
+        wallet.refuse_reuse_by(&psbt.unsigned_tx, claimed, &in_flight.txs)?;
+        wallet.refuse_paying_its_inputs(psbt, claimed)
+    }
+
     /// Refused when sending `template` would pay an address of ours twice (see
-    /// [`Self::check_psbt_pays_no_used_address`]), with the signing sessions supplied, for a
-    /// caller that holds the coordinator.
+    /// [`Self::check_psbt_pays_no_used_address`]), for a caller that holds the coordinator.
     pub(crate) fn refuse_reuse_with<S>(
         &self,
         template: &TransactionTemplate<S>,
-        in_flight: &[RTransaction],
+        coordinator: &FrostCoordinator,
     ) -> Result<()> {
-        self.inner.lock().unwrap().refuse_reuse_by(
-            &template.to_rust_bitcoin_tx(),
-            &claimed_own_spks(template),
-            in_flight,
-        )?;
+        let wallet = self.inner.lock().unwrap();
+        let in_flight = wallet.in_flight(coordinator.in_flight_templates(self.network));
+        let mut claimed = claimed_own_spks(template);
+        claimed.extend(in_flight.claimed_own.iter().cloned());
+        wallet.refuse_reuse_by(&template.to_rust_bitcoin_tx(), &claimed, &in_flight.txs)?;
         Ok(())
     }
 
@@ -218,22 +229,18 @@ impl SuperWallet {
     /// so no later call returns it again. The only way the app gets an address to receive on.
     #[frb(sync)]
     pub fn share_next_address(&self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
-        let in_flight = self.in_flight();
-        self.inner
-            .lock()
-            .unwrap()
-            .share_next_address(master_appkey, &in_flight)
+        self.with_sessions(|wallet, in_flight| {
+            wallet.share_next_address(master_appkey, &in_flight.txs)
+        })
     }
 
     /// The address [`Self::share_next_address`] would return now. Reveals nothing, so a screen
     /// may hold it, hidden, until the user shares it.
     #[frb(sync)]
     pub fn peek_next_address(&self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
-        let in_flight = self.in_flight();
-        self.inner
-            .lock()
-            .unwrap()
-            .peek_next_address(master_appkey, &in_flight)
+        self.with_sessions(|wallet, in_flight| {
+            wallet.peek_next_address(master_appkey, &in_flight.txs)
+        })
     }
 
     /// Whether `spk` is an address of any wallet on this network. Each was handed out once
@@ -245,14 +252,31 @@ impl SuperWallet {
 
     #[frb(sync)]
     pub fn get_address_info(&self, master_appkey: MasterAppkey, index: u32) -> Option<AddressInfo> {
-        let info = self.inner.lock().unwrap().address(master_appkey, index)?;
-        self.with_in_flight_taken(vec![info]).pop()
+        self.with_sessions(|wallet, in_flight| {
+            let info = wallet.address(master_appkey, index)?;
+            Some(Self::mark_in_flight(vec![info], in_flight).remove(0))
+        })
     }
 
     #[frb(sync)]
     pub fn addresses_state(&self, master_appkey: MasterAppkey) -> Vec<AddressInfo> {
-        let infos = self.inner.lock().unwrap().list_addresses(master_appkey);
-        self.with_in_flight_taken(infos)
+        self.with_sessions(|wallet, in_flight| {
+            Self::mark_in_flight(wallet.list_addresses(master_appkey), in_flight)
+        })
+    }
+
+    /// Marks each address a signing session pays as taken; the wallet cannot see sessions.
+    fn mark_in_flight(mut infos: Vec<AddressInfo>, in_flight: &InFlight) -> Vec<AddressInfo> {
+        let paid = in_flight
+            .txs
+            .iter()
+            .flat_map(|tx| &tx.output)
+            .map(|txout| &txout.script_pubkey)
+            .collect::<HashSet<_>>();
+        for info in &mut infos {
+            info.taken |= paid.contains(&info.address.script_pubkey());
+        }
+        infos
     }
 
     #[frb(sync)]
@@ -295,17 +319,16 @@ impl SuperWallet {
     /// again would pay that address twice.
     pub fn rebroadcast(&self, txid: String) -> Result<()> {
         let txid = Txid::from_str(&txid).expect("Txid must be valid");
-        let in_flight = self.in_flight();
-        let mut wallet = self.inner.lock().unwrap();
-        let tx = wallet
-            .get_tx(txid)
-            .ok_or(anyhow::anyhow!("Transaction {txid} does not exist"))?;
-        wallet.begin_broadcast(&tx, &in_flight)?;
-        drop(wallet);
-
-        let result = self.chain_sync.broadcast(tx.as_ref().clone());
-        self.inner.lock().unwrap().end_broadcast(txid);
-        result.context("Rebroadcasting failed")?;
+        let (tx, _under_way) = self.with_sessions(|wallet, in_flight| -> Result<_> {
+            let tx = wallet
+                .get_tx(txid)
+                .ok_or(anyhow::anyhow!("Transaction {txid} does not exist"))?;
+            wallet.begin_broadcast(&tx, &in_flight.claimed_own, &in_flight.txs)?;
+            Ok((tx, BroadcastUnderWay::new(&self.inner, txid)))
+        })?;
+        self.chain_sync
+            .broadcast(tx.as_ref().clone())
+            .context("Rebroadcasting failed")?;
         Ok(())
     }
 
@@ -390,19 +413,16 @@ impl SuperWallet {
     /// refused. From the check until the broadcast is over, `tx` counts as paying its outputs,
     /// so a second broadcast to one of them is refused even before this one lands.
     pub fn broadcast_tx(&self, tx: RTransaction) -> Result<()> {
-        let in_flight = self.in_flight();
         let txid = tx.compute_txid();
-        self.inner
-            .lock()
-            .unwrap()
-            .begin_broadcast(&tx, &in_flight)?;
+        let under_way = self.with_sessions(|wallet, in_flight| {
+            wallet.begin_broadcast(&tx, &in_flight.claimed_own, &in_flight.txs)?;
+            anyhow::Ok(BroadcastUnderWay::new(&self.inner, txid))
+        })?;
         let result = self.chain_sync.broadcast(tx.clone());
-        let mut inner = self.inner.lock().unwrap();
         if result.is_ok() {
-            inner.broadcast_success(tx.clone());
+            self.inner.lock().unwrap().broadcast_success(tx.clone());
         }
-        inner.end_broadcast(txid);
-        drop(inner);
+        drop(under_way);
         match result {
             Ok(_) => {
                 event!(
@@ -463,23 +483,47 @@ impl SuperWallet {
         signers: &mut SignerSelection,
     ) -> Result<UnsignedTx, PsbtValidationError> {
         let unsigned_tx = UnsignedTx::from_psbt(psbt, master_appkey, signers)?;
-        let in_flight = self.in_flight();
-        let mut wallet = self.inner.lock().unwrap();
-        if let Err(error) = wallet.initialize_keys([master_appkey]) {
-            event!(
-                Level::ERROR,
-                error = error.to_string(),
-                "could not save what indexing the wallet found"
+        self.with_sessions(|wallet, in_flight| {
+            if let Err(error) = wallet.initialize_keys([master_appkey]) {
+                event!(
+                    Level::ERROR,
+                    error = error.to_string(),
+                    "could not save what indexing the wallet found"
+                );
+            }
+            let claimed = Self::psbt_claims(
+                wallet,
+                psbt,
+                master_appkey,
+                in_flight,
+                claimed_own_spks(unsigned_tx.template()),
             );
-        }
-        wallet
-            .refuse_reuse_by(
-                &psbt.unsigned_tx,
-                &claimed_own_spks(unsigned_tx.template()),
-                &in_flight,
-            )
-            .map_err(|_| PsbtValidationError::PaysUsedAddress)?;
+            Self::refuse_psbt(wallet, psbt, &claimed, in_flight)
+        })
+        .map_err(|_| PsbtValidationError::PaysUsedAddress)?;
         Ok(unsigned_tx)
+    }
+}
+
+/// A broadcast under way. Dropping it ends it, so neither an error nor an unwind can leave its
+/// addresses held.
+struct BroadcastUnderWay<'a> {
+    wallet: &'a Mutex<CoordSuperWallet>,
+    txid: Txid,
+}
+
+impl<'a> BroadcastUnderWay<'a> {
+    fn new(wallet: &'a Mutex<CoordSuperWallet>, txid: Txid) -> Self {
+        Self { wallet, txid }
+    }
+}
+
+impl Drop for BroadcastUnderWay<'_> {
+    fn drop(&mut self) {
+        self.wallet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .end_broadcast(self.txid);
     }
 }
 

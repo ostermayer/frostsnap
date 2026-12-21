@@ -419,14 +419,15 @@ impl Coordinator {
         super_wallet: &SuperWallet,
     ) -> Result<SigningSessionHandle> {
         let template = unsigned_tx.template();
-        self.start_signing_task(
+        let handle = self.start_signing_task(
             access_structure_ref,
             devices.into_iter().collect(),
             WireSignTask::BitcoinTransaction(template.clone()),
-            |coordinator| {
-                super_wallet.refuse_reuse_with(template, &coordinator.in_flight_transactions())
-            },
-        )
+            |coordinator| super_wallet.refuse_reuse_with(template, coordinator),
+        )?;
+        // The addresses it pays are taken now; a screen showing one must hear of it.
+        super_wallet.notify_all();
+        Ok(handle)
     }
 
     fn start_signing_task(
@@ -466,21 +467,18 @@ impl Coordinator {
         SignerSelection::new(self.0.signers(access_structure))
     }
 
-    /// Refused, like [`Self::start_signing_tx`], when the session's transaction would now pay an
-    /// address of ours twice: going on signing would make it sendable.
+    /// Never refused for reuse: a session already started must be finishable and cancellable
+    /// whatever has happened since. What leaves the app is checked again at export and
+    /// broadcast.
     pub fn try_restore_signing_session(
         &self,
         session_id: SignSessionId,
-        super_wallet: &SuperWallet,
     ) -> Result<SigningSessionHandle> {
         let coordinator = self.0.coordinator.lock().unwrap();
         let session = coordinator
             .active_signing_sessions_by_ssid()
             .get(&session_id)
             .ok_or(anyhow!("this signing session no longer exists"))?;
-        if let WireSignTask::BitcoinTransaction(template) = &session.init.group_request.sign_task {
-            super_wallet.refuse_reuse_with(template, &coordinator.in_flight_transactions())?;
-        }
         let state = BehaviorBroadcast::empty();
         let (dispatcher, commands) = SigningDispatcher::restore_signing_session(
             session,
@@ -669,7 +667,8 @@ impl Coordinator {
 
     /// Forget a finished signing session. Its transaction is signed and can still reach the
     /// network, for example from an exported PSBT, so `super_wallet` first retires the addresses
-    /// it pays: they are never handed out or paid again. Nothing is forgotten if that fails.
+    /// of ours it pays, unless the wallet already has it: they are never handed out or paid
+    /// again. Nothing is forgotten if that fails.
     pub fn forget_finished_sign_session(
         &self,
         ssid: SignSessionId,
@@ -681,11 +680,13 @@ impl Coordinator {
             .finished_signing_sessions()
             .get(&ssid)
             .and_then(|session| match &session.init.group_request.sign_task {
-                WireSignTask::BitcoinTransaction(template) => Some(template.to_rust_bitcoin_tx()),
+                WireSignTask::BitcoinTransaction(template) => Some(template.clone()),
                 _ => None,
             });
-        super_wallet.retire_outputs_of(signed.as_slice())?;
-        self.0.forget_finished_sign_session(ssid)
+        super_wallet.retire_forgotten(&signed)?;
+        self.0.forget_finished_sign_session(ssid)?;
+        super_wallet.notify_all();
+        Ok(())
     }
 
     pub fn sub_signing_session_signals(&self, key_id: KeyId, sink: StreamSink<()>) {

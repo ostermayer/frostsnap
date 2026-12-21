@@ -50,7 +50,9 @@ sealed class TxNeedsSignatures extends TxSigningParams {
     required super.unsignedTx,
   });
 
-  /// Refused when the transaction would now pay an address of ours twice; `superWallet` knows.
+  /// A new session is refused when the transaction would now pay an address of ours twice;
+  /// `superWallet` knows. A session already under way always resumes, so it can be finished or
+  /// cancelled.
   Future<SigningSessionHandle> startSigning(SuperWallet superWallet);
 }
 
@@ -108,8 +110,8 @@ class RestoreSigning extends TxNeedsSignatures {
   }
 
   @override
-  Future<SigningSessionHandle> startSigning(SuperWallet superWallet) => coord
-      .tryRestoreSigningSession(sessionId: sessionId, superWallet: superWallet);
+  Future<SigningSessionHandle> startSigning(SuperWallet superWallet) =>
+      coord.tryRestoreSigningSession(sessionId: sessionId);
 }
 
 /// Signing is over and these are the signatures it produced.

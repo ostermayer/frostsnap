@@ -1539,25 +1539,36 @@ impl FrostCoordinator {
             .collect()
     }
 
-    /// The transaction of every signing session, ACTIVE and FINISHED, of every key, unsigned.
+    /// The transaction of every signing session, ACTIVE and FINISHED, of every key on `network`.
     /// Each may still reach the network — a finished one may already have, as an exported PSBT —
     /// so a wallet must treat every script they pay as taken, not only the change it annotated,
     /// until the session is cancelled or forgotten. Only a fully signed transaction outlives its
-    /// session; keeping that one is the forgetting caller's job.
-    pub fn in_flight_transactions(&self) -> Vec<bitcoin::Transaction> {
-        self.active_signing_sessions
+    /// session; keeping that one is the forgetting caller's job. Another network's sessions are
+    /// left out: their transactions cannot pay anything on this one.
+    pub fn in_flight_templates(
+        &self,
+        network: bitcoin::Network,
+    ) -> impl Iterator<Item = &crate::bitcoin_transaction::TransactionTemplate> + '_ {
+        let active = self
+            .active_signing_sessions
             .values()
-            .map(|session| &session.init.group_request.sign_task)
-            .chain(
-                self.finished_signing_sessions
-                    .values()
-                    .map(|session| &session.init.group_request.sign_task),
-            )
-            .filter_map(|task| match task {
-                WireSignTask::BitcoinTransaction(template) => Some(template.to_rust_bitcoin_tx()),
+            .map(|session| (session.key_id, &session.init.group_request.sign_task));
+        let finished = self
+            .finished_signing_sessions
+            .values()
+            .map(|session| (session.key_id, &session.init.group_request.sign_task));
+        active
+            .chain(finished)
+            .filter(move |(key_id, _)| {
+                self.keys
+                    .get(key_id)
+                    .and_then(|key| key.purpose.bitcoin_network())
+                    == Some(network)
+            })
+            .filter_map(|(_, task)| match task {
+                WireSignTask::BitcoinTransaction(template) => Some(template),
                 _ => None,
             })
-            .collect()
     }
 
     pub fn active_signing_sessions(&self) -> impl Iterator<Item = ActiveSignSession> + '_ {

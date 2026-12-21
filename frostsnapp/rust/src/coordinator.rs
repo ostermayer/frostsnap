@@ -978,9 +978,16 @@ impl FfiCoordinator {
         Ok(assid)
     }
 
-    pub fn delete_key(&self, key_id: KeyId) -> Result<()> {
+    /// `before` runs under the coordinator lock, so nothing changes between it and the deletion,
+    /// and its failure deletes nothing.
+    pub fn delete_key(
+        &self,
+        key_id: KeyId,
+        before: impl FnOnce(&FrostCoordinator) -> Result<()>,
+    ) -> Result<()> {
         {
             let mut coordinator = self.coordinator.lock().unwrap();
+            before(&coordinator)?;
             let mut db = self.db.lock().unwrap();
             coordinator.staged_mutate(&mut *db, |coordinator| {
                 coordinator.delete_key(key_id);
@@ -1599,7 +1606,7 @@ mod test {
             ),
             (
                 "delete_key",
-                Box::new(|ffi| drop(ffi.delete_key(KeyId([1; 32])))),
+                Box::new(|ffi| drop(ffi.delete_key(KeyId([1; 32]), |_| Ok(())))),
             ),
             (
                 "start_restoring_wallet",

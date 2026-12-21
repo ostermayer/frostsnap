@@ -90,12 +90,16 @@ impl SuperWallet {
         feerate: f32,
         max_inputs: Option<u32>,
     ) -> Result<SendPlan, ConsolidatePlanError> {
-        self.inner
-            .lock()
-            .unwrap()
-            .plan_consolidate_stranded(master_appkey, feerate, max_inputs.map(|n| n as usize))
-            .map(SendPlan)
-            .map_err(ConsolidatePlanError::from)
+        self.with_sessions(|wallet, in_flight| {
+            wallet.plan_consolidate_stranded(
+                master_appkey,
+                feerate,
+                max_inputs.map(|n| n as usize),
+                &in_flight.txs,
+            )
+        })
+        .map(SendPlan)
+        .map_err(ConsolidatePlanError::from)
     }
 
     /// How many coins the wallet holds — the "Consolidate (n)" menu action's badge and gate.
@@ -112,9 +116,8 @@ impl SuperWallet {
     /// paying since; the plan is dead then and the flow builds a new one.
     #[frb(sync)]
     pub fn commit_send(&self, plan: &SendPlan) -> anyhow::Result<UnsignedTx> {
-        let in_flight = self.in_flight();
-        let mut inner = self.inner.lock().unwrap();
-        let template_tx = inner.commit_send(&plan.0, &in_flight)?;
+        let template_tx =
+            self.with_sessions(|wallet, in_flight| wallet.commit_send(&plan.0, &in_flight.txs))?;
         UnsignedTx::new(template_tx, plan.0.master_appkey())
             .ok_or_else(|| anyhow::anyhow!("the committed transaction spends none of our coins"))
     }

@@ -3,6 +3,7 @@ pub mod address_search;
 pub mod chain_sync;
 pub mod coin_select;
 mod conn_loop;
+pub mod in_flight;
 pub mod outgoing;
 pub mod psbt;
 mod retired;

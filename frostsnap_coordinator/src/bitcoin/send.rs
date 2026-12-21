@@ -46,6 +46,9 @@ pub struct SendPlan {
     recipients: Vec<TxOut>,
     change_value: Option<u64>,
     fee: u64,
+    /// The plan moves stranded coins to where a restore finds them, so a change address a
+    /// restore would not find defeats it: committing refuses one rather than charge the fee.
+    rescues_stranded: bool,
 }
 
 impl SendPlan {
@@ -82,6 +85,7 @@ impl SendPlan {
             recipients,
             change_value,
             fee,
+            rescues_stranded: false,
         })
     }
 
@@ -140,6 +144,9 @@ pub enum ConsolidateError {
     InputLimitTooLow { max_inputs: usize },
     /// What the coins hold cannot pay the fee and still leave an output above dust.
     CannotPayFee { coins: usize, sum: u64, fee: u64 },
+    /// Every change address a restore would find is taken, so moving stranded coins would leave
+    /// them stranded and only pay the fee.
+    NoFindableChange,
 }
 
 impl ConsolidateError {
@@ -149,9 +156,9 @@ impl ConsolidateError {
             ConsolidateError::TooFewWorthMoving { .. } | ConsolidateError::CannotPayFee { .. } => {
                 true
             }
-            ConsolidateError::TooFewCoins { .. } | ConsolidateError::InputLimitTooLow { .. } => {
-                false
-            }
+            ConsolidateError::TooFewCoins { .. }
+            | ConsolidateError::InputLimitTooLow { .. }
+            | ConsolidateError::NoFindableChange => false,
         }
     }
 }
@@ -203,6 +210,11 @@ impl core::fmt::Display for ConsolidateError {
                  usable output.",
                 group_digits(sum),
                 group_digits(fee)
+            ),
+            ConsolidateError::NoFindableChange => write!(
+                f,
+                "These coins can't be moved to where a restore finds them: every change address \
+                 it checks first is taken by another transaction."
             ),
         }
     }
@@ -455,9 +467,10 @@ impl CoordSuperWallet {
         spks: impl IntoIterator<Item = bitcoin::ScriptBuf>,
         in_flight: &[bitcoin::Transaction],
     ) -> Result<(), SendToUsedAddressError> {
+        // Only our own addresses are retired, and a retired one can lie past the index.
         let spks = spks
             .into_iter()
-            .filter(|spk| self.is_own_spk(spk))
+            .filter(|spk| self.retired.contains(spk) || self.is_own_spk(spk))
             .collect::<Vec<_>>();
         if spks.is_empty() {
             return Ok(());
@@ -481,6 +494,25 @@ impl CoordSuperWallet {
     /// Only a send without a drain consults this: a drain (send max) already spends every coin
     /// worth spending, stranded or not, up to the cap.
     fn gap_stranded(&self, master_appkey: MasterAppkey, coins: &[(KeychainId, u32)]) -> Vec<usize> {
+        let crawl = self.restore_crawl(master_appkey);
+        coins
+            .iter()
+            .enumerate()
+            .filter(|(_, (keychain, index))| {
+                crawl
+                    .get(keychain)
+                    .is_some_and(|(_, unreachable)| unreachable.contains(index))
+            })
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    /// The crawl [`Self::gap_stranded`] describes, per keychain of `master_appkey` that has
+    /// history: the last index it derives, and the used indices past every reach.
+    fn restore_crawl(
+        &self,
+        master_appkey: MasterAppkey,
+    ) -> BTreeMap<KeychainId, (u32, BTreeSet<u32>)> {
         let mut used: BTreeMap<KeychainId, BTreeSet<u32>> = BTreeMap::new();
         for ((keychain, index), _) in self
             .tx_graph
@@ -489,24 +521,38 @@ impl CoordSuperWallet {
         {
             used.entry(keychain).or_default().insert(index);
         }
-        let mut stranded: BTreeMap<KeychainId, BTreeSet<u32>> = BTreeMap::new();
-        for (keychain, indices) in &used {
-            let unreachable = stranded.entry(*keychain).or_default();
-            let mut reach = RISKY_GAP - 1;
-            for &index in indices {
-                if index <= reach {
-                    reach = index + RISKY_GAP;
-                } else {
-                    unreachable.insert(index);
+        used.into_iter()
+            .map(|(keychain, indices)| {
+                let mut unreachable = BTreeSet::new();
+                let mut reach = RISKY_GAP - 1;
+                for index in indices {
+                    if index <= reach {
+                        reach = index + RISKY_GAP;
+                    } else {
+                        unreachable.insert(index);
+                    }
                 }
-            }
-        }
-        coins
-            .iter()
-            .enumerate()
-            .filter(|(_, (keychain, index))| stranded[keychain].contains(index))
-            .map(|(position, _)| position)
+                (keychain, (reach, unreachable))
+            })
             .collect()
+    }
+
+    /// Fail with [`ConsolidateError::NoFindableChange`] unless a [`RISKY_GAP`]-window restore
+    /// would find change at internal `index`, by the same crawl that found the coins stranded.
+    fn refuse_unfindable_change(
+        &self,
+        master_appkey: MasterAppkey,
+        index: NormalIndex,
+    ) -> Result<()> {
+        let internal = (master_appkey, BitcoinAccountKeychain::internal());
+        let reach = self
+            .restore_crawl(master_appkey)
+            .get(&internal)
+            .map_or(RISKY_GAP - 1, |&(reach, _)| reach);
+        if index.to_u32() > reach {
+            return Err(ConsolidateError::NoFindableChange.into());
+        }
+        Ok(())
     }
     /// How many coins the wallet holds — what the "Consolidate (n)" menu action shows and gates on
     /// (one coin into one coin is a pure fee burn). A plain count: which of them a consolidation
@@ -636,15 +682,23 @@ impl CoordSuperWallet {
     }
 
     /// Plan moving every stranded coin worth moving at `feerate` to a change address a restore
-    /// can reach. A single coin is enough, since moving it is the point.
+    /// can reach. A single coin is enough, since moving it is the point. Refused when no such
+    /// address is free of the graph, the retired set and `in_flight`.
     pub fn plan_consolidate_stranded(
         &mut self,
         master_appkey: MasterAppkey,
         feerate: f32,
         max_inputs: Option<usize>,
+        in_flight: &[bitcoin::Transaction],
     ) -> Result<SendPlan> {
         let coins = self.gap_stranded_coins(master_appkey);
-        self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 1)
+        let mut plan = self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 1)?;
+        plan.rescues_stranded = true;
+        // Said here, where the user picks a rate. The commit asks again: a signing session can
+        // take the address in between.
+        let change = self.change_index(master_appkey, &self.taken_spks(in_flight), |_| false)?;
+        self.refuse_unfindable_change(master_appkey, change)?;
+        Ok(plan)
     }
 
     /// Every one of `coins` worth more than it costs to spend at `feerate` goes in, the largest
@@ -726,12 +780,13 @@ impl CoordSuperWallet {
     /// Turn a [`SendPlan`] into a signable template. This is the wallet's single change-address
     /// allocation point: the lowest revealed internal index that is not taken (see
     /// [`CoordSuperWallet::taken_spks`]) and that the transaction does not also pay as a
-    /// recipient, else the first such index past the frontier. Committing reveals nothing and
-    /// stores nothing: a commit nobody signs leaves no trace, so the next one may take the same
-    /// index and no frontier moves for a send that never happens. Once signing starts, the
-    /// transaction is in `in_flight` — the coordinator's signing sessions, active and finished,
-    /// every output of them — until it is broadcast into the graph or forgotten into the retired
-    /// set.
+    /// recipient, else the first such index past the frontier, revealed once the commit is
+    /// sound so the wallet knows the address it pays. Nothing else is revealed or stored: a
+    /// recipient of ours keeps its frontier, and a commit nobody signs leaves at most a revealed
+    /// change index the next commit takes again. Once signing starts, the transaction is in
+    /// `in_flight` — the coordinator's signing sessions, active and finished, every output of
+    /// them — until it is broadcast into the graph or forgotten into the retired set. A rescue of
+    /// stranded coins is refused when no change address a restore would find is free.
     ///
     /// The plan pinned its inputs' immutable identities, so committing re-canonicalizes only
     /// the plan's own outpoints to re-check the one mutable fact: each must still be unspent —
@@ -749,6 +804,7 @@ impl CoordSuperWallet {
             .map_err(|err| anyhow!("a planned input is no longer spendable: {err}"))?;
 
         let mut template = TransactionTemplate::new();
+        let mut change = None;
 
         for &(bip32_path, outpoint, _) in &plan.selected {
             let prev_tx = self
@@ -774,6 +830,10 @@ impl CoordSuperWallet {
                     .iter()
                     .any(|txo| txo.script_pubkey.as_script() == spk)
             })?;
+            if plan.rescues_stranded {
+                self.refuse_unfindable_change(plan.master_appkey, index)?;
+            }
+            change = Some(index);
 
             template.push_owned_output(
                 Amount::from_sat(value),
@@ -813,12 +873,22 @@ impl CoordSuperWallet {
             &claimed_own_spks(&template),
             in_flight,
         )?;
+        // The wallet must know the change address before the template leaves here, or once it
+        // is paid the change is not counted, not spendable, and not watched for. Revealed only
+        // now, so a refused commit allocates nothing; the next commit takes it again if nothing
+        // signs this one.
+        if let Some(index) = change {
+            let internal = (plan.master_appkey, BitcoinAccountKeychain::internal());
+            if Some(index.to_u32()) > self.tx_graph.index.last_revealed_index(internal) {
+                self.reveal_to([(internal, index.to_u32())].into())?;
+            }
+        }
         Ok(template)
     }
 
     /// The change index for a new transaction: the lowest revealed one whose script is not in
     /// `taken` and that `pays` does not rule out, else the first such index past the frontier.
-    /// Nothing is revealed: the transaction that pays it does that once it reaches the chain.
+    /// Choosing reveals nothing; the commit reveals the one it uses.
     fn change_index(
         &self,
         master_appkey: MasterAppkey,
@@ -904,7 +974,10 @@ impl CoordSuperWallet {
                 return Err(refuse(&txout.script_pubkey));
             }
         }
-        for payer in in_flight.iter().chain(self.broadcasting.values()) {
+        for payer in in_flight
+            .iter()
+            .chain(self.broadcasting.values().map(|(tx, _)| tx))
+        {
             if payer.compute_txid() == txid || replaces(payer) {
                 continue;
             }
@@ -922,21 +995,63 @@ impl CoordSuperWallet {
     /// Check `tx` (see [`Self::refuse_reuse_by`]) and count it as paying its outputs until
     /// [`Self::end_broadcast`], so a second broadcast to one of them made before this one lands
     /// is refused. The check and the marking happen under one lock of the wallet, before any
-    /// network I/O.
+    /// network I/O. `claimed_own` carries the ownership the signing sessions proved: `tx` itself
+    /// is only a transaction.
     pub fn begin_broadcast(
         &mut self,
         tx: &bitcoin::Transaction,
+        claimed_own: &HashSet<ScriptBuf>,
         in_flight: &[bitcoin::Transaction],
     ) -> Result<(), SendToUsedAddressError> {
-        self.refuse_reuse_by(tx, &HashSet::new(), in_flight)?;
-        self.broadcasting.insert(tx.compute_txid(), tx.clone());
+        self.refuse_reuse_by(tx, claimed_own, in_flight)?;
+        self.broadcasting
+            .entry(tx.compute_txid())
+            .or_insert_with(|| (tx.clone(), 0))
+            .1 += 1;
         Ok(())
     }
 
-    /// The broadcast of `txid` is over: on success the graph has the transaction by now, and on
-    /// failure nothing pays its outputs.
+    /// One broadcast of `txid` is over: on success the graph has the transaction by now, and on
+    /// failure nothing pays its outputs. Another broadcast of it still under way keeps them.
     pub fn end_broadcast(&mut self, txid: bitcoin::Txid) {
-        self.broadcasting.remove(&txid);
+        if let Some((_, count)) = self.broadcasting.get_mut(&txid) {
+            *count -= 1;
+            if *count == 0 {
+                self.broadcasting.remove(&txid);
+            }
+        }
+    }
+
+    /// Fail with [`SendToUsedAddressError`] if `psbt` pays an address of ours that one of its own
+    /// inputs spends from. The coin's funding paid that address already, whether or not the
+    /// wallet has seen it: an offline PSBT carries its inputs' previous outputs with it. Ours
+    /// means indexed or in `claimed_own`.
+    pub fn refuse_paying_its_inputs(
+        &self,
+        psbt: &bitcoin::Psbt,
+        claimed_own: &HashSet<ScriptBuf>,
+    ) -> Result<(), SendToUsedAddressError> {
+        let spent = psbt
+            .inputs
+            .iter()
+            .zip(&psbt.unsigned_tx.input)
+            .filter_map(|(input, txin)| {
+                input.witness_utxo.as_ref().or_else(|| {
+                    let funding = input.non_witness_utxo.as_ref()?;
+                    funding.output.get(txin.previous_output.vout as usize)
+                })
+            })
+            .map(|txout| &txout.script_pubkey)
+            .collect::<HashSet<_>>();
+        match psbt.unsigned_tx.output.iter().find(|txout| {
+            let spk = &txout.script_pubkey;
+            spent.contains(spk) && (claimed_own.contains(spk) || self.is_own_spk(spk))
+        }) {
+            Some(txout) => Err(SendToUsedAddressError {
+                script_pubkey: txout.script_pubkey.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -955,7 +1070,7 @@ pub fn claimed_own_spks<S>(template: &TransactionTemplate<S>) -> HashSet<ScriptB
 pub(crate) mod test {
     use super::*;
     use crate::bitcoin::chain_sync::{ChainClient, ConnectionHandler, ElectrumConfig};
-    use crate::bitcoin::wallet::CoordSuperWallet;
+    use crate::bitcoin::wallet::{CoordSuperWallet, LOOKAHEAD};
     use crate::persist::Persisted;
     use crate::settings::ElectrumEnabled;
     use bdk_chain::{
@@ -1179,7 +1294,7 @@ pub(crate) mod test {
 
         fn plan_stranded(&mut self, feerate: f32) -> Result<SendPlan> {
             self.wallet
-                .plan_consolidate_stranded(self.master_appkey, feerate, None)
+                .plan_consolidate_stranded(self.master_appkey, feerate, None, &[])
         }
 
         fn plan(&mut self, sats: u64) -> SendPlan {
@@ -1374,8 +1489,8 @@ pub(crate) mod test {
         }
         assert_eq!(
             f.last_revealed_internal(),
-            None,
-            "committing reveals nothing"
+            Some(0),
+            "the commits share one change index, revealed once"
         );
 
         let plan = f.plan(10_000);
@@ -1407,13 +1522,7 @@ pub(crate) mod test {
     /// What forgetting a signed session does to the wallet: its outputs are retired, on behalf of
     /// the transaction.
     fn forget(f: &mut Fixture, template: &TransactionTemplate) {
-        let tx = template.to_rust_bitcoin_tx();
-        f.wallet
-            .retire(
-                tx.output.iter().map(|txout| txout.script_pubkey.clone()),
-                Some(tx.compute_txid()),
-            )
-            .unwrap();
+        f.wallet.retire_forgotten([template]).unwrap();
     }
 
     /// A signed transaction the user forgets without broadcasting can still reach the network,
@@ -1628,8 +1737,8 @@ pub(crate) mod test {
         assert!(is_reuse_refusal(&err), "got: {err}");
     }
 
-    /// Paying the next receive address of our own moves no frontier: a send that is never signed
-    /// leaves nothing behind. While it is being signed, Receive skips the address.
+    /// Paying the next receive address of our own moves no receive frontier: a send that is never
+    /// signed leaves nothing behind. While it is being signed, Receive skips the address.
     #[test]
     fn a_payment_to_our_next_receive_address_takes_it_out_of_circulation_only_while_in_flight() {
         let mut f = Fixture::new();
@@ -1646,9 +1755,9 @@ pub(crate) mod test {
         let external = (f.master_appkey, BitcoinAccountKeychain::external());
         assert_eq!(
             f.wallet.tx_graph.index.last_revealed_index(external),
-            Some(0)
+            Some(0),
+            "paying our next receive address does not reveal it"
         );
-        assert_eq!(f.last_revealed_internal(), None);
 
         let in_flight = [pending];
         assert_eq!(
@@ -1848,7 +1957,7 @@ pub(crate) mod test {
             .to_rust_bitcoin_tx();
         f.wallet.broadcast_success(original.clone());
         f.wallet
-            .begin_broadcast(&original, &[])
+            .begin_broadcast(&original, &HashSet::new(), &[])
             .expect("nothing else pays it yet");
         f.wallet.end_broadcast(original.compute_txid());
 
@@ -1858,11 +1967,238 @@ pub(crate) mod test {
             ..Default::default()
         }];
         f.wallet.broadcast_success(unrelated);
-        assert!(f.wallet.begin_broadcast(&original, &[]).is_err());
+        assert!(f
+            .wallet
+            .begin_broadcast(&original, &HashSet::new(), &[])
+            .is_err());
+    }
+
+    /// Scripts a forgotten transaction paid, for a fixture that needs many addresses taken.
+    fn retire_change(f: &mut Fixture, indices: impl IntoIterator<Item = u32>) {
+        let forgotten = bitcoin::Txid::from_byte_array([7; 32]);
+        let spks = indices
+            .into_iter()
+            .map(|index| crate::bitcoin::peek_spk(f.master_appkey, change(index)))
+            .collect::<Vec<_>>();
+        f.wallet
+            .retire(spks.into_iter().map(|spk| (spk, forgotten)))
+            .unwrap();
+    }
+
+    /// Change goes where the wallet can see it, however far past the frontier the first free
+    /// index is: it is revealed before the template leaves the commit, so once broadcast the
+    /// change is counted and spendable, and still is after a restart.
+    #[test]
+    fn change_past_a_thousand_taken_addresses_stays_spendable() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        retire_change(&mut f, 0..LOOKAHEAD);
+        let plan = f.plan(10_000);
+        let template = f.wallet.commit_send(&plan, &[]).unwrap();
+        assert_eq!(change_index(&template, f.master_appkey), LOOKAHEAD);
+        f.wallet.broadcast_success(template.to_rust_bitcoin_tx());
+
+        let master_appkey = f.master_appkey;
+        let change_held = |wallet: &mut CoordSuperWallet| {
+            wallet
+                .all_unspent(master_appkey)
+                .iter()
+                .any(|&(path, _, _)| path == change(LOOKAHEAD))
+        };
+        assert!(change_held(&mut f.wallet), "the change is spendable");
+        let db = f.wallet.db.clone();
+        let (client, _handler) = chain_client(&db);
+        let mut reloaded = CoordSuperWallet::load_or_init(db, NETWORK, client).unwrap();
+        assert!(change_held(&mut reloaded), "and still is after a restart");
+    }
+
+    /// A rescue moves stranded coins to change a restore finds. When every change address a
+    /// restore checks first is taken, it cannot, so it is refused rather than charged for.
+    #[test]
+    fn a_rescue_with_no_findable_change_is_refused() {
+        let mut f = Fixture::new();
+        f.fund_keychain(BitcoinAccountKeychain::internal(), 25, 500_000, 100);
+        retire_change(&mut f, 0..RISKY_GAP);
+
+        let err = f.plan_stranded(10.0).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConsolidateError>(),
+            Some(&ConsolidateError::NoFindableChange),
+            "got: {err}"
+        );
+        assert_eq!(
+            f.wallet.gap_stranded_value(f.master_appkey, NUDGE_BAR),
+            (1, 500_000),
+            "the coin is still stranded, and still reported"
+        );
+    }
+
+    /// The plan saw a findable change address free, but by the commit a signing session pays
+    /// it. The commit asks again and refuses.
+    #[test]
+    fn a_rescue_whose_findable_change_a_signing_session_holds_is_refused_at_commit() {
+        let mut f = Fixture::new();
+        f.fund_keychain(BitcoinAccountKeychain::internal(), 25, 500_000, 100);
+        let last_findable = RISKY_GAP - 1;
+        retire_change(&mut f, 0..last_findable);
+        let plan = f.plan_stranded(10.0).unwrap();
+
+        let session = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: crate::bitcoin::peek_spk(f.master_appkey, change(last_findable)),
+            }],
+        };
+        let err = f.wallet.commit_send(&plan, &[session]).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConsolidateError>(),
+            Some(&ConsolidateError::NoFindableChange),
+            "got: {err}"
+        );
+    }
+
+    /// A transaction that reached the wallet needs no retiring when its session is forgotten:
+    /// the graph already says what it pays, and knows what it spends. So a replacement — a fee
+    /// bump paying the same addresses — still passes, and so does the original.
+    #[test]
+    fn forgetting_a_broadcast_transaction_leaves_its_replacement_free() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+        let template = f.wallet.commit_send(&plan, &[]).unwrap();
+        let original = template.to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(original.clone());
+        forget(&mut f, &template);
+
+        let change_spk = crate::bitcoin::peek_spk(
+            f.master_appkey,
+            change(change_index(&template, f.master_appkey)),
+        );
+        let mut bump = original.clone();
+        bump.output
+            .iter_mut()
+            .find(|txout| txout.script_pubkey == change_spk)
+            .expect("the send has change")
+            .value -= Amount::from_sat(1_000);
+        f.wallet
+            .refuse_reuse_by(&bump, &claimed_own_spks(&template), &[])
+            .expect("a replacement of the original");
+        f.wallet
+            .begin_broadcast(&original, &HashSet::new(), &[])
+            .expect("the original again");
+    }
+
+    /// A finished session whose transaction reached the wallet pays nothing the graph does not
+    /// already say it pays, so it is not rebuilt into every check; what it proved stays.
+    #[test]
+    fn a_signing_session_the_wallet_has_the_transaction_of_holds_nothing_more() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+        let template = f.wallet.commit_send(&plan, &[]).unwrap();
+        assert_eq!(f.wallet.in_flight([&template]).txs.len(), 1);
+
+        f.wallet.broadcast_success(template.to_rust_bitcoin_tx());
+        let in_flight = f.wallet.in_flight([&template]);
+        assert!(in_flight.txs.is_empty());
+        assert_eq!(in_flight.claimed_own, claimed_own_spks(&template));
+    }
+
+    /// A forgotten transaction can pay an address of ours past the index, proved by its
+    /// template. It is retired, and a new payment to it is refused although the index does not
+    /// know it.
+    #[test]
+    fn a_retired_address_past_the_index_is_refused_as_a_recipient() {
+        let mut f = Fixture::new();
+        let far = receive(LOOKAHEAD + 5);
+        let mut forgotten = TransactionTemplate::new();
+        forgotten.push_imaginary_owned_input(
+            LocalSpk {
+                master_appkey: f.master_appkey,
+                bip32_path: receive(0),
+            },
+            Amount::from_sat(100_000),
+        );
+        forgotten.push_owned_output(
+            Amount::from_sat(50_000),
+            LocalSpk {
+                master_appkey: f.master_appkey,
+                bip32_path: far,
+            },
+        );
+        f.wallet.retire_forgotten([&forgotten]).unwrap();
+
+        let far_spk = crate::bitcoin::peek_spk(f.master_appkey, far);
+        assert!(!f.wallet.is_own_spk(&far_spk), "past the index");
+        assert!(f.wallet.refuse_used_own_addresses([far_spk], &[]).is_err());
+    }
+
+    /// The transaction a broadcast sends is only a transaction; the ownership its signing session
+    /// proved comes with it, so an address of ours past the index that something else pays is
+    /// refused as it was at signing.
+    #[test]
+    fn a_broadcast_counts_the_ownership_its_session_proved() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let far_spk = crate::bitcoin::peek_spk(f.master_appkey, receive(LOOKAHEAD + 5));
+        let pays_far = |input: u8| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([input; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: far_spk.clone(),
+            }],
+        };
+        f.wallet.broadcast_success(pays_far(1));
+
+        let ours = pays_far(2);
+        let proved = HashSet::from([far_spk.clone()]);
+        assert!(f.wallet.begin_broadcast(&ours, &proved, &[]).is_err());
+    }
+
+    /// An offline PSBT carries the coins it spends. One that pays the address a coin of ours sits
+    /// at pays that address twice, though the wallet never saw the coin arrive.
+    #[test]
+    fn a_psbt_paying_the_address_of_a_coin_it_spends_is_refused() {
+        let f = Fixture::new();
+        let coin_spk = crate::bitcoin::peek_spk(f.master_appkey, receive(0));
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([3; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: coin_spk.clone(),
+            }],
+        };
+        let mut psbt = bitcoin::Psbt::from_unsigned_tx(tx.clone()).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: coin_spk,
+        });
+
+        f.wallet
+            .refuse_reuse_by(&tx, &HashSet::new(), &[])
+            .expect("the graph has never seen the coin");
+        assert!(f
+            .wallet
+            .refuse_paying_its_inputs(&psbt, &HashSet::new())
+            .is_err());
     }
 
     /// Two broadcasts paying one address of ours can both pass a check made before either lands.
-    /// The first one under way takes the address until it is over.
+    /// The first one under way takes the address until it is over — every copy of it, when the
+    /// same transaction is under way twice.
     #[test]
     fn a_broadcast_under_way_takes_its_addresses_until_it_is_over() {
         let mut f = Fixture::new();
@@ -1880,16 +2216,30 @@ pub(crate) mod test {
             ..Default::default()
         }];
 
-        f.wallet.begin_broadcast(&first, &[]).unwrap();
-        assert!(f.wallet.begin_broadcast(&second, &[]).is_err());
+        f.wallet
+            .begin_broadcast(&first, &HashSet::new(), &[])
+            .unwrap();
+        assert!(f
+            .wallet
+            .begin_broadcast(&second, &HashSet::new(), &[])
+            .is_err());
         assert!(
-            f.wallet.begin_broadcast(&first, &[]).is_ok(),
+            f.wallet
+                .begin_broadcast(&first, &HashSet::new(), &[])
+                .is_ok(),
             "the same transaction again is not reuse"
         );
 
         f.wallet.end_broadcast(first.compute_txid());
+        assert!(
+            f.wallet
+                .begin_broadcast(&second, &HashSet::new(), &[])
+                .is_err(),
+            "the other copy of the first is still under way"
+        );
+        f.wallet.end_broadcast(first.compute_txid());
         f.wallet
-            .begin_broadcast(&second, &[])
+            .begin_broadcast(&second, &HashSet::new(), &[])
             .expect("a failed broadcast pays nothing");
     }
 

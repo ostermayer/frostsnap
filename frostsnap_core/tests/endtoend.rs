@@ -439,10 +439,24 @@ fn a_signing_sessions_transaction_is_in_flight_until_the_session_ends() {
             &mut test_rng,
         )
         .unwrap();
+    fn in_flight(
+        coordinator: &frostsnap_core::coordinator::FrostCoordinator,
+        network: bitcoin::Network,
+    ) -> Vec<bitcoin::Txid> {
+        coordinator
+            .in_flight_templates(network)
+            .map(TransactionTemplate::txid)
+            .collect()
+    }
     assert_eq!(
-        run.coordinator.in_flight_transactions(),
-        vec![signed.to_rust_bitcoin_tx()],
+        in_flight(&run.coordinator, bitcoin::Network::Bitcoin),
+        vec![signed.txid()],
         "active"
+    );
+    assert_eq!(
+        in_flight(&run.coordinator, bitcoin::Network::Testnet),
+        vec![],
+        "another network's session pays nothing here"
     );
     for &device_id in &set {
         let sign_req =
@@ -456,8 +470,8 @@ fn a_signing_sessions_transaction_is_in_flight_until_the_session_ends() {
         .finished_signing_sessions()
         .contains_key(&session_id));
     assert_eq!(
-        run.coordinator.in_flight_transactions(),
-        vec![signed.to_rust_bitcoin_tx()],
+        in_flight(&run.coordinator, bitcoin::Network::Bitcoin),
+        vec![signed.txid()],
         "finished"
     );
 
@@ -470,10 +484,16 @@ fn a_signing_sessions_transaction_is_in_flight_until_the_session_ends() {
             &mut test_rng,
         )
         .unwrap();
-    assert_eq!(run.coordinator.in_flight_transactions().len(), 2);
+    assert_eq!(
+        in_flight(&run.coordinator, bitcoin::Network::Bitcoin).len(),
+        2
+    );
     run.coordinator.cancel_sign_session(cancelled);
     run.coordinator.forget_finished_sign_session(session_id);
-    assert_eq!(run.coordinator.in_flight_transactions(), vec![]);
+    assert_eq!(
+        in_flight(&run.coordinator, bitcoin::Network::Bitcoin),
+        vec![]
+    );
 }
 
 #[test]
