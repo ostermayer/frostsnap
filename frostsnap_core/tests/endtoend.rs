@@ -445,7 +445,7 @@ fn a_signing_sessions_transaction_is_in_flight_until_the_session_ends() {
     ) -> Vec<bitcoin::Txid> {
         coordinator
             .in_flight_templates(network)
-            .map(TransactionTemplate::txid)
+            .map(|(_, template)| template.txid())
             .collect()
     }
     assert_eq!(

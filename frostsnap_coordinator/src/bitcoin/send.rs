@@ -918,7 +918,7 @@ impl CoordSuperWallet {
     /// the derived window). Refused when:
     ///
     /// - two outputs of `tx` pay the same address of ours;
-    /// - it is retired, unless `tx` itself retired it;
+    /// - it is retired, unless `tx` itself retired it or spends a coin its retirer spends;
     /// - a transaction in the graph, in `in_flight` or being broadcast pays it — unless that is
     ///   `tx` itself or spends a coin `tx` spends: that one is what `tx` replaces (or is replaced
     ///   by), and only one of the two can confirm.
@@ -946,15 +946,18 @@ impl CoordSuperWallet {
             return Ok(());
         }
         let txid = tx.compute_txid();
-        if let Some(spk) = own.iter().find(|spk| self.retired.retired_for(spk, txid)) {
-            return Err(refuse(spk));
-        }
-
         let spends = tx
             .input
             .iter()
             .map(|txin| txin.previous_output)
             .collect::<HashSet<_>>();
+        if let Some(spk) = own
+            .iter()
+            .find(|spk| self.retired.retired_for(spk, txid, &spends))
+        {
+            return Err(refuse(spk));
+        }
+
         let replaces = |payer: &bitcoin::Transaction| {
             payer
                 .input
@@ -1070,6 +1073,8 @@ pub fn claimed_own_spks<S>(template: &TransactionTemplate<S>) -> HashSet<ScriptB
 pub(crate) mod test {
     use super::*;
     use crate::bitcoin::chain_sync::{ChainClient, ConnectionHandler, ElectrumConfig};
+    use crate::bitcoin::in_flight::InFlight;
+    use crate::bitcoin::retired::Retiring;
     use crate::bitcoin::wallet::{CoordSuperWallet, LOOKAHEAD};
     use crate::persist::Persisted;
     use crate::settings::ElectrumEnabled;
@@ -1080,6 +1085,7 @@ pub(crate) mod test {
     use bdk_coin_select::{CoinSelector, Drain};
     use frostsnap_core::schnorr_fun::fun::Point;
     use frostsnap_core::tweak::NormalIndex;
+    use frostsnap_core::SignSessionId;
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
 
@@ -1981,7 +1987,11 @@ pub(crate) mod test {
             .map(|index| crate::bitcoin::peek_spk(f.master_appkey, change(index)))
             .collect::<Vec<_>>();
         f.wallet
-            .retire(spks.into_iter().map(|spk| (spk, forgotten)))
+            .retire([Retiring {
+                txid: forgotten,
+                spends: vec![],
+                pays: spks,
+            }])
             .unwrap();
     }
 
@@ -2091,6 +2101,105 @@ pub(crate) mod test {
             .expect("the original again");
     }
 
+    /// A bump of a signed transaction can go out while the original's session is still open.
+    /// Forgetting the original then retires what it pays, which the bump pays too; but the bump
+    /// spends the original's coin, so it replaces it, and sending it again is not reuse.
+    #[test]
+    fn a_replacement_is_rebroadcast_after_its_originals_session_is_forgotten() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+        let original = f.wallet.commit_send(&plan, &[]).unwrap();
+        let change_spk = crate::bitcoin::peek_spk(
+            f.master_appkey,
+            change(change_index(&original, f.master_appkey)),
+        );
+        let mut bump = original.to_rust_bitcoin_tx();
+        bump.output
+            .iter_mut()
+            .find(|txout| txout.script_pubkey == change_spk)
+            .expect("the send has change")
+            .value -= Amount::from_sat(500);
+        let in_flight = f.wallet.in_flight([(SignSessionId([1; 32]), &original)]);
+        f.wallet
+            .begin_broadcast(&bump, &in_flight.claimed_own, &in_flight.txs)
+            .unwrap();
+        f.wallet.broadcast_success(bump.clone());
+        f.wallet.end_broadcast(bump.compute_txid());
+
+        forget(&mut f, &original);
+        f.wallet
+            .begin_broadcast(&bump, &HashSet::new(), &[])
+            .expect("the bump again");
+    }
+
+    /// A forgotten transaction's addresses stay retired against any transaction that does not
+    /// replace it, and only against those, also after a restart.
+    #[test]
+    fn retirement_spares_only_a_transaction_that_replaces_the_forgotten_one() {
+        let mut f = Fixture::new();
+        let coin = f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+        let forgotten = f.wallet.commit_send(&plan, &[]).unwrap();
+        forget(&mut f, &forgotten);
+
+        let tx = forgotten.to_rust_bitcoin_tx();
+        let mut replacement = tx.clone();
+        replacement.output[0].value -= Amount::from_sat(500);
+        let mut independent = tx.clone();
+        independent.input[0].previous_output =
+            OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), 0);
+        assert_eq!(tx.input[0].previous_output, coin);
+
+        let db = f.wallet.db.clone();
+        let (client, _handler) = chain_client(&db);
+        let reloaded = CoordSuperWallet::load_or_init(db, NETWORK, client).unwrap();
+        for wallet in [&f.wallet, &reloaded] {
+            wallet
+                .refuse_reuse_by(&replacement, &claimed_own_spks(&forgotten), &[])
+                .expect("it replaces the forgotten transaction");
+            assert!(wallet
+                .refuse_reuse_by(&independent, &claimed_own_spks(&forgotten), &[])
+                .is_err());
+        }
+    }
+
+    /// A session's transaction never changes, so the wallet works it out once: the first read
+    /// that meets the session builds it, and later reads use it until the session ends.
+    #[test]
+    fn a_signing_sessions_transaction_is_worked_out_once_while_the_session_lasts() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+        let first = f.wallet.commit_send(&plan, &[]).unwrap();
+        let plan = f.plan(20_000);
+        let second = f.wallet.commit_send(&plan, &[]).unwrap();
+        let session = SignSessionId([1; 32]);
+        let txids = |in_flight: InFlight| {
+            in_flight
+                .txs
+                .iter()
+                .map(bitcoin::Transaction::compute_txid)
+                .collect::<Vec<_>>()
+        };
+
+        let read = f.wallet.in_flight([(session, &first)]);
+        assert_eq!(txids(read), [first.txid()]);
+        let read = f.wallet.in_flight([(session, &second)]);
+        assert_eq!(
+            txids(read),
+            [first.txid()],
+            "the session's own, worked out once"
+        );
+        assert!(f.wallet.in_flight([]).txs.is_empty(), "ended");
+        let read = f.wallet.in_flight([(session, &second)]);
+        assert_eq!(
+            txids(read),
+            [second.txid()],
+            "worked out again for a new session"
+        );
+    }
+
     /// A finished session whose transaction reached the wallet pays nothing the graph does not
     /// already say it pays, so it is not rebuilt into every check; what it proved stays.
     #[test]
@@ -2099,10 +2208,11 @@ pub(crate) mod test {
         f.fund(0, 1_000_000, 100);
         let plan = f.plan(10_000);
         let template = f.wallet.commit_send(&plan, &[]).unwrap();
-        assert_eq!(f.wallet.in_flight([&template]).txs.len(), 1);
+        let session = SignSessionId([1; 32]);
+        assert_eq!(f.wallet.in_flight([(session, &template)]).txs.len(), 1);
 
         f.wallet.broadcast_success(template.to_rust_bitcoin_tx());
-        let in_flight = f.wallet.in_flight([&template]);
+        let in_flight = f.wallet.in_flight([(session, &template)]);
         assert!(in_flight.txs.is_empty());
         assert_eq!(in_flight.claimed_own, claimed_own_spks(&template));
     }

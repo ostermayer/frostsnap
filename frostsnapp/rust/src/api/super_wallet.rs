@@ -217,7 +217,7 @@ impl SuperWallet {
         template: &TransactionTemplate<S>,
         coordinator: &FrostCoordinator,
     ) -> Result<()> {
-        let wallet = self.inner.lock().unwrap();
+        let mut wallet = self.inner.lock().unwrap();
         let in_flight = wallet.in_flight(coordinator.in_flight_templates(self.network));
         let mut claimed = claimed_own_spks(template);
         claimed.extend(in_flight.claimed_own.iter().cloned());

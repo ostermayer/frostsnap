@@ -1539,34 +1539,40 @@ impl FrostCoordinator {
             .collect()
     }
 
-    /// The transaction of every signing session, ACTIVE and FINISHED, of every key on `network`.
-    /// Each may still reach the network — a finished one may already have, as an exported PSBT —
-    /// so a wallet must treat every script they pay as taken, not only the change it annotated,
-    /// until the session is cancelled or forgotten. Only a fully signed transaction outlives its
-    /// session; keeping that one is the forgetting caller's job. Another network's sessions are
-    /// left out: their transactions cannot pay anything on this one.
+    /// The transaction of every signing session, ACTIVE and FINISHED, of every key on `network`,
+    /// with the session's id. Each may still reach the network — a finished one may already
+    /// have, as an exported PSBT — so a wallet must treat every script they pay as taken, not
+    /// only the change it annotated, until the session is cancelled or forgotten. Only a fully
+    /// signed transaction outlives its session; keeping that one is the forgetting caller's job.
+    /// Another network's sessions are left out: their transactions cannot pay anything on this
+    /// one. A session keeps its id and its transaction from start to finish.
     pub fn in_flight_templates(
         &self,
         network: bitcoin::Network,
-    ) -> impl Iterator<Item = &crate::bitcoin_transaction::TransactionTemplate> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            SignSessionId,
+            &crate::bitcoin_transaction::TransactionTemplate,
+        ),
+    > + '_ {
         let active = self
             .active_signing_sessions
-            .values()
-            .map(|session| (session.key_id, &session.init.group_request.sign_task));
+            .iter()
+            .map(|(&id, session)| (id, session.key_id, &session.init.group_request.sign_task));
         let finished = self
             .finished_signing_sessions
-            .values()
-            .map(|session| (session.key_id, &session.init.group_request.sign_task));
+            .iter()
+            .map(|(&id, session)| (id, session.key_id, &session.init.group_request.sign_task));
         active
             .chain(finished)
-            .filter(move |(key_id, _)| {
+            .filter(move |(_, key_id, _)| {
                 self.keys
                     .get(key_id)
                     .and_then(|key| key.purpose.bitcoin_network())
                     == Some(network)
             })
-            .filter_map(|(_, task)| match task {
-                WireSignTask::BitcoinTransaction(template) => Some(template),
+            .filter_map(|(id, _, task)| match task {
+                WireSignTask::BitcoinTransaction(template) => Some((id, template)),
                 _ => None,
             })
     }

@@ -1,5 +1,6 @@
 use super::chain_sync::ChainClient;
-use super::retired::RetiredSpks;
+use super::in_flight::SessionTxs;
+use super::retired::{RetiredSpks, Retiring};
 use super::send::claimed_own_spks;
 use crate::persist::Persisted;
 use anyhow::{anyhow, Context, Result};
@@ -60,6 +61,8 @@ pub struct CoordSuperWallet {
     /// address cannot both pass the check while neither has landed. Counted, because the same
     /// transaction can be under way twice, and the first to end must not release the other.
     pub(super) broadcasting: HashMap<Txid, (bitcoin::Transaction, usize)>,
+    /// What each signing session's transaction holds, worked out once per session.
+    pub(super) session_txs: SessionTxs,
 }
 
 impl CoordSuperWallet {
@@ -107,6 +110,7 @@ impl CoordSuperWallet {
             network,
             retired,
             broadcasting: HashMap::new(),
+            session_txs: SessionTxs::default(),
         })
     }
 
@@ -543,25 +547,26 @@ impl CoordSuperWallet {
         self.is_own_spk(spk) && self.is_paid(spk)
     }
 
-    /// Never hand out or pay the script of any of `outputs` again, across restarts, although no
-    /// transaction in the graph pays them. Each comes with the transaction that pays it: sending
-    /// that same transaction again is not reuse. Saved before it takes effect, in one database
+    /// Never hand out or pay the scripts each of `txs` pays again, across restarts, although no
+    /// transaction in the graph pays them. Sending one of those transactions again, or one that
+    /// spends a coin it spends, is not reuse. Saved before it takes effect, in one database
     /// transaction, so a failure changes nothing and the caller may retry.
-    pub fn retire(&mut self, outputs: impl IntoIterator<Item = (ScriptBuf, Txid)>) -> Result<()> {
+    pub(crate) fn retire(&mut self, txs: impl IntoIterator<Item = Retiring>) -> Result<()> {
         let mut db = self.db.lock().unwrap();
-        self.retired.retire(&mut db, outputs)
+        self.retired.retire(&mut db, txs)
     }
 
     /// Retire the addresses of ours that each of `signed` pays, for signed transactions whose
     /// signing sessions are about to be forgotten: each can still reach the network. An output is
     /// ours when the index knows its script or the template proved it, which reaches past the
-    /// index. A transaction the graph already has is skipped: the graph already says it pays
-    /// them, and knows what it spends, so a replacement of it still passes.
+    /// index. What each spends is kept with it, so a transaction that replaces it still passes.
+    /// A transaction the graph already has is skipped: the graph already says what it pays and
+    /// spends.
     pub fn retire_forgotten<'a>(
         &mut self,
         signed: impl IntoIterator<Item = &'a TransactionTemplate>,
     ) -> Result<()> {
-        let mut outputs = vec![];
+        let mut retiring = vec![];
         for template in signed {
             let tx = template.to_rust_bitcoin_tx();
             let txid = tx.compute_txid();
@@ -569,15 +574,18 @@ impl CoordSuperWallet {
                 continue;
             }
             let claimed = claimed_own_spks(template);
-            outputs.extend(
-                tx.output
+            retiring.push(Retiring {
+                txid,
+                spends: tx.input.iter().map(|txin| txin.previous_output).collect(),
+                pays: tx
+                    .output
                     .into_iter()
                     .map(|txout| txout.script_pubkey)
                     .filter(|spk| claimed.contains(spk) || self.is_own_spk(spk))
-                    .map(|spk| (spk, txid)),
-            );
+                    .collect(),
+            });
         }
-        self.retire(outputs)
+        self.retire(retiring)
     }
 
     pub fn address_info_for_path(
