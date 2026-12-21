@@ -559,9 +559,9 @@ impl CoordSuperWallet {
     /// Retire the addresses of ours that each of `signed` pays, for signed transactions whose
     /// signing sessions are about to be forgotten: each can still reach the network. An output is
     /// ours when the index knows its script or the template proved it, which reaches past the
-    /// index. What each spends is kept with it, so a transaction that replaces it still passes.
-    /// A transaction the graph already has is skipped: the graph already says what it pays and
-    /// spends.
+    /// index. What each spends is kept with it, so sending it again, or a transaction that
+    /// replaces it, still passes. One the graph holds is retired too: the graph is changed in
+    /// memory before it is saved, so holding it is no proof that a restart will.
     pub fn retire_forgotten<'a>(
         &mut self,
         signed: impl IntoIterator<Item = &'a TransactionTemplate>,
@@ -570,9 +570,6 @@ impl CoordSuperWallet {
         for template in signed {
             let tx = template.to_rust_bitcoin_tx();
             let txid = tx.compute_txid();
-            if self.tx_graph.graph().get_tx(txid).is_some() {
-                continue;
-            }
             let claimed = claimed_own_spks(template);
             retiring.push(Retiring {
                 txid,

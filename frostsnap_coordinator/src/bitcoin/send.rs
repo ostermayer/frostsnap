@@ -2070,9 +2070,9 @@ pub(crate) mod test {
         );
     }
 
-    /// A transaction that reached the wallet needs no retiring when its session is forgotten:
-    /// the graph already says what it pays, and knows what it spends. So a replacement — a fee
-    /// bump paying the same addresses — still passes, and so does the original.
+    /// A transaction that reached the wallet is retired too when its session is forgotten, with
+    /// what it spends. So a replacement — a fee bump paying the same addresses — still passes,
+    /// and so does the original.
     #[test]
     fn forgetting_a_broadcast_transaction_leaves_its_replacement_free() {
         let mut f = Fixture::new();
@@ -2099,6 +2099,41 @@ pub(crate) mod test {
         f.wallet
             .begin_broadcast(&original, &HashSet::new(), &[])
             .expect("the original again");
+    }
+
+    /// The graph takes a broadcast transaction in memory before it saves it. If the save fails
+    /// and the session is then forgotten, the retirement is what still holds the change after a
+    /// restart, while the transaction is out on the network.
+    #[test]
+    fn a_forgotten_transaction_the_graph_failed_to_save_keeps_its_change_after_a_restart() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+        let sent = f.wallet.commit_send(&plan, &[]).unwrap();
+        assert_eq!(change_index(&sent, f.master_appkey), 0);
+
+        let db = f.wallet.db.clone();
+        db.lock()
+            .unwrap()
+            .pragma_update(None, "query_only", true)
+            .unwrap();
+        f.wallet.broadcast_success(sent.to_rust_bitcoin_tx());
+        db.lock()
+            .unwrap()
+            .pragma_update(None, "query_only", false)
+            .unwrap();
+        assert!(
+            f.wallet.get_tx(sent.txid()).is_some(),
+            "held in memory only"
+        );
+        forget(&mut f, &sent);
+
+        let (client, _handler) = chain_client(&db);
+        f.wallet = CoordSuperWallet::load_or_init(db, NETWORK, client).unwrap();
+        assert!(f.wallet.get_tx(sent.txid()).is_none(), "the save failed");
+        let plan = f.plan(10_000);
+        let next = f.wallet.commit_send(&plan, &[]).unwrap();
+        assert_eq!(change_index(&next, f.master_appkey), 1);
     }
 
     /// A bump of a signed transaction can go out while the original's session is still open.
