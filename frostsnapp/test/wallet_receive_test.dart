@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
@@ -60,6 +60,7 @@ class _FakeAddressInfo implements AddressInfo {
     required this.index,
     this.external = true,
     this.used = false,
+    this.taken = false,
     this.revealed = true,
   }) : address = _FakeAddress(
          '${external ? 'bc1preceive' : 'bc1pchange'}${index.toString().padLeft(4, '0')}',
@@ -72,6 +73,8 @@ class _FakeAddressInfo implements AddressInfo {
   @override
   bool used;
   @override
+  bool taken;
+  @override
   bool revealed;
   @override
   Address address;
@@ -81,11 +84,12 @@ class _FakeAddressInfo implements AddressInfo {
 }
 
 /// A receive keychain: `peekNextAddress` names the next index, `shareNextAddress` reveals it,
-/// `pay` marks one used.
+/// `pay` marks one used, `inFlight` ones a signing session pays.
 class _FakeSuperWallet implements SuperWallet {
   int revealed = 0;
   int shareCalls = 0;
   final paid = <int>{};
+  final inFlight = <int>{};
 
   /// What the next share or peek throws, as when the database cannot be written.
   Object? failure;
@@ -95,6 +99,7 @@ class _FakeSuperWallet implements SuperWallet {
   _FakeAddressInfo info(int index) => _FakeAddressInfo(
     index: index,
     used: paid.contains(index),
+    taken: paid.contains(index) || inFlight.contains(index),
     revealed: index < revealed,
   );
 
@@ -234,6 +239,34 @@ Future<void> pumpVerify(WidgetTester tester) async {
   await tester.pump();
   await tester.pump(const Duration(seconds: 1));
 }
+
+/// A clipboard that finishes writing only when the returned completer completes.
+Completer<void> slowClipboard(WidgetTester tester) {
+  final written = Completer<void>();
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    (call) async {
+      if (call.method == 'Clipboard.setData') await written.future;
+      return null;
+    },
+  );
+  addTearDown(
+    () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      null,
+    ),
+  );
+  return written;
+}
+
+/// Past Copy's pause before it goes on to verify.
+Future<void> pumpPastCopy(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(seconds: 1));
+}
+
+const paidNote =
+    'This address received a payment. Frostsnap uses each address once.';
 
 void main() {
   late _FakeCoordinator fakeCoord;
@@ -481,12 +514,7 @@ void main() {
 
     expect(copy, findsNothing);
     expect(qr, findsNothing);
-    expect(
-      find.text(
-        'This address received a payment. Frostsnap uses each address once.',
-      ),
-      findsOneWidget,
-    );
+    expect(find.text(paidNote), findsOneWidget);
 
     await tester.tap(newAddress);
     await tester.pumpAndSettle();
@@ -511,15 +539,121 @@ void main() {
     await harness.sync(tester);
 
     expect(find.byType(PrettyQrView), findsNothing);
-    expect(
-      find.text(
-        'This address received a payment. Frostsnap uses each address once.',
-      ),
-      findsWidgets,
-    );
+    expect(find.text(paidNote), findsWidgets);
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
     expect(fakeCoord.verified, isEmpty);
     expect(verifyHint, findsNothing);
+  });
+
+  testWidgets(
+    'a payment before Copy goes on to verify stops the verification',
+    (tester) async {
+      final harness = Harness();
+      addTearDown(harness.txStates.close);
+      final clipboard = slowClipboard(tester);
+      await tester.pumpWidget(harness.build());
+      await tester.pumpAndSettle();
+      await tester.tap(copy);
+      await tester.pump();
+      expect(harness.superWallet.shareCalls, 1);
+
+      // No sync: the page must not rely on hearing of it.
+      harness.superWallet.pay(0);
+      clipboard.complete();
+      await pumpPastCopy(tester);
+
+      expect(fakeCoord.verified, isEmpty);
+      expect(verifyHint, findsNothing);
+      expect(find.text(paidNote), findsOneWidget);
+    },
+  );
+
+  testWidgets('a payment while the device verifies the address cancels it', (
+    tester,
+  ) async {
+    final harness = Harness();
+    addTearDown(harness.txStates.close);
+    await tester.pumpWidget(harness.build());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Verify Address'));
+    await pumpVerify(tester);
+    expect(fakeCoord.verified, [0]);
+
+    harness.superWallet.pay(0);
+    harness.txStates.add(
+      TxState(txs: const [], balance: 0, untrustedPendingBalance: 0),
+    );
+    await pumpVerify(tester);
+
+    expect(fakeCoord.cancels, 1);
+    expect(verifyHint, findsNothing);
+  });
+
+  testWidgets(
+    'QR Code refuses a shared address paid without the page hearing',
+    (tester) async {
+      useTallScreen(tester);
+      final harness = Harness();
+      addTearDown(harness.txStates.close);
+      await tester.pumpWidget(harness.build());
+      await tester.pumpAndSettle();
+      await tester.tap(showAddress);
+      await tester.pumpAndSettle();
+
+      harness.superWallet.pay(0);
+      await tester.tap(qr);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PrettyQrView), findsNothing);
+      expect(find.text(paidNote), findsOneWidget);
+      expect(fakeCoord.verified, isEmpty);
+    },
+  );
+
+  testWidgets('an address a signing session pays is not shared again', (
+    tester,
+  ) async {
+    useTallScreen(tester);
+    final harness = Harness();
+    addTearDown(harness.txStates.close);
+    await tester.pumpWidget(harness.build());
+    await tester.pumpAndSettle();
+    await tester.tap(showAddress);
+    await tester.pumpAndSettle();
+
+    harness.superWallet.inFlight.add(0);
+    await tester.tap(copy);
+    await pumpPastCopy(tester);
+
+    expect(find.text('In use'), findsOneWidget);
+    expect(copy, findsNothing);
+    expect(qr, findsNothing);
+    expect(fakeCoord.verified, isEmpty);
+  });
+
+  testWidgets('a slow Copy finishing after New address neither hands out nor '
+      'verifies the new address', (tester) async {
+    final harness = Harness();
+    addTearDown(harness.txStates.close);
+    final clipboard = slowClipboard(tester);
+    await tester.pumpWidget(harness.build());
+    await tester.pumpAndSettle();
+    await tester.tap(copy);
+    await tester.pump();
+    expect(harness.superWallet.shareCalls, 1);
+
+    harness.superWallet.pay(0);
+    await harness.sync(tester);
+    await tester.tap(newAddress);
+    await tester.pumpAndSettle();
+    expect(find.text('Address #1'), findsWidgets);
+
+    clipboard.complete();
+    await pumpPastCopy(tester);
+
+    expect(harness.superWallet.shareCalls, 1, reason: '#1 is still hidden');
+    expect(shownAddress(1), findsNothing);
+    expect(fakeCoord.verified, isEmpty);
   });
 }

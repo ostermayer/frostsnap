@@ -221,8 +221,10 @@ class _ReceiverPageState extends State<ReceivePage> {
     if (v == ReceivePageFocus.verify && isChange) v = ReceivePageFocus.awaitTx;
     if (v == _focus || _address == null) return;
     if (v == ReceivePageFocus.verify) {
-      // The device shows the address, so it is handed out first.
-      if (_ensureShared() == null) return;
+      // The device shows the address, so this page's own is handed out first, and not at all
+      // once something has taken it. An old one from the list or lookup is never handed out
+      // here, so it is verified as it is.
+      if (_isOwn && _ensureShared() == null) return;
       _verifyStreamSub?.cancel();
       final targetDevices = widget.wallet
           .frostKey()!
@@ -296,6 +298,7 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool get isChange => _address?.external == false;
   bool get isRevealed => _address?.revealed ?? false;
   bool get isUsed => _address?.used ?? false;
+  bool get isTaken => _address?.taken ?? false;
 
   AddressInfo? _address;
   bool get isReady => _address != null;
@@ -314,11 +317,11 @@ class _ReceiverPageState extends State<ReceivePage> {
   /// Whether the address in an open QR dialog has been paid.
   ValueNotifier<bool>? _qrPaid;
 
+  /// Whether [_address] is the one this page holds to hand out, rather than an old one.
+  bool get _isOwn => _hidden || _address?.index == _sharedIndex;
+
   bool get isShareable =>
-      !isChange &&
-      !isUsed &&
-      _address != null &&
-      (_hidden || _address!.index == _sharedIndex);
+      !isChange && !isUsed && !isTaken && _address != null && _isOwn;
 
   /// Hold the next receive address, hidden, without handing it out.
   void _peekNewAddress() {
@@ -333,9 +336,19 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   /// The address to share: the one this page holds, handed out now if it is still hidden.
   /// Another screen may have handed out the held one meanwhile, so the wallet's answer is the
-  /// one shown and shared. Null when that failed; the user is told.
+  /// one shown and shared. Null when that failed, or when the address is no longer shareable;
+  /// the page says why.
   AddressInfo? _ensureShared() {
-    if (!_hidden) return _address;
+    if (!_hidden) {
+      // A payment or a signing session may have taken it without this page hearing, so the
+      // wallet is asked again at the moment of sharing.
+      final index = _address?.index;
+      final latest = index == null || isChange
+          ? null
+          : wallet.getAddressInfo(index);
+      if (latest != null) setState(() => _address = latest);
+      return isShareable ? _address : null;
+    }
     try {
       final shared = wallet.shareNextAddress();
       setState(() {
@@ -363,6 +376,8 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   static const paidNote =
       'This address received a payment. Frostsnap uses each address once.';
+  static const takenNote =
+      'Another transaction pays this address. Frostsnap uses each address once.';
 
   static const tilePadding = EdgeInsets.symmetric(horizontal: 16);
   static const tileShape = RoundedRectangleBorder(
@@ -409,11 +424,16 @@ class _ReceiverPageState extends State<ReceivePage> {
             addr = wallet.getAddressInfo(index);
           }
         }
+        final wasUsed = isUsed;
         setState(() {
           allTxs = txState.txs;
           if (addr != null) _address = addr;
         });
         _qrPaid?.value = isUsed;
+        // The device would show the sender an address that has just been paid.
+        if (!wasUsed && isUsed && _focus == ReceivePageFocus.verify) {
+          focus = ReceivePageFocus.share;
+        }
       }
     });
   }
@@ -609,7 +629,9 @@ class _ReceiverPageState extends State<ReceivePage> {
     });
     await copyToClipboardQuietly(address.address.toString());
     await Future.delayed(beforeVerify);
-    if (!mounted) return;
+    // The page may have moved to another address meanwhile; this verification was for the one
+    // copied.
+    if (!mounted || _hidden || _address?.index != address.index) return;
     focus = ReceivePageFocus.verify;
   }
 
@@ -627,6 +649,10 @@ class _ReceiverPageState extends State<ReceivePage> {
       _ when address.used && address.index == _sharedIndex => (
         'Used',
         paidNote,
+      ),
+      _ when address.taken && address.index == _sharedIndex => (
+        'In use',
+        takenNote,
       ),
       _ => (
         address.used ? 'Used' : 'Unused',
@@ -892,7 +918,9 @@ class _ReceiverPageState extends State<ReceivePage> {
         false;
     if (identical(_qrPaid, paid)) _qrPaid = null;
     paid.dispose();
-    if (isDone && mounted && !isUsed) focus = ReceivePageFocus.verify;
+    if (!isDone || !mounted || _hidden || _address?.index != address.index)
+      return;
+    if (!isUsed) focus = ReceivePageFocus.verify;
   }
 
   void openAddressPicker(BuildContext context, AddressInfo address) {

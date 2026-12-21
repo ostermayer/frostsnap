@@ -28,12 +28,12 @@ const reuseRefusal =
     "Ask for a new address.";
 
 class _FakeApi implements RustLibApi {
-  /// The tests type whole satoshis.
+  /// The tests type whole satoshis; past what an int holds is too large.
   @override
   int crateApiTransactionParseAmount({
     required String text,
     required AmountDenomination denomination,
-  }) => int.parse(text);
+  }) => int.tryParse(text) ?? (throw ParseAmountError.tooLarge);
 
   @override
   bool crateApiTransactionAmountTypeIsSendMax({required AmountType that}) =>
@@ -325,5 +325,23 @@ void main() {
     await replaceRecipient(tester, 'bitcoin:$otherAddress?amount=0.0002');
 
     expect(shownAmount(tester), '20000');
+  });
+
+  testWidgets('a new payment request for the same amount replaces an amount '
+      'typed too large', (tester) async {
+    final superWallet = _FakeSuperWallet();
+    await tester.pumpWidget(sendPage(superWallet));
+    final request = 'bitcoin:$otherAddress?amount=0.0001';
+    await submitRecipient(tester, request);
+    const tooLarge = '99999999999999999999';
+    await enterAmount(tester, tooLarge);
+    expect(shownAmount(tester), tooLarge);
+    expect(find.text('Amount is too large.'), findsOneWidget);
+
+    await tester.tap(find.text('Recipient'));
+    await tester.pumpAndSettle();
+    await replaceRecipient(tester, request);
+
+    expect(shownAmount(tester), '10000');
   });
 }

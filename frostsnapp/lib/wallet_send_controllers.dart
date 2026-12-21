@@ -231,7 +231,11 @@ class AmountInputController with ChangeNotifier {
       AmountType_Value(:final field0) => field0,
       _ => null,
     };
-    if (held != _amount) amount = held;
+    // An invalid edit keeps the last valid amount, so the text can be wrong while the amounts
+    // agree.
+    if (held != _amount || _textEditingController.text != amountText) {
+      amount = held;
+    }
   }
 
   /// Update state by applying an [text] from user input.
