@@ -575,10 +575,7 @@ Future<bool> showBroadcastConfirmDialog(
           ElevatedButton(
             onPressed: () async {
               try {
-                await superWallet.broadcastTx(
-                  masterAppkey: masterAppkey,
-                  tx: tx.signedTx,
-                );
+                await superWallet.broadcastTx(tx: tx.signedTx);
                 if (dialogContext.mounted) {
                   Navigator.pop(context, true);
                 }

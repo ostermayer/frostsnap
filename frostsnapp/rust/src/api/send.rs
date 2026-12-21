@@ -5,12 +5,9 @@
 
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::send as coord_send;
-use frostsnap_coordinator::frostsnap_core::tweak::BitcoinAccount;
 
-use super::coordinator::Coordinator;
 use super::signing::UnsignedTx;
 use super::super_wallet::SuperWallet;
-use crate::frb_generated::RustAutoOpaque;
 
 /// A finished coin selection that has reserved nothing.
 #[frb(opaque)]
@@ -108,26 +105,16 @@ impl SuperWallet {
     }
 
     /// Turn a plan into a signable transaction — the single point that allocates the change
-    /// address. The change index skips every index reserved by an in-flight signing session
-    /// (active AND finished-but-unbroadcast, queried live from the coordinator — the wallet
-    /// stores no reservation state). Fails if the wallet no longer holds a planned input (spent
-    /// since planning) or a recipient is an address of ours that something else has paid since;
-    /// the plan is dead then and the flow builds a new one.
+    /// address. The change skips every address a signing session pays (active and
+    /// finished-but-unbroadcast, of any key, read live from the coordinator — the wallet stores
+    /// no reservation state). Fails if the wallet no longer holds a planned input (spent since
+    /// planning) or a recipient is an address of ours that something else has paid or is
+    /// paying since; the plan is dead then and the flow builds a new one.
     #[frb(sync)]
-    pub fn commit_send(
-        &self,
-        coord: RustAutoOpaque<Coordinator>,
-        plan: &SendPlan,
-    ) -> anyhow::Result<UnsignedTx> {
-        // The wallet only has the default account today; naming it here keeps that assumption
-        // at one visible call site.
-        let reserved = coord
-            .blocking_read()
-            .0
-            .inner()
-            .reserved_change_indices(plan.0.master_appkey(), BitcoinAccount::default());
+    pub fn commit_send(&self, plan: &SendPlan) -> anyhow::Result<UnsignedTx> {
+        let in_flight = self.in_flight();
         let mut inner = self.inner.lock().unwrap();
-        let template_tx = inner.commit_send(&plan.0, reserved)?;
+        let template_tx = inner.commit_send(&plan.0, &in_flight)?;
         UnsignedTx::new(template_tx, plan.0.master_appkey())
             .ok_or_else(|| anyhow::anyhow!("the committed transaction spends none of our coins"))
     }

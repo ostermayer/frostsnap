@@ -12,20 +12,25 @@ pub fn address_search_step() -> u32 {
 
 impl SuperWallet {
     /// Searches the receive and change addresses from index `start` for one
-    /// [`address_search_step`].
+    /// [`address_search_step`]. An address found that this app never handed out is retired, so
+    /// Receive never offers it: the user holds it already.
     pub fn search_for_address(
         &self,
         master_appkey: MasterAppkey,
         address: &Address,
         start: u32,
-    ) -> Option<AddressInfo> {
-        let found =
-            address_search::search_for_address(master_appkey, &address.script_pubkey(), start);
-        found.map(|path| {
-            self.inner
-                .lock()
-                .unwrap()
-                .address_info_for_path(master_appkey, path)
-        })
+    ) -> anyhow::Result<Option<AddressInfo>> {
+        let Some(path) =
+            address_search::search_for_address(master_appkey, &address.script_pubkey(), start)
+        else {
+            return Ok(None);
+        };
+        let found = self
+            .inner
+            .lock()
+            .unwrap()
+            .address_found_by_lookup(master_appkey, path)?;
+        self.notify_all();
+        Ok(Some(found))
     }
 }

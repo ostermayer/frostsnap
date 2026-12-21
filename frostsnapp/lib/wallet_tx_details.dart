@@ -50,7 +50,8 @@ sealed class TxNeedsSignatures extends TxSigningParams {
     required super.unsignedTx,
   });
 
-  Future<SigningSessionHandle> startSigning();
+  /// Refused when the transaction would now pay an address of ours twice; `superWallet` knows.
+  Future<SigningSessionHandle> startSigning(SuperWallet superWallet);
 }
 
 /// Signing a transaction the caller has just built.
@@ -62,11 +63,13 @@ class StartSigning extends TxNeedsSignatures {
   });
 
   @override
-  Future<SigningSessionHandle> startSigning() => coord.startSigningTx(
-    accessStructureRef: accessStructureRef,
-    unsignedTx: unsignedTx,
-    devices: devices,
-  );
+  Future<SigningSessionHandle> startSigning(SuperWallet superWallet) =>
+      coord.startSigningTx(
+        accessStructureRef: accessStructureRef,
+        unsignedTx: unsignedTx,
+        devices: devices,
+        superWallet: superWallet,
+      );
 }
 
 /// Reopening a session already in flight.
@@ -105,8 +108,8 @@ class RestoreSigning extends TxNeedsSignatures {
   }
 
   @override
-  Future<SigningSessionHandle> startSigning() =>
-      coord.tryRestoreSigningSession(sessionId: sessionId);
+  Future<SigningSessionHandle> startSigning(SuperWallet superWallet) => coord
+      .tryRestoreSigningSession(sessionId: sessionId, superWallet: superWallet);
 }
 
 /// Signing is over and these are the signatures it produced.
@@ -522,10 +525,11 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         );
         devicesSub = GlobalStreams.deviceListSubject.listen(onDeviceListData);
         broadcastDone = false;
+        final superWallet = WalletContext.of(context)!.superWallet;
         () async {
           final SigningSessionHandle handle;
           try {
-            handle = await signingParams.startSigning();
+            handle = await signingParams.startSigning(superWallet);
           } catch (error) {
             if (!mounted) return;
             showErrorSnackbar(
@@ -745,7 +749,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         if (psbt != null)
           Flexible(
             child: FilledButton.tonal(
-              onPressed: () => showExportPsbtDialog(context, psbt),
+              onPressed: () => exportPsbt(context, psbt),
               child: Text('PSBT'),
             ),
           ),
@@ -938,7 +942,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     }
     var broadcastError = '';
     final broadcasted = await walletCtx.wallet.superWallet
-        .broadcastTx(masterAppkey: walletCtx.masterAppkey, tx: tx)
+        .broadcastTx(tx: tx)
         .then<bool>(
           (_) => ssid != null,
           onError: (e) {
@@ -993,7 +997,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
               ActionChip(
                 avatar: Icon(Icons.description),
                 label: Text('Show PSBT'),
-                onPressed: () => showExportPsbtDialog(context, psbt),
+                onPressed: () => exportPsbt(context, psbt),
               ),
             if (!txDetails.isConfirmed && signingDone)
               ActionChip(
@@ -1163,6 +1167,22 @@ Future<void> explorerAction(
   final walletCtx = WalletContext.of(context)!;
   final explorer = getBlockExplorer(walletCtx.superWallet.network);
   await launchUrl(explorer.replace(path: '${explorer.path}tx/$txid'));
+}
+
+/// Shows [psbt] for export unless sending it would now pay an address of ours twice: something
+/// may have paid one since it was built, and a PSBT that leaves the app can reach the network.
+void exportPsbt(BuildContext context, Psbt psbt) {
+  final walletCtx = WalletContext.of(context)!;
+  try {
+    walletCtx.superWallet.checkPsbtPaysNoUsedAddress(
+      psbt: psbt,
+      masterAppkey: walletCtx.masterAppkey,
+    );
+  } catch (e) {
+    showErrorSnackbar(context, 'Cannot export: ${displayExceptionMessage(e)}');
+    return;
+  }
+  showExportPsbtDialog(context, psbt);
 }
 
 void showExportPsbtDialog(BuildContext context, Psbt psbt) async {

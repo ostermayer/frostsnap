@@ -385,6 +385,97 @@ fn signing_a_bitcoin_transaction_produces_valid_signatures() {
     // TODO: test actual transaction validity
 }
 
+/// A session's transaction may reach the network as soon as it is signed, so the coordinator
+/// reports it while the session is active and after it finishes, and stops only once the session
+/// is cancelled or forgotten.
+#[test]
+fn a_signing_sessions_transaction_is_in_flight_until_the_session_ends() {
+    let mut test_rng = ChaCha20Rng::from_seed([7u8; 32]);
+    let mut env = TestEnv::default();
+    let mut run = Run::start_after_keygen_and_nonces(
+        3,
+        2,
+        &mut env,
+        &mut test_rng,
+        2,
+        KeyPurpose::Bitcoin(bitcoin::Network::Bitcoin),
+    );
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let master_appkey = run
+        .coordinator
+        .get_frost_key(access_structure_ref.key_id)
+        .unwrap()
+        .complete_key
+        .master_appkey;
+    let transaction = |payee: u8| {
+        let mut tx_template = TransactionTemplate::new();
+        tx_template.push_imaginary_owned_input(
+            LocalSpk {
+                master_appkey,
+                bip32_path: BitcoinBip32Path::external(NormalIndex::new(0).unwrap()),
+            },
+            bitcoin::Amount::from_sat(100_000),
+        );
+        tx_template.push_foreign_output(bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51, payee]),
+        });
+        tx_template
+    };
+    let set: BTreeSet<DeviceId> = run.device_set().into_iter().take(2).collect();
+
+    let signed = transaction(1);
+    let session_id = run
+        .coordinator
+        .start_sign(
+            access_structure_ref,
+            WireSignTask::BitcoinTransaction(signed.clone()),
+            &set,
+            &mut test_rng,
+        )
+        .unwrap();
+    assert_eq!(
+        run.coordinator.in_flight_transactions(),
+        vec![signed.to_rust_bitcoin_tx()],
+        "active"
+    );
+    for &device_id in &set {
+        let sign_req =
+            run.coordinator
+                .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+        run.extend(sign_req);
+    }
+    run.run_until_finished(&mut env, &mut test_rng).unwrap();
+    assert!(run
+        .coordinator
+        .finished_signing_sessions()
+        .contains_key(&session_id));
+    assert_eq!(
+        run.coordinator.in_flight_transactions(),
+        vec![signed.to_rust_bitcoin_tx()],
+        "finished"
+    );
+
+    let cancelled = run
+        .coordinator
+        .start_sign(
+            access_structure_ref,
+            WireSignTask::BitcoinTransaction(transaction(2)),
+            &set,
+            &mut test_rng,
+        )
+        .unwrap();
+    assert_eq!(run.coordinator.in_flight_transactions().len(), 2);
+    run.coordinator.cancel_sign_session(cancelled);
+    run.coordinator.forget_finished_sign_session(session_id);
+    assert_eq!(run.coordinator.in_flight_transactions(), vec![]);
+}
+
 #[test]
 fn check_share_for_valid_share_works() {
     let n_parties = 3;

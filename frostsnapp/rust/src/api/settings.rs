@@ -18,7 +18,7 @@ use std::thread;
 use crate::frb_generated::StreamSink;
 use crate::sink_wrap::SinkWrap;
 
-use super::super_wallet::SuperWallet;
+use super::super_wallet::{SigningSessions, SuperWallet};
 
 #[frb(opaque)]
 pub struct Settings {
@@ -57,6 +57,7 @@ impl Settings {
     pub(crate) fn new(
         db: Arc<Mutex<rusqlite::Connection>>,
         app_directory: PathBuf,
+        signing_sessions: SigningSessions,
     ) -> anyhow::Result<Self> {
         let persisted: Persisted<RSettings> = {
             let mut db_ = db.lock().unwrap();
@@ -85,8 +86,12 @@ impl Settings {
 
             let (chain_api, conn_handler) =
                 ChainClient::new(genesis_hash, electrum_config, trusted_certificates);
-            let super_wallet =
-                SuperWallet::load_or_new(&app_directory, network, chain_api.clone())?;
+            let super_wallet = SuperWallet::load_or_new(
+                &app_directory,
+                network,
+                chain_api.clone(),
+                signing_sessions.clone(),
+            )?;
             // FIXME: the dependency relationship here is overly convoluted.
             thread::spawn({
                 let super_wallet = super_wallet.clone();

@@ -11,6 +11,7 @@ use frostsnap_core::{
     schnorr_fun::frost::{ShareIndex, SharedKey},
     tweak::Xpub,
     AccessStructureId, AccessStructureRef, DeviceId, KeyId, MasterAppkey, SymmetricKey,
+    WireSignTask,
 };
 use std::collections::BTreeMap;
 use tracing::{event, Level};
@@ -26,6 +27,7 @@ pub enum WalletKeyStatus {
 }
 
 use super::device_list::CaseColor;
+use super::super_wallet::SuperWallet;
 use crate::{coordinator::FfiCoordinator, frb_generated::StreamSink};
 
 pub use super::backup_run::{BackupDevice, BackupRun};
@@ -265,7 +267,23 @@ impl Coordinator {
         }
     }
 
-    pub fn delete_key(&self, key_id: KeyId) -> Result<()> {
+    /// Deleting a key drops its signing sessions, and a finished one's transaction is signed and
+    /// can still reach the network. `super_wallet`, the key's, first retires the addresses those
+    /// transactions pay, so restoring the key later never hands them out again. Nothing is
+    /// deleted if that fails.
+    pub fn delete_key(&self, key_id: KeyId, super_wallet: &SuperWallet) -> Result<()> {
+        let signed = self
+            .0
+            .inner()
+            .finished_signing_sessions()
+            .values()
+            .filter(|session| session.key_id == key_id)
+            .filter_map(|session| match &session.init.group_request.sign_task {
+                WireSignTask::BitcoinTransaction(template) => Some(template.to_rust_bitcoin_tx()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        super_wallet.retire_outputs_of(&signed)?;
         self.0.delete_key(key_id)
     }
 

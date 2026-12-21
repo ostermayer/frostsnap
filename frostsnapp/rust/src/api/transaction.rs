@@ -439,11 +439,12 @@ impl BuildTxState {
     /// Refuses an address of ours that has already been paid, in the words the recipient field
     /// shows. Planning refuses it too; this is so the form never gets that far.
     fn refuse_used_address(&self, address: &Address) -> Result<(), String> {
+        let in_flight = self.super_wallet.in_flight();
         self.super_wallet
             .inner
             .lock()
             .unwrap()
-            .refuse_used_own_addresses([address.script_pubkey()])
+            .refuse_used_own_addresses([address.script_pubkey()], &in_flight)
             .map_err(|e| e.to_string())
     }
 

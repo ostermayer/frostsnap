@@ -6,9 +6,12 @@ use crate::{
     frb_generated::{RustAutoOpaque, StreamSink},
 };
 use anyhow::{Context as _, Result};
+use bitcoin::Network as BitcoinNetwork;
 use frostsnap_coordinator::{DesktopSerial, UsbSerialManager, ValidatedFirmwareBin};
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
+use frostsnap_core::MasterAppkey;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, Mutex},
@@ -125,7 +128,7 @@ fn load_internal(
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
     let coordinator = Coordinator(coordinator);
-    let settings = Settings::new(db.clone(), app_dir)?;
+    let settings = Settings::new(db.clone(), app_dir, coordinator.0.coordinator.clone())?;
     index_every_wallet(&coordinator, &settings);
     let app_state = AppCtx {
         settings: RustAutoOpaque::new(settings),
@@ -136,30 +139,44 @@ fn load_internal(
     Ok((coordinator, app_state))
 }
 
-/// Index every wallet's key now, while the app loads and off the UI thread. A check across
-/// wallets, like the used-address guard, only sees keys that are indexed, and a key is otherwise
-/// indexed only when something first opens its wallet.
+/// Index every wallet's key now, while the app loads and off the UI thread, one pass over each
+/// network's transactions. A check across wallets, like the used-address guard, only sees keys
+/// that are indexed, and a key is otherwise indexed only when something first opens its wallet.
+/// Failing to save what indexing found is logged, not fatal: the keys are indexed all the same,
+/// and the next launch finds it again.
 fn index_every_wallet(coordinator: &Coordinator, settings: &Settings) {
     let started = std::time::Instant::now();
-    let keys = coordinator.0.frost_keys();
-    for key in &keys {
-        let Some(network) = key.purpose.bitcoin_network() else {
-            continue;
-        };
-        if let Ok(wallet) = settings.get_super_wallet(network) {
-            wallet
-                .inner
-                .lock()
-                .unwrap()
-                .initialize_keys([key.complete_key.master_appkey]);
+    let mut by_network = BTreeMap::<BitcoinNetwork, Vec<MasterAppkey>>::new();
+    for key in coordinator.0.frost_keys() {
+        if let Some(network) = key.purpose.bitcoin_network() {
+            by_network
+                .entry(network)
+                .or_default()
+                .push(key.complete_key.master_appkey);
         }
     }
-    event!(
-        Level::INFO,
-        keys = keys.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "indexed every wallet"
-    );
+    for (network, keys) in by_network {
+        // A network the app does not load has no wallet to index.
+        let Ok(wallet) = settings.get_super_wallet(network) else {
+            continue;
+        };
+        let indexed = wallet.inner.lock().unwrap().initialize_keys(keys.clone());
+        if let Err(error) = indexed {
+            event!(
+                Level::ERROR,
+                network = network.to_string(),
+                error = error.to_string(),
+                "could not index the wallets at load"
+            );
+        }
+        event!(
+            Level::INFO,
+            network = network.to_string(),
+            keys = keys.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "indexed wallets"
+        );
+    }
 }
 
 pub struct AppCtx {

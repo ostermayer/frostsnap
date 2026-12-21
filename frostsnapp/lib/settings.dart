@@ -956,7 +956,10 @@ class DeleteWalletPage extends StatelessWidget {
                           ),
                           onComplete: () async {
                             final superCtx = SuperWalletContext.of(context);
-                            await coord.deleteKey(keyId: keyId);
+                            await coord.deleteKey(
+                              keyId: keyId,
+                              superWallet: walletCtx.superWallet,
+                            );
                             superCtx?.evictWallet(keyId);
                             Navigator.popUntil(context, (r) => r.isFirst);
                             if (context.mounted) {

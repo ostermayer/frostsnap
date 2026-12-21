@@ -23,8 +23,17 @@ final _keyId = KeyId(field0: U8Array32(Uint8List(32)));
 final _session = SignSessionId(field0: U8Array32(Uint8List(32)));
 
 class _FakeApi implements RustLibApi {
+  /// How many times a PSBT export began: the export dialog names the transaction first.
+  int exportsOpened = 0;
+
   @override
   KeyId crateApiMasterAppkeyKeyId({required MasterAppkey that}) => _keyId;
+
+  @override
+  Txid crateApiBitcoinComputeTxidOfPsbt({required Psbt psbt}) {
+    exportsOpened += 1;
+    return _FakeTxid();
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -175,9 +184,19 @@ class _FakeCoordinator implements Coordinator {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _FakePsbtManager implements PsbtManager {
+class _FakePsbt implements Psbt {
   @override
-  Psbt? withSsid({required SignSessionId ssid}) => null;
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakePsbtManager implements PsbtManager {
+  _FakePsbtManager([this.psbt]);
+
+  /// The PSBT saved for the signing session.
+  final Psbt? psbt;
+
+  @override
+  Psbt? withSsid({required SignSessionId ssid}) => psbt;
 
   @override
   Psbt? withTxid({required Txid txid}) => null;
@@ -204,6 +223,19 @@ class _FakeSuperWallet implements SuperWallet {
   /// Scripts another wallet of this app owns.
   final ours = <ScriptBuf>{};
 
+  /// Why a PSBT may not leave the app, if it may not.
+  Object? psbtRefusal;
+  int psbtChecks = 0;
+
+  @override
+  void checkPsbtPaysNoUsedAddress({
+    required Psbt psbt,
+    required MasterAppkey masterAppkey,
+  }) {
+    psbtChecks += 1;
+    if (psbtRefusal case final refusal?) throw refusal;
+  }
+
   @override
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
@@ -214,9 +246,11 @@ class _FakeSuperWallet implements SuperWallet {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+final _api = _FakeApi();
+
 void main() {
   setUpAll(() {
-    RustLib.initMock(api: _FakeApi());
+    RustLib.initMock(api: _api);
     coord = _FakeCoordinator();
   });
 
@@ -356,5 +390,54 @@ void main() {
     );
     expect(row('Recipient #0').onTap, isNull);
     expect(row('Recipient #1').onTap, isNotNull);
+  });
+
+  testWidgets('a signed PSBT that would pay an address twice is not exported', (
+    tester,
+  ) async {
+    const refusal = 'Another transaction pays this address.';
+    final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
+    final superWallet = _FakeSuperWallet()..psbtRefusal = refusal;
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: rootNavKey,
+        home: Scaffold(
+          body: SettingsContext(
+            settings: _FakeSettings(),
+            child: WalletContext(
+              wallet: Wallet(
+                superWallet: superWallet,
+                masterAppkey: masterAppkey,
+              ),
+              txStream: const Stream.empty(),
+              backupStream: const Stream.empty(),
+              signingSessionSignals: const Stream.empty(),
+              child: TxDetailsPage.needsBroadcast(
+                txStates: const Stream.empty(),
+                txDetails: TxDetailsModel(
+                  tx: _FakeTx(confirmations: 0),
+                  now: DateTime.now(),
+                ),
+                psbtMan: _FakePsbtManager(_FakePsbt()),
+                signingParams: SigningFinished.of(
+                  sessionId: _session,
+                  masterAppkey: masterAppkey,
+                )!,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('PSBT').hitTestable());
+    await tester.pump();
+
+    expect(superWallet.psbtChecks, 1);
+    expect(_api.exportsOpened, 0);
+    expect(find.text('Cannot export: $refusal'), findsOneWidget);
+    // The snackbar times out on its own.
+    await tester.pumpAndSettle(const Duration(seconds: 5));
   });
 }

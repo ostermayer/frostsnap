@@ -5,6 +5,7 @@ pub mod coin_select;
 mod conn_loop;
 pub mod outgoing;
 pub mod psbt;
+mod retired;
 pub mod send;
 pub mod status_tracker;
 pub mod tofu;

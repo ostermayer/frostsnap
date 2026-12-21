@@ -145,6 +145,12 @@ impl UnsignedTx {
         Ok(unsigned_tx)
     }
 
+    /// The transaction as it goes to the devices, with every key's claim on its outputs intact.
+    #[frb(ignore)]
+    pub(crate) fn template(&self) -> &TransactionTemplate {
+        &self.template_tx
+    }
+
     /// This transaction as its own key sees it. Cheap enough for the handful of UI-rate
     /// reads below, and it keeps the sendable form the only one stored.
     #[frb(ignore)]
@@ -393,22 +399,33 @@ impl Coordinator {
             access_structure_ref,
             devices.into_iter().collect(),
             WireSignTask::Test { message },
+            |_| Ok(()),
         )
     }
 
     /// Borrows rather than takes: frb disposes the Dart handle for a value it moves, and the
     /// caller still needs this one — the same transaction answers for the review screen and
     /// receives the signatures when they arrive.
+    ///
+    /// Refused when the transaction would pay an address of ours twice (see
+    /// [`SuperWallet::check_psbt_pays_no_used_address`]): something may have paid it since the
+    /// transaction was built, and signing makes it sendable. Checked under the coordinator lock,
+    /// so a second session to the same address cannot start in between.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
         unsigned_tx: &UnsignedTx,
         devices: Vec<DeviceId>,
+        super_wallet: &SuperWallet,
     ) -> Result<SigningSessionHandle> {
+        let template = unsigned_tx.template();
         self.start_signing_task(
             access_structure_ref,
             devices.into_iter().collect(),
-            WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
+            WireSignTask::BitcoinTransaction(template.clone()),
+            |coordinator| {
+                super_wallet.refuse_reuse_with(template, &coordinator.in_flight_transactions())
+            },
         )
     }
 
@@ -417,8 +434,10 @@ impl Coordinator {
         access_structure_ref: AccessStructureRef,
         devices: BTreeSet<DeviceId>,
         task: WireSignTask,
+        check: impl FnOnce(&FrostCoordinator) -> Result<()>,
     ) -> Result<SigningSessionHandle> {
         let mut coordinator = self.0.coordinator.lock().unwrap();
+        check(&coordinator)?;
         let session_id =
             coordinator.staged_mutate(&mut self.0.db.lock().unwrap(), |coordinator| {
                 Ok(coordinator.start_sign(
@@ -447,15 +466,21 @@ impl Coordinator {
         SignerSelection::new(self.0.signers(access_structure))
     }
 
+    /// Refused, like [`Self::start_signing_tx`], when the session's transaction would now pay an
+    /// address of ours twice: going on signing would make it sendable.
     pub fn try_restore_signing_session(
         &self,
         session_id: SignSessionId,
+        super_wallet: &SuperWallet,
     ) -> Result<SigningSessionHandle> {
         let coordinator = self.0.coordinator.lock().unwrap();
         let session = coordinator
             .active_signing_sessions_by_ssid()
             .get(&session_id)
             .ok_or(anyhow!("this signing session no longer exists"))?;
+        if let WireSignTask::BitcoinTransaction(template) = &session.init.group_request.sign_task {
+            super_wallet.refuse_reuse_with(template, &coordinator.in_flight_transactions())?;
+        }
         let state = BehaviorBroadcast::empty();
         let (dispatcher, commands) = SigningDispatcher::restore_signing_session(
             session,
@@ -643,44 +668,24 @@ impl Coordinator {
     }
 
     /// Forget a finished signing session. Its transaction is signed and can still reach the
-    /// network, for example from an exported PSBT, so `super_wallet` keeps it first: unbroadcast,
-    /// it changes no balance, but its change address and any address of ours it pays count as
-    /// used from then on. Nothing is forgotten if keeping it fails.
+    /// network, for example from an exported PSBT, so `super_wallet` first retires the addresses
+    /// it pays: they are never handed out or paid again. Nothing is forgotten if that fails.
     pub fn forget_finished_sign_session(
         &self,
         ssid: SignSessionId,
         super_wallet: &SuperWallet,
     ) -> Result<()> {
-        if let Some(tx) = self.finished_session_tx(ssid) {
-            super_wallet
-                .inner
-                .lock()
-                .unwrap()
-                .remember_unbroadcast_tx(tx)?;
-        }
+        let signed = self
+            .0
+            .inner()
+            .finished_signing_sessions()
+            .get(&ssid)
+            .and_then(|session| match &session.init.group_request.sign_task {
+                WireSignTask::BitcoinTransaction(template) => Some(template.to_rust_bitcoin_tx()),
+                _ => None,
+            });
+        super_wallet.retire_outputs_of(signed.as_slice())?;
         self.0.forget_finished_sign_session(ssid)
-    }
-
-    /// The transaction a finished session signed, witnessed where its signatures fit. A PSBT
-    /// whose other inputs are not ours keeps those bare; the txid is the same either way.
-    #[frb(ignore)]
-    fn finished_session_tx(&self, ssid: SignSessionId) -> Option<RTransaction> {
-        let coord = self.0.inner();
-        let session = coord.finished_signing_sessions().get(&ssid)?;
-        let WireSignTask::BitcoinTransaction(template) = &session.init.group_request.sign_task
-        else {
-            return None;
-        };
-        let master_appkey = coord
-            .get_frost_key(session.key_id)?
-            .complete_key
-            .master_appkey;
-        Some(
-            template
-                .as_seen_by(master_appkey)
-                .to_signed_rust_bitcoin_tx(&session.signatures)
-                .unwrap_or_else(|_| template.to_rust_bitcoin_tx()),
-        )
     }
 
     pub fn sub_signing_session_signals(&self, key_id: KeyId, sink: StreamSink<()>) {

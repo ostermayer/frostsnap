@@ -1539,6 +1539,27 @@ impl FrostCoordinator {
             .collect()
     }
 
+    /// The transaction of every signing session, ACTIVE and FINISHED, of every key, unsigned.
+    /// Each may still reach the network — a finished one may already have, as an exported PSBT —
+    /// so a wallet must treat every script they pay as taken, not only the change it annotated,
+    /// until the session is cancelled or forgotten. Only a fully signed transaction outlives its
+    /// session; keeping that one is the forgetting caller's job.
+    pub fn in_flight_transactions(&self) -> Vec<bitcoin::Transaction> {
+        self.active_signing_sessions
+            .values()
+            .map(|session| &session.init.group_request.sign_task)
+            .chain(
+                self.finished_signing_sessions
+                    .values()
+                    .map(|session| &session.init.group_request.sign_task),
+            )
+            .filter_map(|task| match task {
+                WireSignTask::BitcoinTransaction(template) => Some(template.to_rust_bitcoin_tx()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn active_signing_sessions(&self) -> impl Iterator<Item = ActiveSignSession> + '_ {
         self.active_sign_session_order.iter().map(|sid| {
             self.active_signing_sessions
