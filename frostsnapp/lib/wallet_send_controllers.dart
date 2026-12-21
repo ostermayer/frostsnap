@@ -223,6 +223,17 @@ class AmountInputController with ChangeNotifier {
     }
   }
 
+  /// Show the amount the send form holds. Setting a recipient replaces it with the payment
+  /// request's amount, or clears it, so the field follows.
+  void showStateAmount() {
+    if (state.isSendMax(recipient: 0)) return;
+    final held = switch (state.recipient(recipient: 0)?.amount) {
+      AmountType_Value(:final field0) => field0,
+      _ => null,
+    };
+    if (held != _amount) amount = held;
+  }
+
   /// Update state by applying an [text] from user input.
   set amountText(String text) {
     if (text.isEmpty) {

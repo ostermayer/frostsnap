@@ -1032,10 +1032,14 @@ Widget buildDetailsColumn(
       if (txDetails.isSend)
         ...txDetails.tx.recipients().where((info) => !info.isMine).map((info) {
           final address = info.address(network: walletCtx.network)?.toString();
+          // Not copyable when another wallet of ours owns it: this payment used it.
+          final ownedElsewhere = walletCtx.superWallet.isOwnAddress(
+            spk: info.scriptPubkey,
+          );
           return Column(
             children: [
               CopyListTile(
-                data: address,
+                data: ownedElsewhere ? null : address,
                 dense: dense,
                 contentPadding: contentPadding,
                 leading: Text('Recipient #${info.vout}'),

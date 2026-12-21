@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -16,6 +17,7 @@ import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/src/rust/frb_generated.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/wallet_send.dart';
+import 'package:frostsnap/wallet_send_controllers.dart';
 
 const ourAddress =
     'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr';
@@ -26,6 +28,17 @@ const reuseRefusal =
     "Ask for a new address.";
 
 class _FakeApi implements RustLibApi {
+  /// The tests type whole satoshis.
+  @override
+  int crateApiTransactionParseAmount({
+    required String text,
+    required AmountDenomination denomination,
+  }) => int.parse(text);
+
+  @override
+  bool crateApiTransactionAmountTypeIsSendMax({required AmountType that}) =>
+      that is AmountType_SendMax;
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -36,10 +49,13 @@ class _FakeOpaqueBroadcast implements Broadcast {
 }
 
 class _FakeUnitBcast extends UnitBcast {
-  _FakeUnitBcast() : super(field0: _FakeOpaqueBroadcast());
+  _FakeUnitBcast([this.events = const Stream.empty()])
+    : super(field0: _FakeOpaqueBroadcast());
+
+  final Stream<void> events;
 
   @override
-  Stream<void> watch() => const Stream.empty();
+  Stream<void> watch() => events;
 }
 
 class _FakeSelection implements SignerSelection {
@@ -99,10 +115,16 @@ class _FakeSettings implements Settings {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-/// The send form, refusing what the wallet refuses: an address of ours in [paid].
+/// The send form, refusing what the wallet refuses: an address of ours in [paid]. Like the
+/// Rust form, setting a recipient replaces the amount with its payment request's, or none.
+///
+/// This tests the page's wiring only. Whether an address is refused is the Rust guard's call,
+/// tested in `frostsnap_coordinator`'s send tests.
 class _FakeBuildTxState implements BuildTxState {
   final paid = <String>{};
-  Recipient? _recipient;
+  Address? _address;
+  int? _amount;
+  final _changed = StreamController<void>.broadcast();
 
   @override
   List<AccessStructure> accessStructures() => [_FakeAccessStructure()];
@@ -115,7 +137,7 @@ class _FakeBuildTxState implements BuildTxState {
       const ConfirmationEstimates(lastRefresh: 0, low: 1, medium: 2, high: 3);
 
   @override
-  UnitBcast changes() => _FakeUnitBcast();
+  UnitBcast changes() => _FakeUnitBcast(_changed.stream);
 
   @override
   int? confirmationBlocksOfFeerate() => 2;
@@ -131,32 +153,48 @@ class _FakeBuildTxState implements BuildTxState {
   int? availableAmountIgnoringNonces({required int recipient}) => 100000;
 
   @override
-  int amount({required int recipient, required int maxInputs}) => 10000;
+  int amount({required int recipient, required int maxInputs}) =>
+      _amount ?? (throw const AmountError.unspecifiedAmount());
 
   @override
   bool isSendMax({required int recipient}) => false;
 
   @override
-  Recipient? recipient({required int recipient}) => _recipient;
+  Recipient? recipient({required int recipient}) => _address == null
+      ? null
+      : Recipient.raw(
+          address: _address,
+          amount: _amount == null ? null : AmountType.value(_amount!),
+        );
 
   @override
   void setRecipientWithUri({required int recipient, required String uri}) {
-    if (paid.contains(uri.trim())) throw reuseRefusal;
-    _recipient = Recipient.raw(address: _FakeAddress(uri.trim()));
+    final request = Uri.parse(uri.trim());
+    final address = request.path;
+    if (paid.contains(address)) throw reuseRefusal;
+    _address = _FakeAddress(address);
+    final btc = request.queryParameters['amount'];
+    _amount = btc == null ? null : (double.parse(btc) * 100000000).round();
+    _changed.add(null);
   }
 
   @override
   SendPlan tryFinish({required int maxInputs}) {
-    final address = _recipient?.address?.toString();
-    if (paid.contains(address)) throw TryFinishTxError.usedAddress;
+    if (paid.contains(_address?.toString())) throw TryFinishTxError.usedAddress;
     throw TryFinishTxError.insufficientBalance;
   }
 
   @override
-  void setAmount({required int recipient, required int amount}) {}
+  void setAmount({required int recipient, required int amount}) {
+    _amount = amount;
+    _changed.add(null);
+  }
 
   @override
-  void clearAmount({required int recipient}) {}
+  void clearAmount({required int recipient}) {
+    _amount = null;
+    _changed.add(null);
+  }
 
   @override
   void dispose() {}
@@ -203,6 +241,39 @@ Future<void> submitRecipient(WidgetTester tester, String text) async {
 }
 
 final onRecipientStep = find.widgetWithText(TextField, 'Recipient');
+final amountField = find.descendant(
+  of: find.byType(AmountInput),
+  matching: find.byType(TextField),
+);
+const otherAddress = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+
+Future<void> enterAmount(WidgetTester tester, String text) async {
+  await tester.enterText(amountField, text);
+  await tester.pump();
+}
+
+/// Pay [ourAddress] 10,000 sats, and have it paid by someone else before confirming.
+Future<void> sendToAddressPaidMeanwhile(
+  WidgetTester tester,
+  _FakeSuperWallet superWallet,
+) async {
+  await submitRecipient(tester, ourAddress);
+  await enterAmount(tester, '10000');
+  superWallet.state.paid.add(ourAddress);
+  await tester.tap(find.byIcon(Icons.done));
+  await tester.pumpAndSettle();
+}
+
+Future<void> replaceRecipient(WidgetTester tester, String text) async {
+  await tester.enterText(onRecipientStep, text);
+  // Editing clears the refusal, which re-enables the button on the next frame.
+  await tester.pump();
+  await tester.tap(find.byIcon(Icons.done).hitTestable());
+  await tester.pumpAndSettle();
+}
+
+String shownAmount(WidgetTester tester) =>
+    tester.widget<TextField>(amountField).controller!.text;
 
 void main() {
   setUpAll(() {
@@ -228,15 +299,31 @@ void main() {
       'back to it with the reason', (tester) async {
     final superWallet = _FakeSuperWallet();
     await tester.pumpWidget(sendPage(superWallet));
-    await submitRecipient(tester, ourAddress);
-    expect(onRecipientStep, findsNothing);
-    expect(find.text('Amount'), findsOneWidget);
-
-    superWallet.state.paid.add(ourAddress);
-    await tester.tap(find.byIcon(Icons.done));
-    await tester.pumpAndSettle();
+    await sendToAddressPaidMeanwhile(tester, superWallet);
 
     expect(onRecipientStep, findsOneWidget);
     expect(find.text(reuseRefusal), findsOneWidget);
+  });
+
+  testWidgets('a new recipient without an amount clears the amount shown', (
+    tester,
+  ) async {
+    final superWallet = _FakeSuperWallet();
+    await tester.pumpWidget(sendPage(superWallet));
+    await sendToAddressPaidMeanwhile(tester, superWallet);
+
+    await replaceRecipient(tester, otherAddress);
+
+    expect(shownAmount(tester), '');
+  });
+
+  testWidgets('a new payment request shows its own amount', (tester) async {
+    final superWallet = _FakeSuperWallet();
+    await tester.pumpWidget(sendPage(superWallet));
+    await sendToAddressPaidMeanwhile(tester, superWallet);
+
+    await replaceRecipient(tester, 'bitcoin:$otherAddress?amount=0.0002');
+
+    expect(shownAmount(tester), '20000');
   });
 }

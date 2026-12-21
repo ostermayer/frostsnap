@@ -694,6 +694,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
       setState(() {});
       return;
     }
+    amountController.showStateAmount();
     if (state.feerate() == null) {
       final feerate = await showFeeRateDialog(context);
       if (feerate == null) return;
