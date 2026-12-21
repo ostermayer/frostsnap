@@ -183,7 +183,10 @@ impl CoordSuperWallet {
         .collect()
     }
 
-    pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
+    /// Index `master_appkey`'s addresses unless that is done already. Every method that reads a
+    /// key does this first; calling it directly is for a check across all keys, like the
+    /// used-address guard, which cannot see a key nothing has touched yet.
+    pub fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
         if self
             .tx_graph
             .index
@@ -364,6 +367,23 @@ impl CoordSuperWallet {
         Ok(already_shared)
     }
 
+    /// Hand out a receive address nobody has been given before: the next external index,
+    /// revealed and persisted before it is returned, so asking again never repeats one. This is
+    /// the only way the app gets an address to receive on.
+    pub fn share_next_address(&mut self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
+        self.lazily_initialize_key(master_appkey);
+        let keychain = BitcoinAccountKeychain::external();
+        let index = self.reveal_unused((master_appkey, keychain))?;
+        Ok(self.address_info(
+            master_appkey,
+            BitcoinBip32Path {
+                account_keychain: keychain,
+                index: NormalIndex::new(index)
+                    .expect("bdk never reveals an index past BIP32_MAX_INDEX"),
+            },
+        ))
+    }
+
     /// Reveal and persist the next index of `keychain` that nothing has paid, so no later
     /// caller is handed it again. A payment the lookahead finds reveals its own index, so the
     /// first reveal is normally unused already; the loop keeps that true if it ever is not.
@@ -395,6 +415,15 @@ impl CoordSuperWallet {
         // The new frontier can be past the window the chain source watches.
         self.resync_monitoring(HashMap::new());
         index.ok_or(anyhow!("every address of this keychain has been used"))
+    }
+
+    /// Whether `spk` is an address of ours, of any key and either keychain, that a transaction
+    /// in the graph already pays. Paying it again would reuse it.
+    pub fn is_used_own_spk(&self, spk: &bitcoin::Script) -> bool {
+        self.tx_graph
+            .index
+            .index_of_spk(spk.to_owned())
+            .is_some_and(|&(keychain, index)| self.tx_graph.index.is_used(keychain, index))
     }
 
     pub fn address_info_for_path(
@@ -699,6 +728,115 @@ mod test {
             Some(&change),
             "change at the same index is told apart by its keychain"
         );
+    }
+
+    fn new_wallet(
+        db: &Arc<Mutex<rusqlite::Connection>>,
+    ) -> (
+        CoordSuperWallet,
+        crate::bitcoin::chain_sync::ConnectionHandler,
+    ) {
+        let (client, handler) = chain_client(db);
+        let wallet =
+            CoordSuperWallet::load_or_init(db.clone(), bitcoin::Network::Bitcoin, client).unwrap();
+        (wallet, handler)
+    }
+
+    /// An unconfirmed payment to receive address `index`, the way a sync delivers one.
+    fn pay_receive_address(wallet: &mut CoordSuperWallet, master_appkey: MasterAppkey, index: u32) {
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([index as u8; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: crate::bitcoin::peek_spk(
+                    master_appkey,
+                    BitcoinBip32Path::external(NormalIndex::new(index).unwrap()),
+                ),
+            }],
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.seen_ats = [(tx.compute_txid(), 1_000)].into();
+        tx_update.txs = vec![Arc::new(tx)];
+        wallet
+            .apply_update(bdk_electrum_streaming::Update {
+                tx_update,
+                last_active_indices: Default::default(),
+                chain_update: None,
+            })
+            .unwrap();
+    }
+
+    /// Closing and reopening the receive screen must never show an address twice, and neither
+    /// may restarting the app in between.
+    #[test]
+    fn a_shared_address_is_never_shared_again() {
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let (mut wallet, _handler) = new_wallet(&db);
+
+        let first = wallet.share_next_address(master_appkey).unwrap();
+        let second = wallet.share_next_address(master_appkey).unwrap();
+        assert_eq!((first.index, second.index), (0, 1));
+        assert!(second.revealed && !second.used);
+
+        drop(wallet);
+        let (mut reloaded, _handler) = new_wallet(&db);
+        assert_eq!(reloaded.share_next_address(master_appkey).unwrap().index, 2);
+    }
+
+    #[test]
+    fn a_shared_address_is_never_one_already_paid() {
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let (mut wallet, _handler) = new_wallet(&db);
+        wallet.list_addresses(master_appkey);
+
+        // A payment to an address nobody was shown yet, as when another wallet on the same key
+        // handed it out.
+        pay_receive_address(&mut wallet, master_appkey, 0);
+        let shared = wallet.share_next_address(master_appkey).unwrap();
+        assert_eq!(shared.index, 1);
+        assert!(!shared.used);
+
+        // Should a used index ever sit past the frontier, it is skipped rather than handed out.
+        let external = (master_appkey, BitcoinAccountKeychain::external());
+        let db = wallet.db.clone();
+        wallet
+            .tx_graph
+            .mutate(&mut *db.lock().unwrap(), |tx_graph| {
+                tx_graph.index.mark_used(external, 2);
+                Ok(((), keychain_txout::ChangeSet::default()))
+            })
+            .unwrap();
+        assert_eq!(wallet.share_next_address(master_appkey).unwrap().index, 3);
+    }
+
+    #[test]
+    fn a_used_address_of_any_wallet_is_recognised() {
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let ours = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let other = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let (mut wallet, _handler) = new_wallet(&db);
+        wallet.list_addresses(ours);
+        wallet.list_addresses(other);
+        pay_receive_address(&mut wallet, other, 4);
+
+        let spk = |key, index| {
+            crate::bitcoin::peek_spk(
+                key,
+                BitcoinBip32Path::external(NormalIndex::new(index).unwrap()),
+            )
+        };
+        assert!(wallet.is_used_own_spk(&spk(other, 4)));
+        assert!(!wallet.is_used_own_spk(&spk(other, 5)));
+        assert!(!wallet.is_used_own_spk(&spk(ours, 4)));
     }
 
     #[test]

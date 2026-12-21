@@ -210,6 +210,25 @@ impl core::fmt::Display for ConsolidateError {
 
 impl std::error::Error for ConsolidateError {}
 
+/// A send that would pay an address of ours a second time. Reusing an address links every
+/// payment to it on chain, so it is refused however the send was put together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendToUsedAddressError {
+    pub script_pubkey: bitcoin::ScriptBuf,
+}
+
+impl core::fmt::Display for SendToUsedAddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "This address already received bitcoin, so Frostsnap won't pay it again. Ask for a \
+             new address."
+        )
+    }
+}
+
+impl std::error::Error for SendToUsedAddressError {}
+
 fn input_candidate(value: u64) -> Candidate {
     Candidate {
         input_count: 1,
@@ -259,6 +278,11 @@ impl CoordSuperWallet {
         max_inputs: Option<usize>,
     ) -> Result<SendPlan> {
         self.lazily_initialize_key(master_appkey);
+        let paid = request.recipients.iter().map(|(address, _)| address);
+        self.refuse_used_own_addresses(
+            paid.chain(&request.drain)
+                .map(|address| address.script_pubkey()),
+        )?;
 
         let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
             self.tx_graph
@@ -418,6 +442,18 @@ impl CoordSuperWallet {
             .checked_sub(recipient_value + change_value.unwrap_or(0))
             .ok_or_else(|| anyhow!("selection does not cover its outputs"))?;
         SendPlan::new(master_appkey, selected, target_outputs, change_value, fee)
+    }
+
+    /// Fail with [`SendToUsedAddressError`] if any of `spks` is an address of ours, of any key in
+    /// this wallet, that something already paid.
+    pub fn refuse_used_own_addresses(
+        &self,
+        spks: impl IntoIterator<Item = bitcoin::ScriptBuf>,
+    ) -> Result<(), SendToUsedAddressError> {
+        match spks.into_iter().find(|spk| self.is_used_own_spk(spk)) {
+            Some(script_pubkey) => Err(SendToUsedAddressError { script_pubkey }),
+            None => Ok(()),
+        }
     }
 
     /// Positions in `coins` of ones a [`RISKY_GAP`]-window restore cannot discover, found by
@@ -681,13 +717,17 @@ impl CoordSuperWallet {
     ///
     /// The plan pinned its inputs' immutable identities, so committing re-canonicalizes only
     /// the plan's own outpoints to re-check the one mutable fact: each must still be unspent —
-    /// a plan can outlive a sync that spends one of its coins. The plan is dead then; the
-    /// caller builds a new one.
+    /// a plan can outlive a sync that spends one of its coins. A recipient is checked again for
+    /// the same reason: a payment that reached an address of ours after planning makes paying
+    /// it reuse. The plan is dead then; the caller builds a new one.
     pub fn commit_send(&mut self, plan: &SendPlan) -> Result<TransactionTemplate> {
         self.lazily_initialize_key(plan.master_appkey);
 
         self.owned_unspent(plan.master_appkey, plan.selected_outpoints())
             .map_err(|err| anyhow!("a planned input is no longer spendable: {err}"))?;
+        self.refuse_used_own_addresses(
+            plan.recipients.iter().map(|txo| txo.script_pubkey.clone()),
+        )?;
 
         let mut template = TransactionTemplate::new();
 
@@ -840,8 +880,20 @@ pub(crate) mod test {
             value: u64,
             height: u32,
         ) -> OutPoint {
+            self.fund_key(self.master_appkey, account_keychain, index, value, height)
+        }
+
+        /// Deliver a confirmed payment to any key the wallet tracks, ours or another wallet's.
+        fn fund_key(
+            &mut self,
+            master_appkey: MasterAppkey,
+            account_keychain: BitcoinAccountKeychain,
+            index: u32,
+            value: u64,
+            height: u32,
+        ) -> OutPoint {
             let spk = crate::bitcoin::peek_spk(
-                self.master_appkey,
+                master_appkey,
                 BitcoinBip32Path {
                     account_keychain,
                     index: NormalIndex::new(index).expect("fixture index is a literal below 2^31"),
@@ -874,7 +926,7 @@ pub(crate) mod test {
             self.wallet
                 .apply_update(bdk_electrum_streaming::Update {
                     tx_update,
-                    last_active_indices: [((self.master_appkey, account_keychain), index)].into(),
+                    last_active_indices: [((master_appkey, account_keychain), index)].into(),
                     chain_update: Some(
                         CheckPoint::from_block_ids(self.blocks.iter().copied()).unwrap(),
                     ),
@@ -1186,6 +1238,130 @@ pub(crate) mod test {
             .unwrap();
         let template = reloaded.commit_send(&plan).unwrap();
         assert_eq!(change_index(&template, f.master_appkey), 1);
+    }
+
+    fn own_address(master_appkey: MasterAppkey, path: BitcoinBip32Path) -> bitcoin::Address {
+        bitcoin::Address::from_script(&crate::bitcoin::peek_spk(master_appkey, path), NETWORK)
+            .unwrap()
+    }
+
+    fn receive(index: u32) -> BitcoinBip32Path {
+        BitcoinBip32Path::external(NormalIndex::new(index).unwrap())
+    }
+
+    fn change(index: u32) -> BitcoinBip32Path {
+        BitcoinBip32Path::internal(NormalIndex::new(index).unwrap())
+    }
+
+    fn pay(f: &mut Fixture, recipients: Vec<(bitcoin::Address, u64)>) -> Result<SendPlan> {
+        f.wallet.plan_send(
+            f.master_appkey,
+            SendRequest {
+                recipients,
+                drain: None,
+            },
+            1.0,
+            None,
+        )
+    }
+
+    fn is_reuse_refusal(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<SendToUsedAddressError>().is_some()
+    }
+
+    #[test]
+    fn paying_our_used_receive_address_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        f.fund(1, 50_000, 101);
+
+        let used = own_address(f.master_appkey, receive(1));
+        let err = pay(&mut f, vec![(used, 10_000)]).unwrap_err();
+        assert!(is_reuse_refusal(&err), "got: {err}");
+        assert_eq!(
+            err.to_string(),
+            "This address already received bitcoin, so Frostsnap won't pay it again. Ask for a \
+             new address."
+        );
+    }
+
+    #[test]
+    fn paying_our_used_change_address_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        f.fund_keychain(BitcoinAccountKeychain::internal(), 3, 50_000, 101);
+
+        let used = own_address(f.master_appkey, change(3));
+        let err = pay(&mut f, vec![(used, 10_000)]).unwrap_err();
+        assert!(is_reuse_refusal(&err), "got: {err}");
+    }
+
+    /// Moving coins between two wallets of the same app is the usual way to pay an address of
+    /// ours, so the other wallet's used addresses count too.
+    #[test]
+    fn paying_a_used_address_of_another_wallet_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let other = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        f.wallet.list_addresses(other);
+        f.fund_key(other, BitcoinAccountKeychain::external(), 0, 50_000, 101);
+
+        let used = own_address(other, receive(0));
+        let err = pay(&mut f, vec![(used, 10_000)]).unwrap_err();
+        assert!(is_reuse_refusal(&err), "got: {err}");
+
+        let fresh = own_address(other, receive(1));
+        pay(&mut f, vec![(fresh, 10_000)]).expect("the other wallet's next address is unused");
+    }
+
+    #[test]
+    fn sending_max_to_our_used_address_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+
+        let used = own_address(f.master_appkey, receive(0));
+        let err = f
+            .wallet
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![],
+                    drain: Some(used),
+                },
+                1.0,
+                None,
+            )
+            .unwrap_err();
+        assert!(is_reuse_refusal(&err), "got: {err}");
+    }
+
+    #[test]
+    fn paying_our_unused_address_is_allowed() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+
+        let unused = own_address(f.master_appkey, receive(1));
+        let plan = pay(&mut f, vec![(unused, 10_000)]).unwrap();
+        f.wallet.commit_send(&plan).unwrap();
+    }
+
+    /// A plan outlives the moment it was made. If a payment reaches the recipient, an address of
+    /// ours, before the send is committed, committing it would reuse that address.
+    #[test]
+    fn committing_to_an_address_of_ours_paid_since_planning_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let address = own_address(f.master_appkey, receive(5));
+        let plan = pay(&mut f, vec![(address, 10_000)]).unwrap();
+
+        f.fund(5, 20_000, 101);
+        let err = f.wallet.commit_send(&plan).unwrap_err();
+        assert!(is_reuse_refusal(&err), "got: {err}");
+        assert_eq!(
+            f.last_revealed_internal(),
+            None,
+            "a refused commit must not allocate"
+        );
     }
 
     /// The external-keychain indices the policy would force-spend, straight off the fixture.
