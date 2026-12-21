@@ -364,6 +364,39 @@ impl CoordSuperWallet {
         Ok(already_shared)
     }
 
+    /// Reveal and persist the next index of `keychain` that nothing has paid, so no later
+    /// caller is handed it again. A payment the lookahead finds reveals its own index, so the
+    /// first reveal is normally unused already; the loop keeps that true if it ever is not.
+    pub(super) fn reveal_unused(&mut self, keychain: KeychainId) -> Result<u32> {
+        let mut db = self.db.lock().unwrap();
+        let index = self.tx_graph.mutate(&mut db, |tx_graph| {
+            let mut changeset = keychain_txout::ChangeSet::default();
+            let mut last = None;
+            let unused = loop {
+                let ((index, _), revealed) = tx_graph
+                    .index
+                    .reveal_next_spk(keychain)
+                    .ok_or(anyhow!("keychain doesn't exist"))?;
+                changeset.merge(revealed);
+                if !tx_graph.index.is_used(keychain, index) {
+                    break Some(index);
+                }
+                // bdk hands back the last index again once the keychain is exhausted.
+                if last == Some(index) {
+                    break None;
+                }
+                last = Some(index);
+            };
+            // Persist whatever was revealed even when nothing unused was found, so memory and
+            // the database agree on the frontier.
+            Ok((unused, changeset))
+        })?;
+        drop(db);
+        // The new frontier can be past the window the chain source watches.
+        self.resync_monitoring(HashMap::new());
+        index.ok_or(anyhow!("every address of this keychain has been used"))
+    }
+
     pub fn address_info_for_path(
         &mut self,
         master_appkey: MasterAppkey,
