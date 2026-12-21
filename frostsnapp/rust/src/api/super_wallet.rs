@@ -107,14 +107,13 @@ impl SuperWallet {
         self.chain_sync.reconnect();
     }
 
+    /// A receive address nobody has been given before, revealed and saved before it is returned,
+    /// so no later call returns it again. The only way the app gets an address to receive on.
     #[frb(sync)]
-    pub fn next_address(&self, master_appkey: MasterAppkey) -> AddressInfo {
-        self.inner
-            .lock()
-            .unwrap()
-            .next_address(master_appkey)
-            .into()
+    pub fn share_next_address(&self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
+        self.inner.lock().unwrap().share_next_address(master_appkey)
     }
+
     #[frb(sync)]
     pub fn get_address_info(&self, master_appkey: MasterAppkey, index: u32) -> Option<AddressInfo> {
         self.inner.lock().unwrap().address(master_appkey, index)
@@ -158,17 +157,6 @@ impl SuperWallet {
             .unwrap()
             .spk_path(master_appkey, address.script_pubkey())
             .map(|path| path.label())
-    }
-
-    pub fn mark_address_shared(
-        &self,
-        master_appkey: MasterAppkey,
-        derivation_index: u32,
-    ) -> Result<bool> {
-        self.inner
-            .lock()
-            .unwrap()
-            .mark_address_shared(master_appkey, derivation_index)
     }
 
     pub fn rebroadcast(&self, txid: String) -> Result<()> {

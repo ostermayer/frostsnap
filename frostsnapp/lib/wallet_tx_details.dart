@@ -1044,8 +1044,8 @@ Widget buildDetailsColumn(
           final idx = info.derivationIndex;
           return Column(
             children: [
-              CopyListTile(
-                data: address,
+              // Not copyable: this address has been paid, and Frostsnap gives an address out once.
+              ListTile(
                 dense: dense,
                 contentPadding: contentPadding,
                 leading: Text('Received at${idx != null ? ' #$idx' : ''}'),

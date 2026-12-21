@@ -44,8 +44,9 @@ class Wallet {
     return masterAppkey.keyId();
   }
 
-  AddressInfo nextAddress() {
-    return superWallet.nextAddress(masterAppkey: masterAppkey);
+  /// A receive address nobody has been given before. Each call returns a new one.
+  AddressInfo shareNextAddress() {
+    return superWallet.shareNextAddress(masterAppkey: masterAppkey);
   }
 
   AddressInfo? getAddressInfo(int index) {
@@ -54,13 +55,6 @@ class Wallet {
 
   List<AddressInfo> addressesState() {
     return superWallet.addressesState(masterAppkey: masterAppkey);
-  }
-
-  markAddressShared(int index) async {
-    return superWallet.markAddressShared(
-      masterAppkey: masterAppkey,
-      derivationIndex: index,
-    );
   }
 }
 

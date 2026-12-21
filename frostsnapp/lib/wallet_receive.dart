@@ -189,7 +189,7 @@ class ReceivePage extends StatefulWidget {
   final Wallet wallet;
   final Stream<TxState> txStream;
 
-  /// The address to open on, or the next receive address when null.
+  /// An address to show read-only, or null to share a new receive address.
   final AddressInfo? address;
 
   const ReceivePage({
@@ -299,6 +299,28 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool get isReady => _address != null;
   Wallet get wallet => widget.wallet;
 
+  /// The receive index this page revealed to hand out. Frostsnap gives each address to one
+  /// payer, so only this one gets Copy and QR, and only until it is paid.
+  int? _sharedIndex;
+  Object? _shareError;
+
+  bool get isShareable =>
+      !isChange &&
+      !isUsed &&
+      _address != null &&
+      _address!.index == _sharedIndex;
+
+  void _shareNewAddress() {
+    try {
+      final address = wallet.shareNextAddress();
+      _address = address;
+      _sharedIndex = address.index;
+      _shareError = null;
+    } catch (e) {
+      _shareError = e;
+    }
+  }
+
   static const tilePadding = EdgeInsets.symmetric(horizontal: 16);
   static const tileShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.all(Radius.circular(28)),
@@ -322,7 +344,11 @@ class _ReceiverPageState extends State<ReceivePage> {
   void initState() {
     super.initState();
 
-    _address = widget.address ?? wallet.nextAddress();
+    if (widget.address case final address?) {
+      _address = address;
+    } else {
+      _shareNewAddress();
+    }
 
     txStreamSub = widget.txStream.listen((txState) {
       if (context.mounted) {
@@ -386,7 +412,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     final header = ListTile(
       shape: tileShape,
       contentPadding: tilePadding.copyWith(right: 8),
-      title: Text('Share Address'),
+      title: Text(isShareable ? 'Share Address' : 'Address'),
       trailing: TextButton.icon(
         onPressed: _address == null || isChange
             ? null
@@ -417,60 +443,15 @@ class _ReceiverPageState extends State<ReceivePage> {
     final cardBody = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Padding(
-          padding: tilePadding.copyWith(top: 20, bottom: 20),
-          child: addressText,
-        ),
-        Padding(
-          padding: EdgeInsets.symmetric(vertical: 12, horizontal: 20),
-          child: Row(
-            spacing: 12,
-            children: [
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  onPressed: _address == null
-                      ? null
-                      : () async {
-                          const beforeVerify = Duration(milliseconds: 300);
-                          // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
-                          const copyRevert = Duration(milliseconds: 800);
-                          setState(() => _copyJustHit = true);
-                          _copyRevertTimer?.cancel();
-                          _copyRevertTimer = Timer(copyRevert, () {
-                            if (mounted) {
-                              setState(() => _copyJustHit = false);
-                            }
-                          });
-                          await copyToClipboardQuietly(
-                            _address!.address.toString(),
-                          );
-                          if (!mounted) return;
-                          markAddressShared(context, _address!);
-                          await Future.delayed(beforeVerify);
-                          if (!mounted) return;
-                          focus = ReceivePageFocus.verify;
-                        },
-                  label: Text(_copyJustHit ? 'Copied' : 'Copy'),
-                  icon: Icon(
-                    _copyJustHit ? Icons.check_rounded : Icons.copy_rounded,
-                    color: _copyJustHit
-                        ? Theme.of(context).colorScheme.primary
-                        : null,
-                  ),
-                ),
-              ),
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  onPressed: _address == null
-                      ? null
-                      : () async => showAddressQr(context, _address!),
-                  label: Text('QR Code'),
-                  icon: Icon(Icons.qr_code_2_rounded),
-                ),
-              ),
-            ],
+        if (_address != null)
+          Padding(
+            padding: tilePadding.copyWith(top: 20, bottom: 20),
+            child: addressText,
           ),
-        ),
+        if (isShareable)
+          buildShareButtons(context)
+        else
+          buildReadOnlyNotice(context),
       ],
     );
     final activeCard = Card.outlined(
@@ -497,6 +478,107 @@ class _ReceiverPageState extends State<ReceivePage> {
           : CrossFadeState.showSecond,
       duration: sectionHideDuration,
       sizeCurve: sectionHideCurve,
+    );
+  }
+
+  /// Only for the address this page revealed, while nothing has paid it.
+  Widget buildShareButtons(BuildContext context) {
+    final address = _address!;
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: 12, horizontal: 20),
+      child: Row(
+        spacing: 12,
+        children: [
+          Expanded(
+            child: FilledButton.tonalIcon(
+              onPressed: () async {
+                const beforeVerify = Duration(milliseconds: 300);
+                // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
+                const copyRevert = Duration(milliseconds: 800);
+                setState(() => _copyJustHit = true);
+                _copyRevertTimer?.cancel();
+                _copyRevertTimer = Timer(copyRevert, () {
+                  if (mounted) {
+                    setState(() => _copyJustHit = false);
+                  }
+                });
+                await copyToClipboardQuietly(address.address.toString());
+                await Future.delayed(beforeVerify);
+                if (!mounted) return;
+                focus = ReceivePageFocus.verify;
+              },
+              label: Text(_copyJustHit ? 'Copied' : 'Copy'),
+              icon: Icon(
+                _copyJustHit ? Icons.check_rounded : Icons.copy_rounded,
+                color: _copyJustHit
+                    ? Theme.of(context).colorScheme.primary
+                    : null,
+              ),
+            ),
+          ),
+          Expanded(
+            child: FilledButton.tonalIcon(
+              onPressed: () async => showAddressQr(context, address),
+              label: Text('QR Code'),
+              icon: Icon(Icons.qr_code_2_rounded),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Takes the place of Copy and QR on an address this page may not hand out: why not, and the
+  /// way to one it may.
+  Widget buildReadOnlyNotice(BuildContext context) {
+    final theme = Theme.of(context);
+    final address = _address;
+    final (String? status, String note) = switch (address) {
+      null => (
+        null,
+        "Couldn't get a new address. ${displayExceptionMessage(_shareError ?? '')}",
+      ),
+      _ when isChange => (
+        'Change address',
+        'Frostsnap never shares change addresses.',
+      ),
+      _ when address.used && address.index == _sharedIndex => (
+        'Used',
+        'This address received a payment. Frostsnap uses each address once.',
+      ),
+      _ => (
+        address.used ? 'Used' : 'Unused',
+        'Frostsnap uses each address once. To receive, get a new address.',
+      ),
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 12,
+        children: [
+          if (status != null)
+            Text(
+              status,
+              style: theme.textTheme.titleSmall?.copyWith(
+                color: isUsed ? theme.colorScheme.error : null,
+              ),
+            ),
+          Text(
+            note,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          if (!isChange)
+            FilledButton.tonalIcon(
+              onPressed: () => setState(_shareNewAddress),
+              label: Text('New address'),
+              icon: Icon(Icons.add_rounded),
+            ),
+        ],
+      ),
     );
   }
 
@@ -667,14 +749,6 @@ class _ReceiverPageState extends State<ReceivePage> {
     );
   }
 
-  void markAddressShared(BuildContext context, AddressInfo address) async {
-    // Only receive addresses are handed out.
-    if (isChange) return;
-    final walletCtx = WalletContext.of(context)!;
-    await walletCtx.wallet.markAddressShared(address.index);
-    updateToIndex(address.index);
-  }
-
   void showAddressQr(BuildContext context, AddressInfo address) async {
     if (mounted) focus = ReceivePageFocus.share;
     final theme = Theme.of(context).copyWith(
@@ -721,10 +795,7 @@ class _ReceiverPageState extends State<ReceivePage> {
           },
         ) ??
         false;
-    if (isDone) {
-      if (context.mounted) markAddressShared(context, address);
-      if (mounted) focus = ReceivePageFocus.verify;
-    }
+    if (isDone && mounted) focus = ReceivePageFocus.verify;
   }
 
   void openAddressPicker(BuildContext context, AddressInfo address) {

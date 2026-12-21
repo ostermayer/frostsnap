@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -27,6 +28,45 @@ class _FakeApi implements RustLibApi {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeAddress implements Address {
+  @override
+  String toString() =>
+      'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr';
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeOwnOutput implements TxOutInfo {
+  @override
+  bool get isMine => true;
+
+  @override
+  int get vout => 0;
+
+  @override
+  int? get derivationIndex => 3;
+
+  @override
+  int get amount => 10000;
+
+  @override
+  Address? address({required BitcoinNetwork network}) => _FakeAddress();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeReceivedTx extends _FakeTx {
+  _FakeReceivedTx() : super(confirmations: 1);
+
+  @override
+  int? balanceDelta() => 10000;
+
+  @override
+  List<TxOutInfo> recipients() => [_FakeOwnOutput()];
 }
 
 class _FakeTxid implements Txid {
@@ -125,6 +165,9 @@ class _FakeSettings implements Settings {
 
 class _FakeSuperWallet implements SuperWallet {
   @override
+  BitcoinNetwork get network => BitcoinNetwork.bitcoin;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -191,4 +234,43 @@ void main() {
       expect(find.text('Broadcast').hitTestable(), findsNothing);
     },
   );
+
+  testWidgets('the address a payment was received at cannot be copied', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsContext(
+            settings: _FakeSettings(),
+            child: WalletContext(
+              wallet: Wallet(
+                superWallet: _FakeSuperWallet(),
+                masterAppkey: MasterAppkey(field0: U8Array65(Uint8List(65))),
+              ),
+              txStream: const Stream.empty(),
+              backupStream: const Stream.empty(),
+              signingSessionSignals: const Stream.empty(),
+              child: Builder(
+                builder: (context) => buildDetailsColumn(
+                  context,
+                  txDetails: TxDetailsModel(
+                    tx: _FakeReceivedTx(),
+                    now: DateTime.now(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final receivedAt = find.text('Received at #3');
+    expect(receivedAt, findsOneWidget);
+    expect(
+      find.ancestor(of: receivedAt, matching: find.byType(CopyListTile)),
+      findsNothing,
+    );
+  });
 }

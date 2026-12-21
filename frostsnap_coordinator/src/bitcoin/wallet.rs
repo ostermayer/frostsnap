@@ -276,24 +276,27 @@ impl CoordSuperWallet {
         }
     }
 
+    /// Every receive address handed out so far, newest first. The next one is not in it: it has
+    /// not been shown to anyone, and [`Self::share_next_address`] is the only way it gets shown.
     pub fn list_addresses(&mut self, master_appkey: MasterAppkey) -> Vec<AddressInfo> {
         self.lazily_initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();
-        let (final_address_index, _) = self
+        let Some(last_revealed) = self
             .tx_graph
             .index
-            .next_index((master_appkey, keychain))
-            .expect("keychain exists");
-        (0..=final_address_index)
+            .last_revealed_index((master_appkey, keychain))
+        else {
+            return vec![];
+        };
+        (0..=last_revealed)
             .rev()
             .map(|i| {
                 self.address_info(
                     master_appkey,
                     BitcoinBip32Path {
                         account_keychain: keychain,
-                        index: NormalIndex::new(i).expect(
-                            "i is bounded by next_index, which bdk saturates at BIP32_MAX_INDEX",
-                        ),
+                        index: NormalIndex::new(i)
+                            .expect("bdk never reveals an index past BIP32_MAX_INDEX"),
                     },
                 )
             })
@@ -326,45 +329,6 @@ impl CoordSuperWallet {
             revealed,
             derivation_path: path.path_segments_from_bitcoin_appkey().collect(),
         }
-    }
-
-    pub fn next_address(&mut self, master_appkey: MasterAppkey) -> AddressInfo {
-        self.lazily_initialize_key(master_appkey);
-        let keychain = BitcoinAccountKeychain::external();
-        let (index, _) = self
-            .tx_graph
-            .index
-            .next_index((master_appkey, keychain))
-            .expect("keychain exists");
-
-        self.address_info(
-            master_appkey,
-            BitcoinBip32Path {
-                account_keychain: keychain,
-                index: NormalIndex::new(index)
-                    .expect("bdk saturates next_index at BIP32_MAX_INDEX"),
-            },
-        )
-    }
-
-    pub fn mark_address_shared(
-        &mut self,
-        master_appkey: MasterAppkey,
-        derivation_index: u32,
-    ) -> Result<bool> {
-        self.lazily_initialize_key(master_appkey);
-        let keychain = BitcoinAccountKeychain::external();
-        let mut db = self.db.lock().unwrap();
-        let already_shared = self.tx_graph.mutate(&mut db, |tx_graph| {
-            let (_, changeset) = tx_graph
-                .index
-                .reveal_to_target((master_appkey, keychain), derivation_index)
-                .ok_or(anyhow!("keychain doesn't exist"))?;
-
-            Ok((changeset.is_empty(), changeset))
-        })?;
-        drop(db);
-        Ok(already_shared)
     }
 
     /// Hand out a receive address nobody has been given before: the next external index,
@@ -784,6 +748,15 @@ mod test {
         let second = wallet.share_next_address(master_appkey).unwrap();
         assert_eq!((first.index, second.index), (0, 1));
         assert!(second.revealed && !second.used);
+        assert_eq!(
+            wallet
+                .list_addresses(master_appkey)
+                .iter()
+                .map(|a| a.index)
+                .collect::<Vec<_>>(),
+            vec![1, 0],
+            "the history lists what was handed out and nothing more"
+        );
 
         drop(wallet);
         let (mut reloaded, _handler) = new_wallet(&db);
