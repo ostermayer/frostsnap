@@ -125,13 +125,41 @@ fn load_internal(
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
     let coordinator = Coordinator(coordinator);
+    let settings = Settings::new(db.clone(), app_dir)?;
+    index_every_wallet(&coordinator, &settings);
     let app_state = AppCtx {
-        settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir)?),
+        settings: RustAutoOpaque::new(settings),
         psbt_manager: RustAutoOpaque::new(PsbtManager::new(db.clone())),
     };
     println!("loaded db");
 
     Ok((coordinator, app_state))
+}
+
+/// Index every wallet's key now, while the app loads and off the UI thread. A check across
+/// wallets, like the used-address guard, only sees keys that are indexed, and a key is otherwise
+/// indexed only when something first opens its wallet.
+fn index_every_wallet(coordinator: &Coordinator, settings: &Settings) {
+    let started = std::time::Instant::now();
+    let keys = coordinator.0.frost_keys();
+    for key in &keys {
+        let Some(network) = key.purpose.bitcoin_network() else {
+            continue;
+        };
+        if let Ok(wallet) = settings.get_super_wallet(network) {
+            wallet
+                .inner
+                .lock()
+                .unwrap()
+                .initialize_keys([key.complete_key.master_appkey]);
+        }
+    }
+    event!(
+        Level::INFO,
+        keys = keys.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "indexed every wallet"
+    );
 }
 
 pub struct AppCtx {

@@ -310,6 +310,8 @@ pub enum PsbtValidationError {
         foreign_count: usize,
         already_signed_count: usize,
     },
+    /// An output pays an address of the wallet's that another transaction already paid.
+    PaysUsedAddress,
     Other(String),
 }
 
@@ -352,6 +354,11 @@ impl core::fmt::Display for PsbtValidationError {
 
                 write!(f, ".")
             }
+            PsbtValidationError::PaysUsedAddress => write!(
+                f,
+                "This PSBT pays one of your addresses that already received bitcoin. Frostsnap \
+                 won't pay an address twice."
+            ),
             PsbtValidationError::Other(msg) => write!(f, "{msg}"),
         }
     }

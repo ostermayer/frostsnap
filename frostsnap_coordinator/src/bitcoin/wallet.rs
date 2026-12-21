@@ -14,7 +14,7 @@ use frostsnap_core::{
     MasterAppkey,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::RangeBounds,
     sync::{Arc, Mutex},
 };
@@ -183,10 +183,16 @@ impl CoordSuperWallet {
         .collect()
     }
 
-    /// Index `master_appkey`'s addresses unless that is done already. Every method that reads a
-    /// key does this first; calling it directly is for a check across all keys, like the
-    /// used-address guard, which cannot see a key nothing has touched yet.
-    pub fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
+    /// Index every key in `master_appkeys` that is not indexed yet. The app calls this as it
+    /// loads, with every key it holds: a check across keys, like the used-address guard, cannot
+    /// see a key nothing has indexed, and must not depend on which wallets were opened.
+    pub fn initialize_keys(&mut self, master_appkeys: impl IntoIterator<Item = MasterAppkey>) {
+        for master_appkey in master_appkeys {
+            self.lazily_initialize_key(master_appkey);
+        }
+    }
+
+    pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
         if self
             .tx_graph
             .index
@@ -288,17 +294,18 @@ impl CoordSuperWallet {
         else {
             return vec![];
         };
+        let paid = self.paid_spks();
         (0..=last_revealed)
             .rev()
             .map(|i| {
-                self.address_info(
-                    master_appkey,
-                    BitcoinBip32Path {
-                        account_keychain: keychain,
-                        index: NormalIndex::new(i)
-                            .expect("bdk never reveals an index past BIP32_MAX_INDEX"),
-                    },
-                )
+                let path = BitcoinBip32Path {
+                    account_keychain: keychain,
+                    index: NormalIndex::new(i)
+                        .expect("bdk never reveals an index past BIP32_MAX_INDEX"),
+                };
+                let spk = self.spk_at(master_appkey, path);
+                let used = paid.contains(&spk);
+                self.address_info_of(master_appkey, path, spk, used)
             })
             .collect()
     }
@@ -316,11 +323,21 @@ impl CoordSuperWallet {
     }
 
     fn address_info(&self, master_appkey: MasterAppkey, path: BitcoinBip32Path) -> AddressInfo {
+        let spk = self.spk_at(master_appkey, path);
+        let used = self.is_paid(&spk);
+        self.address_info_of(master_appkey, path, spk, used)
+    }
+
+    fn address_info_of(
+        &self,
+        master_appkey: MasterAppkey,
+        path: BitcoinBip32Path,
+        spk: ScriptBuf,
+        used: bool,
+    ) -> AddressInfo {
         let keychain = (master_appkey, path.account_keychain);
-        let used = self.tx_graph.index.is_used(keychain, path.index.to_u32());
         let revealed =
             Some(path.index.to_u32()) <= self.tx_graph.index.last_revealed_index(keychain);
-        let spk = super::peek_spk(master_appkey, path);
         AddressInfo {
             index: path.index.to_u32(),
             address: bitcoin::Address::from_script(&spk, self.network).expect("has address form"),
@@ -331,63 +348,146 @@ impl CoordSuperWallet {
         }
     }
 
-    /// Hand out a receive address nobody has been given before: the next external index,
-    /// revealed and persisted before it is returned, so asking again never repeats one. This is
-    /// the only way the app gets an address to receive on.
-    pub fn share_next_address(&mut self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
+    /// The script at `path`, from the index when it is derived there already.
+    fn spk_at(&self, master_appkey: MasterAppkey, path: BitcoinBip32Path) -> ScriptBuf {
+        self.tx_graph
+            .index
+            .spk_at_index((master_appkey, path.account_keychain), path.index.to_u32())
+            .unwrap_or_else(|| super::peek_spk(master_appkey, path))
+    }
+
+    /// The receive address [`Self::share_next_address`] would hand out now, for a screen to hold
+    /// until the user shares it. Reveals nothing, so opening that screen and closing it again
+    /// leaves no gap a restore would have to cross.
+    pub fn peek_next_address(&mut self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
         self.lazily_initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();
-        let index = self.reveal_unused((master_appkey, keychain))?;
+        let index = self.next_fresh_index((master_appkey, keychain), |_, _| false)?;
         Ok(self.address_info(
             master_appkey,
             BitcoinBip32Path {
                 account_keychain: keychain,
-                index: NormalIndex::new(index)
-                    .expect("bdk never reveals an index past BIP32_MAX_INDEX"),
+                index,
             },
         ))
     }
 
-    /// Reveal and persist the next index of `keychain` that nothing has paid, so no later
-    /// caller is handed it again. A payment the lookahead finds reveals its own index, so the
-    /// first reveal is normally unused already; the loop keeps that true if it ever is not.
-    pub(super) fn reveal_unused(&mut self, keychain: KeychainId) -> Result<u32> {
+    /// Hand out a receive address nobody has been given before: the first external index past
+    /// the frontier that nothing pays, revealed and persisted before it is returned, so asking
+    /// again never repeats one. This is the only way the app gets an address to receive on.
+    pub fn share_next_address(&mut self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
+        self.lazily_initialize_key(master_appkey);
+        let keychain = BitcoinAccountKeychain::external();
+        let index = self.next_fresh_index((master_appkey, keychain), |_, _| false)?;
+        self.reveal_to([((master_appkey, keychain), index.to_u32())].into())?;
+        Ok(self.address_info(
+            master_appkey,
+            BitcoinBip32Path {
+                account_keychain: keychain,
+                index,
+            },
+        ))
+    }
+
+    /// The first index past `keychain`'s frontier that no transaction pays and `skip` does not
+    /// rule out. A payment the lookahead finds reveals its own index, so this is normally the
+    /// next index; a payment stored before its script was derived is what the check is for.
+    pub(super) fn next_fresh_index(
+        &self,
+        keychain: KeychainId,
+        skip: impl Fn(u32, &bitcoin::Script) -> bool,
+    ) -> Result<NormalIndex> {
+        let (master_appkey, account_keychain) = keychain;
+        let start = self
+            .tx_graph
+            .index
+            .last_revealed_index(keychain)
+            .map_or(0, |last| last + 1);
+        (start..)
+            .map_while(NormalIndex::new)
+            .find(|&index| {
+                let spk = self.spk_at(
+                    master_appkey,
+                    BitcoinBip32Path {
+                        account_keychain,
+                        index,
+                    },
+                );
+                !skip(index.to_u32(), &spk) && !self.is_paid(&spk)
+            })
+            .ok_or(anyhow!("every address of this keychain has been used"))
+    }
+
+    /// Reveal each keychain through its target index and save the new frontiers, so the chain
+    /// source watches them and nothing later hands those indices out as new. A target at or
+    /// below its frontier changes nothing.
+    pub(super) fn reveal_to(&mut self, targets: BTreeMap<KeychainId, u32>) -> Result<()> {
         let mut db = self.db.lock().unwrap();
-        let index = self.tx_graph.mutate(&mut db, |tx_graph| {
-            let mut changeset = keychain_txout::ChangeSet::default();
-            let mut last = None;
-            let unused = loop {
-                let ((index, _), revealed) = tx_graph
-                    .index
-                    .reveal_next_spk(keychain)
-                    .ok_or(anyhow!("keychain doesn't exist"))?;
-                changeset.merge(revealed);
-                if !tx_graph.index.is_used(keychain, index) {
-                    break Some(index);
-                }
-                // bdk hands back the last index again once the keychain is exhausted.
-                if last == Some(index) {
-                    break None;
-                }
-                last = Some(index);
-            };
-            // Persist whatever was revealed even when nothing unused was found, so memory and
-            // the database agree on the frontier.
-            Ok((unused, changeset))
+        self.tx_graph.mutate(&mut db, |tx_graph| {
+            Ok(((), tx_graph.index.reveal_to_target_multi(&targets)))
         })?;
         drop(db);
         // The new frontier can be past the window the chain source watches.
         self.resync_monitoring(HashMap::new());
-        index.ok_or(anyhow!("every address of this keychain has been used"))
+        Ok(())
+    }
+
+    /// Whether some transaction in the graph pays `spk`. This is what "used" means for every
+    /// no-reuse decision. It asks what was paid instead of reading bdk's per-index flag, which
+    /// misses a payment stored before its script was derived and calls every underived index
+    /// used. Any stored transaction counts, confirmed or not, replaced or never broadcast: each
+    /// one put the address in front of someone.
+    pub fn is_paid(&self, spk: &bitcoin::Script) -> bool {
+        self.tx_graph
+            .graph()
+            .all_txouts()
+            .any(|(_, txout)| txout.script_pubkey.as_script() == spk)
+    }
+
+    /// [`Self::is_paid`] for a transaction about to be signed or sent. A payment by `tx` itself
+    /// does not count, and neither does one by a transaction that spends a coin `tx` spends: that
+    /// is the one `tx` replaces, and only one of the two can confirm.
+    pub fn is_paid_by_other(&self, spk: &bitcoin::Script, tx: &bitcoin::Transaction) -> bool {
+        let txid = tx.compute_txid();
+        let spends = tx
+            .input
+            .iter()
+            .map(|txin| txin.previous_output)
+            .collect::<HashSet<_>>();
+        let graph = self.tx_graph.graph();
+        graph
+            .all_txouts()
+            .filter(|(_, txout)| txout.script_pubkey.as_script() == spk)
+            .any(|(outpoint, _)| {
+                // A payer known only by its outputs cannot be shown to conflict, so it counts.
+                let conflicts = graph.get_tx(outpoint.txid).is_some_and(|payer| {
+                    payer
+                        .input
+                        .iter()
+                        .any(|txin| spends.contains(&txin.previous_output))
+                });
+                outpoint.txid != txid && !conflicts
+            })
+    }
+
+    /// Every script a transaction in the graph pays, for checking many at once.
+    pub(super) fn paid_spks(&self) -> HashSet<ScriptBuf> {
+        self.tx_graph
+            .graph()
+            .all_txouts()
+            .map(|(_, txout)| txout.script_pubkey.clone())
+            .collect()
+    }
+
+    /// Whether `spk` is an address of any key this wallet has indexed, either keychain.
+    pub fn is_own_spk(&self, spk: &bitcoin::Script) -> bool {
+        self.tx_graph.index.index_of_spk(spk.to_owned()).is_some()
     }
 
     /// Whether `spk` is an address of ours, of any key and either keychain, that a transaction
     /// in the graph already pays. Paying it again would reuse it.
     pub fn is_used_own_spk(&self, spk: &bitcoin::Script) -> bool {
-        self.tx_graph
-            .index
-            .index_of_spk(spk.to_owned())
-            .is_some_and(|&(keychain, index)| self.tx_graph.index.is_used(keychain, index))
+        self.is_own_spk(spk) && self.is_paid(spk)
     }
 
     pub fn address_info_for_path(
@@ -586,6 +686,21 @@ impl CoordSuperWallet {
             );
         }
     }
+
+    /// Keep a signed transaction that will not be broadcast from here. It can still reach the
+    /// network, for example from an exported PSBT, so its change address and any address of ours
+    /// it pays must count as used from now on. Stored without a seen-at time or an anchor, bdk
+    /// never treats it as canonical, so no balance or history includes it and its coins stay
+    /// spendable.
+    pub fn remember_unbroadcast_tx(&mut self, tx: bitcoin::Transaction) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        self.tx_graph
+            .mutate(&mut db, |tx_graph| Ok(((), tx_graph.insert_tx(tx))))?;
+        drop(db);
+        // Indexing it can reveal an index the chain source does not watch yet.
+        self.resync_monitoring(HashMap::new());
+        Ok(())
+    }
 }
 
 pub use frostsnap_core::psbt::PsbtValidationError;
@@ -777,18 +892,75 @@ mod test {
         let shared = wallet.share_next_address(master_appkey).unwrap();
         assert_eq!(shared.index, 1);
         assert!(!shared.used);
+    }
 
-        // Should a used index ever sit past the frontier, it is skipped rather than handed out.
-        let external = (master_appkey, BitcoinAccountKeychain::external());
-        let db = wallet.db.clone();
-        wallet
-            .tx_graph
-            .mutate(&mut *db.lock().unwrap(), |tx_graph| {
-                tx_graph.index.mark_used(external, 2);
-                Ok(((), keychain_txout::ChangeSet::default()))
-            })
-            .unwrap();
-        assert_eq!(wallet.share_next_address(master_appkey).unwrap().index, 3);
+    /// bdk does not rescan what it stores when it derives further, so a payment that arrived
+    /// before its script was derived is invisible to its per-index flag. Receive must still
+    /// never hand that address out.
+    #[test]
+    fn a_payment_stored_before_its_address_was_derived_is_never_shared() {
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let (client, _handler) = chain_client(&db);
+        let mut wallet =
+            CoordSuperWallet::load_or_init_with_lookahead(db, bitcoin::Network::Bitcoin, client, 2)
+                .unwrap();
+        wallet.list_addresses(master_appkey);
+
+        pay_receive_address(&mut wallet, master_appkey, 3);
+        for expected in 0..3 {
+            assert_eq!(
+                wallet.share_next_address(master_appkey).unwrap().index,
+                expected
+            );
+        }
+        assert!(wallet.address(master_appkey, 3).unwrap().used);
+        assert_eq!(wallet.peek_next_address(master_appkey).unwrap().index, 4);
+        assert_eq!(wallet.share_next_address(master_appkey).unwrap().index, 4);
+    }
+
+    /// Looking at the next address must not spend it: a screen that only shows it can be
+    /// opened and closed any number of times without leaving a gap.
+    #[test]
+    fn peeking_at_the_next_address_reveals_nothing() {
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let (mut wallet, _handler) = new_wallet(&db);
+
+        for _ in 0..3 {
+            let peeked = wallet.peek_next_address(master_appkey).unwrap();
+            assert_eq!(peeked.index, 0);
+            assert!(!peeked.revealed);
+        }
+        assert!(wallet.list_addresses(master_appkey).is_empty());
+
+        drop(wallet);
+        let (mut reloaded, _handler) = new_wallet(&db);
+        assert_eq!(reloaded.peek_next_address(master_appkey).unwrap().index, 0);
+        let shared = reloaded.share_next_address(master_appkey).unwrap();
+        assert_eq!(shared.index, 0);
+        assert!(shared.revealed);
+        assert_eq!(reloaded.peek_next_address(master_appkey).unwrap().index, 1);
+    }
+
+    /// Address lookup searches farther than the wallet derives. An address nothing has paid is
+    /// unused however far out it is.
+    #[test]
+    fn an_address_past_the_derived_window_is_not_called_used() {
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let (mut wallet, _handler) = new_wallet(&db);
+
+        let far = wallet.address(master_appkey, 3_000).unwrap();
+        assert!(!far.used && !far.revealed);
+        let far_change = wallet.address_info_for_path(
+            master_appkey,
+            BitcoinBip32Path::internal(NormalIndex::new(3_000).unwrap()),
+        );
+        assert!(!far_change.used);
     }
 
     #[test]

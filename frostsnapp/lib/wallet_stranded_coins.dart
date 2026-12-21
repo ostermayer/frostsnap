@@ -295,7 +295,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     final fsCtx = FrostsnapContext.of(context)!;
     final UnsignedTx unsignedTx;
     try {
-      unsignedTx = walletCtx.superWallet.commitSend(plan: plan!);
+      unsignedTx = walletCtx.superWallet.commitSend(coord: coord, plan: plan!);
     } catch (e) {
       // A planned input was spent while this page was open: the plan is dead. Replan — the
       // input set is recomputed, not chosen.

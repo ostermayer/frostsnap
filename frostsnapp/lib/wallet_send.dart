@@ -620,7 +620,10 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     final UnsignedTx unsignedTx;
     try {
-      unsignedTx = widget.superWallet.commitSend(plan: currentPlan);
+      unsignedTx = widget.superWallet.commitSend(
+        coord: coord,
+        plan: currentPlan,
+      );
     } catch (e) {
       // The wallet changed while this page was open: a planned input was spent, or the
       // recipient, an address of ours, was paid. The plan is dead; send the user back to

@@ -114,6 +114,20 @@ impl SuperWallet {
         self.inner.lock().unwrap().share_next_address(master_appkey)
     }
 
+    /// The address [`Self::share_next_address`] would return now. Reveals nothing, so a screen
+    /// may hold it, hidden, until the user shares it.
+    #[frb(sync)]
+    pub fn peek_next_address(&self, master_appkey: MasterAppkey) -> Result<AddressInfo> {
+        self.inner.lock().unwrap().peek_next_address(master_appkey)
+    }
+
+    /// Whether `spk` is an address of any wallet on this network. Each was handed out once
+    /// already, so no screen offers to copy one.
+    #[frb(sync)]
+    pub fn is_own_address(&self, spk: &bitcoin::ScriptBuf) -> bool {
+        self.inner.lock().unwrap().is_own_spk(spk)
+    }
+
     #[frb(sync)]
     pub fn get_address_info(&self, master_appkey: MasterAppkey, index: u32) -> Option<AddressInfo> {
         self.inner.lock().unwrap().address(master_appkey, index)
@@ -217,9 +231,8 @@ impl SuperWallet {
     ) -> Option<BuildTxState> {
         let coord = coord.blocking_read();
         let frost_key = coord.get_frost_key(master_appkey.key_id())?;
-        // The used-address guard only sees keys the wallet has indexed, and a key is indexed the
-        // first time something touches it. Paying another wallet of ours is the usual way to pay
-        // an address of ours, so index every wallet on this network before any is checked.
+        // The used-address guard only sees keys the wallet has indexed. The app indexes every
+        // key as it loads, so this finds nothing to do unless a key was added since.
         let same_network = coord
             .0
             .frost_keys()
@@ -228,11 +241,7 @@ impl SuperWallet {
             .map(|key| key.complete_key.master_appkey)
             .collect::<Vec<_>>();
         drop(coord);
-        let mut inner = self.inner.lock().unwrap();
-        for key in same_network {
-            inner.lazily_initialize_key(key);
-        }
-        drop(inner);
+        self.inner.lock().unwrap().initialize_keys(same_network);
         let state = BuildTxState {
             super_wallet: self.clone(),
             frost_key,
@@ -248,7 +257,10 @@ impl SuperWallet {
         Some(state)
     }
 
+    /// Refused when `tx` pays an address of ours that another transaction has paid since it was
+    /// built. Sending the same transaction again, or one that replaces it, is not refused.
     pub fn broadcast_tx(&self, master_appkey: MasterAppkey, tx: RTransaction) -> Result<()> {
+        self.inner.lock().unwrap().refuse_reuse_by(&tx)?;
         match self.chain_sync.broadcast(tx.clone()) {
             Ok(_) => {
                 event!(
@@ -303,13 +315,26 @@ impl SuperWallet {
     }
 
     /// Also requires each of `signers` to have a nonce for every input the wallet signs.
+    ///
+    /// Refused when the PSBT pays an address of ours that another transaction already paid; a
+    /// replacement of that transaction still passes. Every address of ours it pays is revealed,
+    /// so Receive cannot hand one out while the PSBT is signed.
     pub fn psbt_to_unsigned_tx(
         &self,
         psbt: &Psbt,
         master_appkey: MasterAppkey,
         signers: &mut SignerSelection,
     ) -> Result<UnsignedTx, PsbtValidationError> {
-        UnsignedTx::from_psbt(psbt, master_appkey, signers)
+        let unsigned_tx = UnsignedTx::from_psbt(psbt, master_appkey, signers)?;
+        let mut wallet = self.inner.lock().unwrap();
+        wallet.initialize_keys([master_appkey]);
+        wallet
+            .refuse_reuse_by(&psbt.unsigned_tx)
+            .map_err(|_| PsbtValidationError::PaysUsedAddress)?;
+        wallet
+            .reveal_paid_by(&psbt.unsigned_tx)
+            .map_err(|e| PsbtValidationError::Other(e.to_string()))?;
+        Ok(unsigned_tx)
     }
 }
 

@@ -642,8 +642,45 @@ impl Coordinator {
         self.0.cancel_sign_session(ssid)
     }
 
-    pub fn forget_finished_sign_session(&self, ssid: SignSessionId) -> Result<()> {
+    /// Forget a finished signing session. Its transaction is signed and can still reach the
+    /// network, for example from an exported PSBT, so `super_wallet` keeps it first: unbroadcast,
+    /// it changes no balance, but its change address and any address of ours it pays count as
+    /// used from then on. Nothing is forgotten if keeping it fails.
+    pub fn forget_finished_sign_session(
+        &self,
+        ssid: SignSessionId,
+        super_wallet: &SuperWallet,
+    ) -> Result<()> {
+        if let Some(tx) = self.finished_session_tx(ssid) {
+            super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .remember_unbroadcast_tx(tx)?;
+        }
         self.0.forget_finished_sign_session(ssid)
+    }
+
+    /// The transaction a finished session signed, witnessed where its signatures fit. A PSBT
+    /// whose other inputs are not ours keeps those bare; the txid is the same either way.
+    #[frb(ignore)]
+    fn finished_session_tx(&self, ssid: SignSessionId) -> Option<RTransaction> {
+        let coord = self.0.inner();
+        let session = coord.finished_signing_sessions().get(&ssid)?;
+        let WireSignTask::BitcoinTransaction(template) = &session.init.group_request.sign_task
+        else {
+            return None;
+        };
+        let master_appkey = coord
+            .get_frost_key(session.key_id)?
+            .complete_key
+            .master_appkey;
+        Some(
+            template
+                .as_seen_by(master_appkey)
+                .to_signed_rust_bitcoin_tx(&session.signatures)
+                .unwrap_or_else(|_| template.to_rust_bitcoin_tx()),
+        )
     }
 
     pub fn sub_signing_session_signals(&self, key_id: KeyId, sink: StreamSink<()>) {

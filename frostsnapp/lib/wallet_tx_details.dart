@@ -848,7 +848,21 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     );
     if (result ?? false) {
       if (ssid == null) return;
-      await coord.forgetFinishedSignSession(ssid: ssid!);
+      final walletCtx = WalletContext.of(context)!;
+      try {
+        await coord.forgetFinishedSignSession(
+          ssid: ssid!,
+          superWallet: walletCtx.wallet.superWallet,
+        );
+      } catch (e) {
+        if (context.mounted) {
+          showErrorSnackbar(
+            context,
+            'Could not cancel: ${displayExceptionMessage(e)}',
+          );
+        }
+        return;
+      }
       if (context.mounted) Navigator.pop(context);
     }
   }
@@ -928,7 +942,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         .then<bool>(
           (_) => ssid != null,
           onError: (e) {
-            broadcastError = e.toString();
+            broadcastError = displayExceptionMessage(e);
             return false;
           },
         );
@@ -942,7 +956,10 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         // Remove signing session on successful broadcast.
         final finishedSsid = widget.finishedSigningSessionId;
         if (finishedSsid != null)
-          await coord.forgetFinishedSignSession(ssid: finishedSsid);
+          await coord.forgetFinishedSignSession(
+            ssid: finishedSsid,
+            superWallet: walletCtx.wallet.superWallet,
+          );
         await Future.delayed(
           Durations.medium1,
           () => onTxStateData(
