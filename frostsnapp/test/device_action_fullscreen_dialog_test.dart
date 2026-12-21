@@ -111,6 +111,36 @@ void main() {
       expect(find.text('owned', skipOffstage: false), findsNothing);
     },
   );
+
+  testWidgets('disposing the controller before its dialog first builds closes '
+      'it', (tester) async {
+    late BuildContext home;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            home = context;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    final connected = StreamController<Set<DeviceId>>.broadcast(sync: true);
+    addTearDown(connected.close);
+    final controller = FullscreenActionDialogController<void>(
+      context: home,
+      devices: [_device],
+      title: 'unbuilt',
+      connectedDevices: connected.stream,
+    );
+    // Pushes the dialog at once; it builds on the next frame.
+    connected.add({_device});
+    controller.dispose();
+    await _settle(tester);
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('unbuilt', skipOffstage: false), findsNothing);
+  });
 }
 
 /// A screen that owns a device dialog for as long as it is up, the way Receive owns its

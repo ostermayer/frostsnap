@@ -306,6 +306,9 @@ class _FakeSuperWallet implements SuperWallet {
   /// Scripts another wallet of this app owns.
   final ours = <ScriptBuf>{};
 
+  /// How many transactions went to the network.
+  int broadcasts = 0;
+
   /// Why a PSBT may not leave the app, if it may not.
   Object? psbtRefusal;
   int psbtChecks = 0;
@@ -323,7 +326,7 @@ class _FakeSuperWallet implements SuperWallet {
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
   @override
-  Future<void> broadcastTx({required RTransaction tx}) async {}
+  Future<void> broadcastTx({required RTransaction tx}) async => broadcasts++;
 
   @override
   TxState txState({required MasterAppkey masterAppkey}) =>
@@ -532,9 +535,12 @@ void main() {
     await tester.pumpAndSettle(const Duration(seconds: 5));
   });
 
+  /// If the network later drops the transaction, its kept session is how it comes back,
+  /// signed, with its Broadcast button.
   testWidgets('a transaction signed and broadcast from the page that started '
-      'signing it forgets its session', (tester) async {
+      'signing it keeps its session', (tester) async {
     final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
+    final superWallet = _FakeSuperWallet();
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -542,7 +548,7 @@ void main() {
             settings: _FakeSettings(),
             child: WalletContext(
               wallet: Wallet(
-                superWallet: _FakeSuperWallet(),
+                superWallet: superWallet,
                 masterAppkey: masterAppkey,
               ),
               txStream: const Stream.empty(),
@@ -588,6 +594,7 @@ void main() {
     await tester.tap(find.text('Broadcast').hitTestable());
     await tester.pumpAndSettle();
 
-    expect(_coordinator.forgotten, [_session]);
+    expect(superWallet.broadcasts, 1);
+    expect(_coordinator.forgotten, isEmpty);
   });
 }

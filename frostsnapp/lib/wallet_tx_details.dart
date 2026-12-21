@@ -959,9 +959,9 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
           broadcastDone = true;
           signingState = null;
         });
-        // The session is done once its transaction is out, whether this page started it or
-        // reopened it.
-        final finishedSsid = ssid;
+        // Remove signing session on successful broadcast. One this page started is kept: if the
+        // network drops the transaction, it comes back to be broadcast again.
+        final finishedSsid = widget.finishedSigningSessionId;
         if (finishedSsid != null) {
           try {
             await coord.forgetFinishedSignSession(
