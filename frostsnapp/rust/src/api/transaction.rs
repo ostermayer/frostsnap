@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use bitcoin::Address;
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::coin_select::SelectCoinsError;
-use frostsnap_coordinator::bitcoin::send::SendRequest;
+use frostsnap_coordinator::bitcoin::send::{SendRequest, SendToUsedAddressError};
 use frostsnap_core::{AccessStructureId, MasterAppkey};
 
 use crate::api::bitcoin::BitcoinNetworkExt;
@@ -424,13 +424,27 @@ impl BuildTxState {
                 feerate,
                 Some(max_inputs as usize),
             )
-            .map_err(|e| match e.downcast_ref::<SelectCoinsError>() {
-                Some(SelectCoinsError::InputLimitExceeded { .. }) => {
+            .map_err(|e| {
+                if e.is::<SendToUsedAddressError>() {
+                    TryFinishTxError::UsedAddress
+                } else if let Some(SelectCoinsError::InputLimitExceeded { .. }) = e.downcast_ref() {
                     TryFinishTxError::NonceLimitExceeded
+                } else {
+                    TryFinishTxError::InsufficientBalance
                 }
-                _ => TryFinishTxError::InsufficientBalance,
             })?;
         Ok(SendPlan(plan))
+    }
+
+    /// Refuses an address of ours that has already been paid, in the words the recipient field
+    /// shows. Planning refuses it too; this is so the form never gets that far.
+    fn refuse_used_address(&self, address: &Address) -> Result<(), String> {
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .refuse_used_own_addresses([address.script_pubkey()])
+            .map_err(|e| e.to_string())
     }
 
     #[frb(sync)]
@@ -439,6 +453,7 @@ impl BuildTxState {
             .super_wallet
             .network
             .validate_destination_address(uri)?;
+        self.refuse_used_address(&info.address)?;
 
         let mut inner = self.inner.write().unwrap();
         let r = inner.get_or_create_recipient(recipient);
@@ -475,13 +490,15 @@ impl BuildTxState {
     }
 
     #[frb(sync)]
-    pub fn set_address(&self, recipient: u32, address: &Address) {
+    pub fn set_address(&self, recipient: u32, address: &Address) -> Result<(), String> {
+        self.refuse_used_address(address)?;
         let mut inner = self.inner.write().unwrap();
         let r = inner.get_or_create_recipient(recipient);
         if r.address.as_ref() != Some(address) {
             r.address = Some(address.clone());
             self._trigger_changed();
         }
+        Ok(())
     }
 
     #[frb(sync)]
@@ -622,6 +639,8 @@ pub enum TryFinishTxError {
     /// The balance covers the amount but no threshold of devices has the nonces to sign the
     /// inputs it takes.
     NonceLimitExceeded,
+    /// A recipient is an address of ours that has been paid since it was entered.
+    UsedAddress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

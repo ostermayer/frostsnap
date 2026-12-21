@@ -346,7 +346,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
                 ),
                 hintText: 'Recipient',
                 errorText: addrError,
-                errorMaxLines: 2,
+                errorMaxLines: 3,
               ),
             ),
             if (ownedRecipientLabel case final label?)
@@ -622,8 +622,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
     try {
       unsignedTx = widget.superWallet.commitSend(plan: currentPlan);
     } catch (e) {
-      // The one real failure: a planned input was spent while this page was open. The plan is
-      // dead; send the user back to re-confirm the amount, which builds a fresh one.
+      // The wallet changed while this page was open: a planned input was spent, or the
+      // recipient, an address of ours, was paid. The plan is dead; send the user back to
+      // re-confirm the amount, which builds a fresh one or says why it can't.
       showErrorSnackbar(context, 'Wallet changed while building: $e');
       setState(() => pageIndex = SendPageIndex.amount);
       return;
@@ -667,7 +668,15 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.nonceLimitExceeded =>
           'This amount needs more coins than your devices can sign at once. '
               'Lower it, or consolidate your coins from the More menu',
+        TryFinishTxError.usedAddress => null,
       };
+      if (why == null) {
+        // The recipient, an address of ours, was paid after it was entered. Submitting it again
+        // puts the reason on the recipient field.
+        addrController.submit(0);
+        setState(() => pageIndex = SendPageIndex.recipient);
+        return;
+      }
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;
     }

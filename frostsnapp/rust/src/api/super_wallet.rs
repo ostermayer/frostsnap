@@ -215,9 +215,24 @@ impl SuperWallet {
         coord: RustAutoOpaque<Coordinator>,
         master_appkey: MasterAppkey,
     ) -> Option<BuildTxState> {
-        let frost_key = coord
-            .blocking_read()
-            .get_frost_key(master_appkey.key_id())?;
+        let coord = coord.blocking_read();
+        let frost_key = coord.get_frost_key(master_appkey.key_id())?;
+        // The used-address guard only sees keys the wallet has indexed, and a key is indexed the
+        // first time something touches it. Paying another wallet of ours is the usual way to pay
+        // an address of ours, so index every wallet on this network before any is checked.
+        let same_network = coord
+            .0
+            .frost_keys()
+            .into_iter()
+            .filter(|key| key.purpose.bitcoin_network() == Some(self.network))
+            .map(|key| key.complete_key.master_appkey)
+            .collect::<Vec<_>>();
+        drop(coord);
+        let mut inner = self.inner.lock().unwrap();
+        for key in same_network {
+            inner.lazily_initialize_key(key);
+        }
+        drop(inner);
         let state = BuildTxState {
             super_wallet: self.clone(),
             frost_key,
