@@ -189,7 +189,7 @@ class ReceivePage extends StatefulWidget {
   final Wallet wallet;
   final Stream<TxState> txStream;
 
-  /// An address to show read-only, or null to share a new receive address.
+  /// An address to show read-only, or null to offer a new receive address.
   final AddressInfo? address;
 
   const ReceivePage({
@@ -221,6 +221,8 @@ class _ReceiverPageState extends State<ReceivePage> {
     if (v == ReceivePageFocus.verify && isChange) v = ReceivePageFocus.awaitTx;
     if (v == _focus || _address == null) return;
     if (v == ReceivePageFocus.verify) {
+      // The device shows the address, so it is handed out first.
+      if (_ensureShared() == null) return;
       _verifyStreamSub?.cancel();
       final targetDevices = widget.wallet
           .frostKey()!
@@ -302,24 +304,65 @@ class _ReceiverPageState extends State<ReceivePage> {
   /// The receive index this page revealed to hand out. Frostsnap gives each address to one
   /// payer, so only this one gets Copy and QR, and only until it is paid.
   int? _sharedIndex;
+
+  /// [_address] is the next receive address, held but not handed out: its text stays hidden,
+  /// and the first Copy, QR Code, Show address or Verify hands it out. An address nobody saw
+  /// is never used up.
+  bool _hidden = false;
   Object? _shareError;
+
+  /// Whether the address in an open QR dialog has been paid.
+  ValueNotifier<bool>? _qrPaid;
 
   bool get isShareable =>
       !isChange &&
       !isUsed &&
       _address != null &&
-      _address!.index == _sharedIndex;
+      (_hidden || _address!.index == _sharedIndex);
 
-  void _shareNewAddress() {
+  /// Hold the next receive address, hidden, without handing it out.
+  void _peekNewAddress() {
     try {
-      final address = wallet.shareNextAddress();
-      _address = address;
-      _sharedIndex = address.index;
+      _address = wallet.peekNextAddress();
+      _hidden = true;
       _shareError = null;
     } catch (e) {
       _shareError = e;
     }
   }
+
+  /// The address to share: the one this page holds, handed out now if it is still hidden.
+  /// Another screen may have handed out the held one meanwhile, so the wallet's answer is the
+  /// one shown and shared. Null when that failed; the user is told.
+  AddressInfo? _ensureShared() {
+    if (!_hidden) return _address;
+    try {
+      final shared = wallet.shareNextAddress();
+      setState(() {
+        _address = shared;
+        _sharedIndex = shared.index;
+        _hidden = false;
+        _shareError = null;
+      });
+      return shared;
+    } catch (e) {
+      setState(() => _shareError = e);
+      return null;
+    }
+  }
+
+  void _newAddress() {
+    setState(_peekNewAddress);
+    if (_shareError != null) return;
+    // Through the setter, so a verification still running for the old address stops.
+    focus = ReceivePageFocus.share;
+  }
+
+  String get _shareErrorText =>
+      "Couldn't get a new address. ${displayExceptionMessage(_shareError ?? '')}";
+
+  static const paidNote =
+      'This address received a payment. Frostsnap uses each address once.';
 
   static const tilePadding = EdgeInsets.symmetric(horizontal: 16);
   static const tileShape = RoundedRectangleBorder(
@@ -347,21 +390,30 @@ class _ReceiverPageState extends State<ReceivePage> {
     if (widget.address case final address?) {
       _address = address;
     } else {
-      _shareNewAddress();
+      _peekNewAddress();
     }
 
     txStreamSub = widget.txStream.listen((txState) {
       if (context.mounted) {
         AddressInfo? addr;
-        // `getAddressInfo` is receive-only, so it would swap in the wrong address.
-        final index = isChange ? null : _address?.index;
-        if (index != null) {
-          addr = wallet.getAddressInfo(index);
+        if (_hidden) {
+          // Nobody has seen it, so follow the wallet quietly if a payment or another screen
+          // used it up.
+          try {
+            addr = wallet.peekNextAddress();
+          } catch (_) {}
+        } else {
+          // `getAddressInfo` is receive-only, so it would swap in the wrong address.
+          final index = isChange ? null : _address?.index;
+          if (index != null) {
+            addr = wallet.getAddressInfo(index);
+          }
         }
         setState(() {
           allTxs = txState.txs;
           if (addr != null) _address = addr;
         });
+        _qrPaid?.value = isUsed;
       }
     });
   }
@@ -380,12 +432,13 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   void updateToIndex(int index, {ReceivePageFocus? next}) {
     final addr = wallet.getAddressInfo(index);
-    if (mounted) {
-      setState(() {
-        _address = addr;
-        if (next != null) _focus = next;
-      });
-    }
+    if (!mounted) return;
+    setState(() {
+      _address = addr;
+      _hidden = false;
+    });
+    // Through the setter, so a verification still running for the old address stops.
+    if (next != null) focus = next;
   }
 
   @override
@@ -431,8 +484,11 @@ class _ReceiverPageState extends State<ReceivePage> {
         _ => () => focus = ReceivePageFocus.share,
       },
     );
+    final addressString = _address?.address.toString() ?? '';
     final addressText = Text(
-      spacedHex(_address?.address.toString() ?? ''),
+      // Same shape as the address, none of its characters.
+      spacedHex(_hidden ? '\u2022' * addressString.length : addressString),
+      semanticsLabel: _hidden ? 'Address hidden' : null,
       style: theme.textTheme.labelLarge?.copyWith(
         fontFamily: monospaceTextStyle.fontFamily,
         color: theme.colorScheme.onSurfaceVariant,
@@ -445,8 +501,31 @@ class _ReceiverPageState extends State<ReceivePage> {
       children: [
         if (_address != null)
           Padding(
-            padding: tilePadding.copyWith(top: 20, bottom: 20),
+            padding: tilePadding.copyWith(top: 20, bottom: _hidden ? 8 : 20),
             child: addressText,
+          ),
+        if (_hidden)
+          Padding(
+            padding: tilePadding,
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                onPressed: _ensureShared,
+                label: Text('Show address'),
+                icon: Icon(Icons.visibility_rounded),
+              ),
+            ),
+          ),
+        // Said here as well as in the notice: a failure can leave an address on screen.
+        if (_shareError != null && _address != null)
+          Padding(
+            padding: tilePadding.copyWith(top: 8),
+            child: Text(
+              _shareErrorText,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
           ),
         if (isShareable)
           buildShareButtons(context)
@@ -481,9 +560,8 @@ class _ReceiverPageState extends State<ReceivePage> {
     );
   }
 
-  /// Only for the address this page revealed, while nothing has paid it.
+  /// Only for the address this page holds to hand out, while nothing has paid it.
   Widget buildShareButtons(BuildContext context) {
-    final address = _address!;
     return Padding(
       padding: EdgeInsets.symmetric(vertical: 12, horizontal: 20),
       child: Row(
@@ -491,22 +569,7 @@ class _ReceiverPageState extends State<ReceivePage> {
         children: [
           Expanded(
             child: FilledButton.tonalIcon(
-              onPressed: () async {
-                const beforeVerify = Duration(milliseconds: 300);
-                // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
-                const copyRevert = Duration(milliseconds: 800);
-                setState(() => _copyJustHit = true);
-                _copyRevertTimer?.cancel();
-                _copyRevertTimer = Timer(copyRevert, () {
-                  if (mounted) {
-                    setState(() => _copyJustHit = false);
-                  }
-                });
-                await copyToClipboardQuietly(address.address.toString());
-                await Future.delayed(beforeVerify);
-                if (!mounted) return;
-                focus = ReceivePageFocus.verify;
-              },
+              onPressed: _copyAddress,
               label: Text(_copyJustHit ? 'Copied' : 'Copy'),
               icon: Icon(
                 _copyJustHit ? Icons.check_rounded : Icons.copy_rounded,
@@ -518,7 +581,10 @@ class _ReceiverPageState extends State<ReceivePage> {
           ),
           Expanded(
             child: FilledButton.tonalIcon(
-              onPressed: () async => showAddressQr(context, address),
+              onPressed: () {
+                final address = _ensureShared();
+                if (address != null) showAddressQr(context, address);
+              },
               label: Text('QR Code'),
               icon: Icon(Icons.qr_code_2_rounded),
             ),
@@ -528,23 +594,39 @@ class _ReceiverPageState extends State<ReceivePage> {
     );
   }
 
+  Future<void> _copyAddress() async {
+    final address = _ensureShared();
+    if (address == null) return;
+    const beforeVerify = Duration(milliseconds: 300);
+    // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
+    const copyRevert = Duration(milliseconds: 800);
+    setState(() => _copyJustHit = true);
+    _copyRevertTimer?.cancel();
+    _copyRevertTimer = Timer(copyRevert, () {
+      if (mounted) {
+        setState(() => _copyJustHit = false);
+      }
+    });
+    await copyToClipboardQuietly(address.address.toString());
+    await Future.delayed(beforeVerify);
+    if (!mounted) return;
+    focus = ReceivePageFocus.verify;
+  }
+
   /// Takes the place of Copy and QR on an address this page may not hand out: why not, and the
   /// way to one it may.
   Widget buildReadOnlyNotice(BuildContext context) {
     final theme = Theme.of(context);
     final address = _address;
     final (String? status, String note) = switch (address) {
-      null => (
-        null,
-        "Couldn't get a new address. ${displayExceptionMessage(_shareError ?? '')}",
-      ),
+      null => (null, _shareErrorText),
       _ when isChange => (
         'Change address',
         'Frostsnap never shares change addresses.',
       ),
       _ when address.used && address.index == _sharedIndex => (
         'Used',
-        'This address received a payment. Frostsnap uses each address once.',
+        paidNote,
       ),
       _ => (
         address.used ? 'Used' : 'Unused',
@@ -573,7 +655,7 @@ class _ReceiverPageState extends State<ReceivePage> {
           ),
           if (!isChange)
             FilledButton.tonalIcon(
-              onPressed: () => setState(_shareNewAddress),
+              onPressed: _newAddress,
               label: Text('New address'),
               icon: Icon(Icons.add_rounded),
             ),
@@ -758,6 +840,8 @@ class _ReceiverPageState extends State<ReceivePage> {
       ),
     );
     final img = addressQrImage(address);
+    final paid = ValueNotifier(isUsed);
+    _qrPaid = paid;
     final isDone =
         await showDialog<bool>(
           context: context,
@@ -777,9 +861,20 @@ class _ReceiverPageState extends State<ReceivePage> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         spacing: 28,
                         children: [
-                          AspectRatio(
-                            aspectRatio: 1,
-                            child: PrettyQrView(qrImage: img),
+                          // A second payer must not scan an address that has been paid.
+                          ValueListenableBuilder(
+                            valueListenable: paid,
+                            builder: (context, isPaid, _) => isPaid
+                                ? Text(
+                                    paidNote,
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.bodyLarge,
+                                  )
+                                : AspectRatio(
+                                    aspectRatio: 1,
+                                    child: PrettyQrView(qrImage: img),
+                                  ),
                           ),
                           FilledButton(
                             onPressed: () => Navigator.pop(context, true),
@@ -795,7 +890,9 @@ class _ReceiverPageState extends State<ReceivePage> {
           },
         ) ??
         false;
-    if (isDone && mounted) focus = ReceivePageFocus.verify;
+    if (identical(_qrPaid, paid)) _qrPaid = null;
+    paid.dispose();
+    if (isDone && mounted && !isUsed) focus = ReceivePageFocus.verify;
   }
 
   void openAddressPicker(BuildContext context, AddressInfo address) {

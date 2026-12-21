@@ -49,6 +49,11 @@ class Wallet {
     return superWallet.shareNextAddress(masterAppkey: masterAppkey);
   }
 
+  /// The address [shareNextAddress] would return now, without handing it out.
+  AddressInfo peekNextAddress() {
+    return superWallet.peekNextAddress(masterAppkey: masterAppkey);
+  }
+
   AddressInfo? getAddressInfo(int index) {
     return superWallet.getAddressInfo(masterAppkey: masterAppkey, index: index);
   }
