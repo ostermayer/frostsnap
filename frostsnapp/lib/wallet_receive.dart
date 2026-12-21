@@ -314,8 +314,19 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool _hidden = false;
   Object? _shareError;
 
-  /// Whether the address in an open QR dialog has been paid.
-  ValueNotifier<bool>? _qrPaid;
+  /// Why the address in an open QR dialog must not be scanned, or null while it may be.
+  ValueNotifier<String?>? _qrRefusal;
+
+  /// Why [_address] must not be handed out, or null while it may be.
+  String? get _takenNote => isUsed ? paidNote : (isTaken ? takenNote : null);
+
+  /// Whether any receive address has been handed out, so the address list has something to
+  /// show.
+  bool _anyRevealed = false;
+
+  void _readAnyRevealed() {
+    _anyRevealed = wallet.getAddressInfo(0)?.revealed ?? false;
+  }
 
   /// Whether [_address] is the one this page holds to hand out, rather than an old one.
   bool get _isOwn => _hidden || _address?.index == _sharedIndex;
@@ -356,6 +367,7 @@ class _ReceiverPageState extends State<ReceivePage> {
         _sharedIndex = shared.index;
         _hidden = false;
         _shareError = null;
+        _anyRevealed = true;
       });
       return shared;
     } catch (e) {
@@ -407,6 +419,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     } else {
       _peekNewAddress();
     }
+    _readAnyRevealed();
 
     txStreamSub = widget.txStream.listen((txState) {
       if (context.mounted) {
@@ -424,14 +437,16 @@ class _ReceiverPageState extends State<ReceivePage> {
             addr = wallet.getAddressInfo(index);
           }
         }
-        final wasUsed = isUsed;
+        final wasTaken = isTaken;
         setState(() {
           allTxs = txState.txs;
           if (addr != null) _address = addr;
+          _readAnyRevealed();
         });
-        _qrPaid?.value = isUsed;
-        // The device would show the sender an address that has just been paid.
-        if (!wasUsed && isUsed && _focus == ReceivePageFocus.verify) {
+        _qrRefusal?.value = _takenNote;
+        // The device would show the sender an address that has just been paid, or that a
+        // transaction being signed pays.
+        if (!wasTaken && isTaken && _focus == ReceivePageFocus.verify) {
           focus = ReceivePageFocus.share;
         }
       }
@@ -487,7 +502,7 @@ class _ReceiverPageState extends State<ReceivePage> {
       contentPadding: tilePadding.copyWith(right: 8),
       title: Text(isShareable ? 'Share Address' : 'Address'),
       trailing: TextButton.icon(
-        onPressed: _address == null || isChange
+        onPressed: _address == null || isChange || !_anyRevealed
             ? null
             : () => openAddressPicker(context, _address!),
         label: Text(
@@ -866,8 +881,8 @@ class _ReceiverPageState extends State<ReceivePage> {
       ),
     );
     final img = addressQrImage(address);
-    final paid = ValueNotifier(isUsed);
-    _qrPaid = paid;
+    final refusal = ValueNotifier(_takenNote);
+    _qrRefusal = refusal;
     final isDone =
         await showDialog<bool>(
           context: context,
@@ -887,12 +902,13 @@ class _ReceiverPageState extends State<ReceivePage> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         spacing: 28,
                         children: [
-                          // A second payer must not scan an address that has been paid.
+                          // A second payer must not scan an address that has been paid, or
+                          // that a transaction being signed pays.
                           ValueListenableBuilder(
-                            valueListenable: paid,
-                            builder: (context, isPaid, _) => isPaid
+                            valueListenable: refusal,
+                            builder: (context, note, _) => note != null
                                 ? Text(
-                                    paidNote,
+                                    note,
                                     style: Theme.of(
                                       context,
                                     ).textTheme.bodyLarge,
@@ -916,11 +932,11 @@ class _ReceiverPageState extends State<ReceivePage> {
           },
         ) ??
         false;
-    if (identical(_qrPaid, paid)) _qrPaid = null;
-    paid.dispose();
+    if (identical(_qrRefusal, refusal)) _qrRefusal = null;
+    refusal.dispose();
     if (!isDone || !mounted || _hidden || _address?.index != address.index)
       return;
-    if (!isUsed) focus = ReceivePageFocus.verify;
+    if (!isTaken) focus = ReceivePageFocus.verify;
   }
 
   void openAddressPicker(BuildContext context, AddressInfo address) {

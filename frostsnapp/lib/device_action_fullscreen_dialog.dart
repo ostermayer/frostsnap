@@ -180,11 +180,19 @@ class FullscreenActionDialogController<T> extends ChangeNotifier {
     if (future != null) await future;
   }
 
+  /// An owner that lets go of the controller is done with its dialog: one still up closes,
+  /// and the owner, which may be gone, is not called back. An owner often lets go from its own
+  /// dispose, while the widget tree is locked, so the dialog hears of it once the tree is free.
   @override
   void dispose() {
+    onDismissed = null;
+    _enabled = false;
     _isDisposed = true;
     _deviceListSubscription?.cancel();
-    super.dispose();
+    scheduleMicrotask(() {
+      if (hasListeners) notifyListeners();
+      super.dispose();
+    });
   }
 }
 

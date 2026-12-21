@@ -267,6 +267,21 @@ Future<void> pumpPastCopy(WidgetTester tester) async {
 
 const paidNote =
     'This address received a payment. Frostsnap uses each address once.';
+const takenNote =
+    'Another transaction pays this address. Frostsnap uses each address once.';
+
+/// Whether the button that opens the address list, which names the address shown, is
+/// enabled. Each of the page's cards has one.
+bool addressPickerEnabled(WidgetTester tester, int index) {
+  final buttons = tester.widgetList<TextButton>(
+    find.ancestor(
+      of: find.text('Address #$index'),
+      matching: find.byWidgetPredicate((widget) => widget is TextButton),
+    ),
+  );
+  expect(buttons, isNotEmpty);
+  return buttons.any((button) => button.onPressed != null);
+}
 
 void main() {
   late _FakeCoordinator fakeCoord;
@@ -655,5 +670,58 @@ void main() {
     expect(harness.superWallet.shareCalls, 1, reason: '#1 is still hidden');
     expect(shownAddress(1), findsNothing);
     expect(fakeCoord.verified, isEmpty);
+  });
+
+  testWidgets('a new wallet has no address list to open', (tester) async {
+    final harness = Harness();
+    addTearDown(harness.txStates.close);
+    await tester.pumpWidget(harness.build());
+    await tester.pumpAndSettle();
+    expect(addressPickerEnabled(tester, 0), isFalse);
+
+    await tester.tap(showAddress);
+    await tester.pumpAndSettle();
+    expect(addressPickerEnabled(tester, 0), isTrue);
+  });
+
+  testWidgets('an open QR code gives way to the notice once a signing session '
+      'pays the address, and Done does not go on to verify it', (tester) async {
+    useTallScreen(tester);
+    final harness = Harness();
+    addTearDown(harness.txStates.close);
+    await tester.pumpWidget(harness.build());
+    await tester.pumpAndSettle();
+    await tester.tap(qr);
+    await tester.pumpAndSettle();
+    expect(find.byType(PrettyQrView), findsOneWidget);
+
+    harness.superWallet.inFlight.add(0);
+    await harness.sync(tester);
+
+    expect(find.byType(PrettyQrView), findsNothing);
+    expect(find.text(takenNote), findsWidgets);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(fakeCoord.verified, isEmpty);
+  });
+
+  testWidgets('a signing session paying the address the device verifies '
+      'cancels it', (tester) async {
+    final harness = Harness();
+    addTearDown(harness.txStates.close);
+    await tester.pumpWidget(harness.build());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Verify Address'));
+    await pumpVerify(tester);
+    expect(fakeCoord.verified, [0]);
+
+    harness.superWallet.inFlight.add(0);
+    harness.txStates.add(
+      TxState(txs: const [], balance: 0, untrustedPendingBalance: 0),
+    );
+    await pumpVerify(tester);
+
+    expect(fakeCoord.cancels, 1);
+    expect(verifyHint, findsNothing);
   });
 }

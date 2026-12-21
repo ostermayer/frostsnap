@@ -9,7 +9,9 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/broadcast.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -21,6 +23,7 @@ import 'package:frostsnap/wallet_tx_details.dart';
 
 final _keyId = KeyId(field0: U8Array32(Uint8List(32)));
 final _session = SignSessionId(field0: U8Array32(Uint8List(32)));
+final _device = DeviceId(field0: U8Array33(Uint8List(33)));
 
 class _FakeApi implements RustLibApi {
   /// How many times a PSBT export began: the export dialog names the transaction first.
@@ -157,6 +160,11 @@ class _FakeUnsignedTx implements UnsignedTx {
   bool canBroadcast() => true;
 
   @override
+  Future<RTransaction> withSignatures({
+    required List<EncodedSignature> signatures,
+  }) async => _FakeRTransaction();
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -173,7 +181,82 @@ class _FakeFinishedSigning implements FinishedSigning {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FakeRTransaction implements RTransaction {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeSigningBroadcast implements BehaviorBroadcastSigningState {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeSigningBcast extends SigningStateBcast {
+  _FakeSigningBcast(this.states) : super(field0: _FakeSigningBroadcast());
+
+  final Stream<SigningState> states;
+
+  @override
+  Stream<SigningState> watch() => states;
+}
+
+/// A signing session this page starts; its states are what the test sends.
+class _FakeHandle implements SigningSessionHandle {
+  final states = StreamController<SigningState>.broadcast();
+
+  @override
+  SigningStateBcast subState() => _FakeSigningBcast(states.stream);
+
+  @override
+  SignSessionId sessionId() => _session;
+
+  @override
+  void cancel() {}
+
+  @override
+  void dispose() {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeCoordinator implements Coordinator {
+  final handle = _FakeHandle();
+  final forgotten = <SignSessionId>[];
+
+  @override
+  Future<SigningSessionHandle> startSigningTx({
+    required AccessStructureRef accessStructureRef,
+    required UnsignedTx unsignedTx,
+    required List<DeviceId> devices,
+    required SuperWallet superWallet,
+  }) async => handle;
+
+  @override
+  Future<void> forgetFinishedSignSession({
+    required SignSessionId ssid,
+    required SuperWallet superWallet,
+  }) async => forgotten.add(ssid);
+
+  @override
+  AccessStructure? getAccessStructure({required AccessStructureRef asRef}) =>
+      null;
+
+  @override
+  String? getDeviceName({required DeviceId id}) => 'Frosty';
+
+  @override
+  DeviceListState deviceListState() =>
+      const DeviceListState(devices: [], unlisted: [], stateId: 0);
+
+  @override
+  Stream<DeviceListUpdate> subDeviceEvents() => Stream.value(
+    const DeviceListUpdate(
+      changes: [],
+      state: DeviceListState(devices: [], unlisted: [], stateId: 0),
+    ),
+  );
+
   @override
   FinishedSigning? finishedSigningForSession({
     required SignSessionId sessionId,
@@ -240,6 +323,13 @@ class _FakeSuperWallet implements SuperWallet {
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
   @override
+  Future<void> broadcastTx({required RTransaction tx}) async {}
+
+  @override
+  TxState txState({required MasterAppkey masterAppkey}) =>
+      TxState(txs: const [], balance: 0, untrustedPendingBalance: 0);
+
+  @override
   bool isOwnAddress({required ScriptBuf spk}) => ours.contains(spk);
 
   @override
@@ -247,11 +337,12 @@ class _FakeSuperWallet implements SuperWallet {
 }
 
 final _api = _FakeApi();
+final _coordinator = _FakeCoordinator();
 
 void main() {
   setUpAll(() {
     RustLib.initMock(api: _api);
-    coord = _FakeCoordinator();
+    coord = _coordinator;
   });
 
   testWidgets(
@@ -439,5 +530,64 @@ void main() {
     expect(find.text('Cannot export: $refusal'), findsOneWidget);
     // The snackbar times out on its own.
     await tester.pumpAndSettle(const Duration(seconds: 5));
+  });
+
+  testWidgets('a transaction signed and broadcast from the page that started '
+      'signing it forgets its session', (tester) async {
+    final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsContext(
+            settings: _FakeSettings(),
+            child: WalletContext(
+              wallet: Wallet(
+                superWallet: _FakeSuperWallet(),
+                masterAppkey: masterAppkey,
+              ),
+              txStream: const Stream.empty(),
+              backupStream: const Stream.empty(),
+              signingSessionSignals: const Stream.empty(),
+              child: TxDetailsPage(
+                txStates: const Stream.empty(),
+                txDetails: TxDetailsModel(
+                  tx: _FakeTx(confirmations: 0),
+                  now: DateTime.now(),
+                ),
+                psbtMan: _FakePsbtManager(),
+                signingParams: StartSigning(
+                  accessStructureRef: AccessStructureRef(
+                    keyId: _keyId,
+                    accessStructureId: AccessStructureId(
+                      field0: U8Array32(Uint8List(32)),
+                    ),
+                  ),
+                  devices: [_device],
+                  unsignedTx: _FakeUnsignedTx(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    _coordinator.handle.states.add(
+      SigningState(
+        sessionId: _session,
+        gotShares: [_device],
+        neededFrom: [_device],
+        finishedSignatures: [
+          EncodedSignature(field0: U8Array64(Uint8List(64))),
+        ],
+        connectedButNeedRequest: const [],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Broadcast').hitTestable());
+    await tester.pumpAndSettle();
+
+    expect(_coordinator.forgotten, [_session]);
   });
 }

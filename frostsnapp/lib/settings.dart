@@ -22,6 +22,7 @@ import 'package:frostsnap/todo.dart';
 import 'package:frostsnap/udev_setup.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/stream_ext.dart';
 import 'package:frostsnap/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -956,10 +957,21 @@ class DeleteWalletPage extends StatelessWidget {
                           ),
                           onComplete: () async {
                             final superCtx = SuperWalletContext.of(context);
-                            await coord.deleteKey(
-                              keyId: keyId,
-                              superWallet: walletCtx.superWallet,
-                            );
+                            try {
+                              await coord.deleteKey(
+                                keyId: keyId,
+                                superWallet: walletCtx.superWallet,
+                              );
+                            } catch (e) {
+                              if (context.mounted) {
+                                showErrorSnackbar(
+                                  context,
+                                  'Could not delete the wallet: '
+                                  '${displayExceptionMessage(e)}',
+                                );
+                              }
+                              return;
+                            }
                             superCtx?.evictWallet(keyId);
                             Navigator.popUntil(context, (r) => r.isFirst);
                             if (context.mounted) {

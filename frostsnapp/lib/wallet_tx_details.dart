@@ -959,13 +959,25 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
           broadcastDone = true;
           signingState = null;
         });
-        // Remove signing session on successful broadcast.
-        final finishedSsid = widget.finishedSigningSessionId;
-        if (finishedSsid != null)
-          await coord.forgetFinishedSignSession(
-            ssid: finishedSsid,
-            superWallet: walletCtx.wallet.superWallet,
-          );
+        // The session is done once its transaction is out, whether this page started it or
+        // reopened it.
+        final finishedSsid = ssid;
+        if (finishedSsid != null) {
+          try {
+            await coord.forgetFinishedSignSession(
+              ssid: finishedSsid,
+              superWallet: walletCtx.wallet.superWallet,
+            );
+          } catch (e) {
+            if (context.mounted) {
+              showErrorSnackbar(
+                context,
+                'Sent, but could not clear the signing session: '
+                '${displayExceptionMessage(e)}',
+              );
+            }
+          }
+        }
         await Future.delayed(
           Durations.medium1,
           () => onTxStateData(
