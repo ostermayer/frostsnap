@@ -2,24 +2,16 @@ use crate::{Completion, Sink, UiProtocol};
 
 use frostsnap_comms::{CoordinatorSendBody, CoordinatorSendMessage, Destination};
 use frostsnap_core::{
-    coordinator::{
-        generations::*, CoordinatorToUserMessage, FrostCoordinator, NonceReplenishRequest,
-    },
-    device_nonces::GENERATION_SLOTS,
-    message::{
-        signing::{CoordinatorSigning, GenerationNonces, OpenNonceStreams},
-        CoordinatorToDeviceMessage,
-    },
+    coordinator::{CoordinatorToUserMessage, NonceReplenishRequest},
+    message::signing::OpenNonceStreams,
     DeviceId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 pub struct NonceReplenishProtocol {
     state: NonceReplenishState,
-    pending_messages: BTreeMap<DeviceId, VecDeque<OpenNonceStreams>>,
-    planned: BTreeMap<DeviceId, usize>,
-    syncs: BTreeMap<DeviceId, SyncHandle>,
-    awaiting_response: BTreeSet<DeviceId>,
+    pending_messages: HashMap<DeviceId, VecDeque<OpenNonceStreams>>,
+    awaiting_response: HashSet<DeviceId>,
     completed_streams: u32,
     sink: Box<dyn Sink<NonceReplenishState>>,
 }
@@ -30,7 +22,7 @@ impl NonceReplenishProtocol {
         nonce_request: NonceReplenishRequest,
         sink: impl Sink<NonceReplenishState> + 'static,
     ) -> Self {
-        let mut pending_messages = BTreeMap::new();
+        let mut pending_messages = HashMap::new();
         let mut total_streams = 0;
 
         // Process NonceReplenishRequest into split OpenNonceStream messages
@@ -49,97 +41,10 @@ impl NonceReplenishProtocol {
                 abort: false,
             },
             pending_messages,
-            planned: BTreeMap::new(),
-            syncs: BTreeMap::new(),
-            awaiting_response: BTreeSet::new(),
+            awaiting_response: HashSet::new(),
             completed_streams: 0,
             sink: Box::new(sink),
         }
-    }
-
-    /// Prepare v1 opens and one complete snapshot per generation signer.
-    pub fn for_signers(
-        core: &mut FrostCoordinator,
-        devices: BTreeSet<DeviceId>,
-        desired_streams: usize,
-        inputs: usize,
-        rng: &mut impl rand_core::RngCore,
-        sink: impl Sink<NonceReplenishState> + 'static,
-    ) -> Result<Self, GenerationError> {
-        if inputs != 0 {
-            core.check_signing_input_limit(&devices, inputs)?;
-        }
-        let legacy = core.maybe_request_nonce_replenishment(&devices, desired_streams, rng);
-        let mut protocol = Self::new(devices.clone(), legacy, sink);
-        for id in devices {
-            if core.signer_protocol(id) == SignerProtocol::OpenFrostGenerations {
-                protocol.planned.insert(id, inputs);
-                protocol.state.total_streams += GENERATION_SLOTS as u32;
-            }
-        }
-        Ok(protocol)
-    }
-
-    /// Use the ticket from this exchange. A refusal belongs to a signing session.
-    pub fn recv_generation(
-        &mut self,
-        core: &mut FrostCoordinator,
-        from: DeviceId,
-        reply: GenerationNonces,
-    ) -> Result<GenerationEffect, GenerationError> {
-        if !self.awaiting_response.contains(&from) {
-            return Err(GenerationError::InvalidReply);
-        }
-        let ticket = self.syncs.get(&from).ok_or(GenerationError::InvalidReply)?;
-        let effect = core.recv_nonce_sync(from, &ticket.ticket(), reply)?;
-        self.finish_sync(from, effect);
-        Ok(effect)
-    }
-
-    fn finish_sync(&mut self, from: DeviceId, effect: GenerationEffect) {
-        self.syncs.remove(&from);
-        if matches!(
-            effect,
-            GenerationEffect::Ignored | GenerationEffect::AppliedNeedsSync
-        ) {
-            self.awaiting_response.remove(&from);
-            self.cancel();
-        } else {
-            self.complete_streams(from, GENERATION_SLOTS as u32);
-        }
-    }
-
-    fn complete_streams(&mut self, id: DeviceId, count: u32) {
-        if self.awaiting_response.remove(&id) {
-            self.completed_streams += count;
-            self.state.completed_streams = self.completed_streams;
-            self.emit_state();
-        }
-    }
-
-    /// Dispatch generation requests here, with the coordinator locked until
-    /// handoff. Plain UiProtocol::poll only drains the legacy queue.
-    pub fn poll_with_coordinator(
-        &mut self,
-        core: &mut FrostCoordinator,
-    ) -> Result<Vec<CoordinatorSendMessage>, GenerationError> {
-        if self.state.abort {
-            return Ok(self.poll());
-        }
-        for (&id, &inputs) in &self.planned {
-            core.check_nonce_sync(id, inputs)?;
-        }
-        let mut messages = Vec::new();
-        for (id, inputs) in core::mem::take(&mut self.planned) {
-            let handle = core.dispatch_nonce_sync(id, inputs)?;
-            let request = CoordinatorSigning::SyncNonceStreams(handle.ticket().request());
-            let body = CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Signing(request));
-            messages.push(CoordinatorSendMessage::to(id, body));
-            self.syncs.insert(id, handle);
-            self.awaiting_response.insert(id);
-        }
-        messages.extend(self.poll());
-        Ok(messages)
     }
 
     pub fn emit_state(&self) {
@@ -147,19 +52,8 @@ impl NonceReplenishProtocol {
     }
 }
 
-impl Drop for NonceReplenishProtocol {
-    fn drop(&mut self) {
-        for handle in self.syncs.values() {
-            handle.cancel();
-        }
-    }
-}
-
 impl UiProtocol for NonceReplenishProtocol {
     fn cancel(&mut self) {
-        for handle in self.syncs.values() {
-            handle.cancel();
-        }
         self.state.abort = true;
         self.emit_state();
     }
@@ -178,24 +72,19 @@ impl UiProtocol for NonceReplenishProtocol {
 
     fn disconnected(&mut self, id: DeviceId) {
         if self.state.devices.contains(&id) {
-            self.cancel();
+            self.state.abort = true;
+            self.emit_state();
         }
     }
 
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
-        if let CoordinatorToUserMessage::NonceSyncFinished { ticket, effect } = message {
-            let id = ticket.device_id();
-            if self.syncs.get(&id).map(SyncHandle::ticket) != Some(ticket) {
-                return false;
-            }
-            self.finish_sync(id, effect);
-            return true;
-        }
         if let CoordinatorToUserMessage::ReplenishedNonces { device_id } = message {
-            if self.syncs.contains_key(&device_id) {
-                return false;
+            if self.awaiting_response.remove(&device_id) {
+                self.completed_streams += 1;
+                self.state.completed_streams = self.completed_streams;
+
+                self.emit_state();
             }
-            self.complete_streams(device_id, 1);
             true
         } else {
             false
@@ -203,7 +92,8 @@ impl UiProtocol for NonceReplenishProtocol {
     }
 
     fn poll(&mut self) -> Vec<CoordinatorSendMessage> {
-        let mut messages = Vec::new();
+        let mut messages = vec![];
+
         for (device_id, queue) in &mut self.pending_messages {
             if !self.awaiting_response.contains(device_id) {
                 if let Some(open_nonce_stream) = queue.pop_front() {

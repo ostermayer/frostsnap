@@ -5,12 +5,18 @@ use frostsnap_coordinator::firmware_upgrade::{
     FirmwareUpgradeConfirmState, FirmwareUpgradeProtocol,
 };
 use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
-    SignerAnnouncement, SignerProtocolVersion, SIGNER_PROTOCOL_V1,
+    SignerAnnouncement, SignerProtocolVersion, SIGNER_PROTOCOL_OPENFROST_GENERATIONS,
+    SIGNER_PROTOCOL_V1,
 };
 use frostsnap_coordinator::frostsnap_comms::{
     genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage,
     CoordinatorUpgradeMessage, DeviceName, DeviceSendBody, GenuineChallenge, Sha256Digest,
 };
+use frostsnap_coordinator::frostsnap_core::message::{
+    signing::{DeviceSigning, GenerationNonces},
+    DeviceToCoordinatorMessage,
+};
+use frostsnap_coordinator::frostsnap_core::nonce_stream::GenerationId;
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
 use frostsnap_coordinator::signer_identity::SignerIdentity;
@@ -1036,4 +1042,110 @@ fn a_signer_name_that_cant_be_shown_is_refused() {
         DeviceSendBody::SetName { name: spaced },
     );
     assert!(name_change(&poll(&mut manager), device));
+}
+
+fn generation_hello() -> DeviceSendBody {
+    DeviceSendBody::Core(DeviceToCoordinatorMessage::Signing(
+        DeviceSigning::GenerationNonces(GenerationNonces {
+            generation: GenerationId([7; 16]),
+            segments: vec![],
+            refused: None,
+        }),
+    ))
+}
+
+/// The USB coordinator speaks v1 only, even though `frostsnap_comms` defines the OpenFROST
+/// generations (v2) protocol number and message types. A v2 signer is left unacked and out.
+#[test]
+fn openfrost_generations_signer_is_refused_cleanly() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    let impatient = FakeDevice {
+        id,
+        says_first: vec![
+            DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+            DeviceSendBody::NeedName,
+            DeviceSendBody::SetName { name: bob() },
+            generation_hello(),
+        ],
+        says_after_ack: vec![DeviceSendBody::NeedName],
+    };
+    ports.plug(signer_port("signer"), vec![impatient]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(acks(&ports, "signer"), 0);
+    assert_eq!(manager.identity_for_device(id), None);
+    assert!(!manager.registered_devices().contains(&id));
+}
+
+#[test]
+fn openfrost_generations_reannouncement_drops_v1_registration() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    assert!(registered(
+        &name_it(&ports, &mut manager, "signer", id, "Bob"),
+        id
+    ));
+    assert_eq!(acks(&ports, "signer"), 1);
+
+    let eve = DeviceName::try_from("Eve").unwrap();
+    ports.say(
+        "signer",
+        id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+    );
+    ports.say("signer", id, DeviceSendBody::SetName { name: eve });
+    ports.say("signer", id, generation_hello());
+    let changes = poll(&mut manager);
+    assert!(disconnected(&changes, id), "{changes:?}");
+    assert!(connected(&changes, id).is_none(), "{changes:?}");
+    assert!(!name_change(&changes, id), "{changes:?}");
+    assert_eq!(app_messages_from(&changes, id), 0, "{changes:?}");
+    assert_eq!(acks(&ports, "signer"), 1);
+    assert_eq!(manager.identity_for_device(id), None);
+    assert!(!manager.registered_devices().contains(&id));
+}
+
+#[test]
+fn openfrost_generations_signer_chained_behind_frostsnap_blocks_upgrade() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, v2_valid, v2_invalid) = (new_id(), new_id(), new_id());
+    let unreadable = SignerAnnouncement {
+        maker: "".into(),
+        ..acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)
+    };
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(v2_valid, acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+            signer(v2_invalid, unreadable),
+        ],
+    );
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+    assert_eq!(manager.identity_for_device(v2_valid), None);
+    assert_eq!(manager.identity_for_device(v2_invalid), None);
+    assert_eq!(
+        manager.usb_sender().chained_signers(),
+        ["Acme S1", "an unsupported signer"]
+    );
+
+    let (_protocol, states) = upgrade(&manager, &[device], &[device], firmware_bin);
+    assert_eq!(states.last().abort.as_deref(), Some(CHAINED));
+    match manager.run_firmware_upgrade() {
+        Ok(_) => panic!("an upgrade must not stream firmware past a chained v2 signer"),
+        Err(e) => assert_eq!(e.to_string(), CHAINED),
+    }
+    assert_eq!(ports.firmware_bytes("chain"), None);
 }

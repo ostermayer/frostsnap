@@ -163,7 +163,7 @@ impl DeviceList {
                 }
             }
             DeviceChange::AppMessage(_) => { /* not relevant */ }
-            DeviceChange::ProtocolRejected { .. } | DeviceChange::GenuineCheck { .. } => {}
+            DeviceChange::GenuineCheck { .. } => {}
         }
     }
 

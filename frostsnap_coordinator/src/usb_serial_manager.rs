@@ -10,8 +10,7 @@ use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
 use frostsnap_comms::signer_protocol::{
-    validate_signer_name, AnnouncementError, SignerAnnouncement, SignerProtocolVersion,
-    SIGNER_PROTOCOL_V1,
+    validate_signer_name, AnnouncementError, SignerAnnouncement, SIGNER_PROTOCOL_V1,
 };
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
@@ -20,7 +19,6 @@ use frostsnap_comms::{
     FIRMWARE_NEXT_CHUNK_READY_SIGNAL, FIRMWARE_UPGRADE_CHUNK_LEN,
 };
 use frostsnap_comms::{CoordinatorSendMessage, MAGIC_BYTES_PERIOD};
-use frostsnap_core::coordinator::FrostCoordinator;
 use frostsnap_core::message::DeviceToCoordinatorMessage;
 use frostsnap_core::{DeviceId, Gist};
 use std::collections::BTreeMap;
@@ -35,7 +33,6 @@ use tracing::{event, span, Level};
 /// Manages the communication between coordinator and USB serial device ports given Some `S` serial
 /// system API.
 pub struct UsbSerialManager {
-    signer_protocols: &'static [SignerProtocolVersion],
     serial_impl: Box<dyn Serial>,
     /// Ports that pass [`is_signer_port`]
     connected: HashSet<String>,
@@ -97,14 +94,12 @@ fn has_frostsnap_usb_id(desc: &PortDesc) -> bool {
 /// Why a signer's announcement is left unacked, if it is: it breaks the field rules, or it names a
 /// protocol version this app doesn't speak. An unsupported signer must never reach Ready or be sent
 /// requests it might misread.
-fn announcement_rejection(
-    announcement: &SignerAnnouncement,
-    supported: &[SignerProtocolVersion],
-) -> Option<String> {
-    if !supported.contains(&announcement.protocol) {
-        return Some(AnnouncementError::UnsupportedProtocol(announcement.protocol).to_string());
+fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
+    if let Err(e) = announcement.validate() {
+        return Some(e.to_string());
     }
-    announcement.validate().err().map(|e| e.to_string())
+    (announcement.protocol != SIGNER_PROTOCOL_V1)
+        .then(|| AnnouncementError::UnsupportedProtocol(announcement.protocol).to_string())
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -129,7 +124,6 @@ impl UsbSerialManager {
         let (sender, receiver) = std::sync::mpsc::channel();
         Self {
             serial_impl,
-            signer_protocols: &[SIGNER_PROTOCOL_V1],
             connected: Default::default(),
             pending: Default::default(),
             awaiting_magic: Default::default(),
@@ -148,12 +142,6 @@ impl UsbSerialManager {
             ports_with_signers: Default::default(),
             frostsnap_id_ports: Default::default(),
         }
-    }
-
-    /// Only acknowledge versions the caller can serve. Defaults to v1.
-    pub fn with_signer_protocols(mut self, versions: &'static [SignerProtocolVersion]) -> Self {
-        self.signer_protocols = versions;
-        self
     }
 
     pub fn with_firmware_bin(mut self, firmware_bin: ValidatedFirmwareBin) -> Self {
@@ -206,46 +194,7 @@ impl UsbSerialManager {
             .collect::<HashSet<_>>()
     }
 
-    /// Register protocol changes before the application processes device events.
-    pub fn poll_with_coordinator(
-        &mut self,
-        core: &mut frostsnap_core::coordinator::FrostCoordinator,
-    ) -> anyhow::Result<Vec<DeviceChange>> {
-        Ok(self.poll_inner(Some(core)))
-    }
-
-    // An open can already be queued when a device reannounces. On a mixed
-    // chain even broadcasts must carry only the intended protocol's ids.
-    fn filter_nonce_destinations(&self, message: &mut CoordinatorSendMessage) {
-        use frostsnap_core::message::{signing::CoordinatorSigning, CoordinatorToDeviceMessage};
-        let CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Signing(request)) =
-            &message.message_body
-        else {
-            return;
-        };
-        let generations = match request {
-            CoordinatorSigning::SyncNonceStreams(_) => true,
-            CoordinatorSigning::OpenNonceStreams(_) => false,
-            CoordinatorSigning::RequestSign(_) => return,
-        };
-        let mut allowed = BTreeSet::new();
-        for (id, port) in &self.device_ports {
-            if port.identity.features().nonce_generations == generations {
-                allowed.insert(*id);
-            }
-        }
-        match &mut message.target_destinations {
-            Destination::Particular(ids) => ids.retain(|id| allowed.contains(id)),
-            // Explicit ids let unqueue_for revoke even a single-version broadcast.
-            dest @ Destination::All => *dest = Destination::Particular(allowed),
-        }
-    }
-
     pub fn poll_ports(&mut self) -> Vec<DeviceChange> {
-        self.poll_inner(None)
-    }
-
-    fn poll_inner(&mut self, mut core: Option<&mut FrostCoordinator>) -> Vec<DeviceChange> {
         let span = span!(Level::DEBUG, "poll_ports");
         let _enter = span.enter();
         let mut device_changes = vec![];
@@ -413,7 +362,7 @@ impl UsbSerialManager {
 
         // Read one frame from each ready port
         for port_name in self.ready.keys().cloned().collect::<Vec<_>>() {
-            self.read_frame(&port_name, &mut device_changes, core.as_deref_mut());
+            self.read_frame(&port_name, &mut device_changes);
         }
 
         for (device_id, device_port) in &self.device_ports {
@@ -446,7 +395,6 @@ impl UsbSerialManager {
         }
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
-            self.filter_nonce_destinations(&mut send);
             let mut ports_to_send_on = HashSet::new();
             // Upgrades and the genuine check are for Frostsnap firmware only.
             let frostsnap_only = matches!(
@@ -550,12 +498,7 @@ impl UsbSerialManager {
     }
 
     /// Reads and handles one frame from `port_name`, if one is waiting.
-    fn read_frame(
-        &mut self,
-        port_name: &str,
-        device_changes: &mut Vec<DeviceChange>,
-        core: Option<&mut FrostCoordinator>,
-    ) {
+    fn read_frame(&mut self, port_name: &str, device_changes: &mut Vec<DeviceChange>) {
         let Some(device_port) = self.ready.get_mut(port_name) else {
             return;
         };
@@ -573,7 +516,7 @@ impl UsbSerialManager {
             Ok(None) => return,
             Ok(Some(frame)) => frame,
         };
-        self.handle_frame(port_name, frame, device_changes, core);
+        self.handle_frame(port_name, frame, device_changes);
     }
 
     fn handle_frame(
@@ -581,7 +524,6 @@ impl UsbSerialManager {
         port_name: &str,
         frame: ReceiveSerial<Downstream>,
         device_changes: &mut Vec<DeviceChange>,
-        core: Option<&mut FrostCoordinator>,
     ) {
         match frame {
             ReceiveSerial::MagicBytes(_) => {
@@ -732,8 +674,7 @@ impl UsbSerialManager {
                                     self.forget_device_on(port_name, message.from, device_changes);
                                     return;
                                 }
-                                self.register_announcement(
-                                    core,
+                                self.handle_announce(
                                     port_name,
                                     message.from,
                                     SignerIdentity::Frostsnap(FirmwareVersion::new(
@@ -793,9 +734,8 @@ impl UsbSerialManager {
                                 {
                                     record.insert(message.from, announcement.clone());
                                 }
-                                match announcement_rejection(&announcement, self.signer_protocols) {
-                                    None => self.register_announcement(
-                                        core,
+                                match announcement_rejection(&announcement) {
+                                    None => self.handle_announce(
                                         port_name,
                                         message.from,
                                         SignerIdentity::ThirdParty(announcement),
@@ -831,27 +771,6 @@ impl UsbSerialManager {
             }
             _ => { /* unused */ }
         }
-    }
-
-    fn register_announcement(
-        &mut self,
-        core: Option<&mut FrostCoordinator>,
-        port: &str,
-        id: DeviceId,
-        identity: SignerIdentity,
-        changes: &mut Vec<DeviceChange>,
-    ) {
-        if let Some(core) = core {
-            if let Err(error) = identity.record_protocol(core, id) {
-                self.forget_device_on(port, id, changes);
-                changes.push(DeviceChange::ProtocolRejected {
-                    id,
-                    reason: error.to_string(),
-                });
-                return;
-            }
-        }
-        self.handle_announce(port, id, identity, changes);
     }
 
     fn handle_announce(
@@ -1195,10 +1114,6 @@ impl UsbSender {
 
 #[derive(Debug, Clone)]
 pub enum DeviceChange {
-    ProtocolRejected {
-        id: DeviceId,
-        reason: String,
-    },
     Connected {
         id: DeviceId,
         identity: SignerIdentity,
@@ -1392,6 +1307,3 @@ mod test {
         assert!(manager.registered_devices.is_empty());
     }
 }
-
-#[cfg(test)]
-mod nonce_tests;

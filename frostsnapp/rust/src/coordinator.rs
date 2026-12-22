@@ -262,9 +262,6 @@ impl FfiCoordinator {
                                     }
                                 }
                             }
-                            DeviceChange::ProtocolRejected { id, reason } => {
-                                event!(Level::WARN, %id, %reason, "Signer protocol rejected");
-                            }
                             // A third-party signer can never be genuine, so it is never challenged.
                             DeviceChange::Connected { .. } => {}
                             DeviceChange::Registered { id, .. } => {
@@ -645,13 +642,13 @@ impl FfiCoordinator {
             .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
             .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
 
-        signing.dispatch_sign_request(session_id, device_id, |session, device| {
-            let request = coordinator.staged_mutate(&mut *db, |coordinator| {
-                Ok(coordinator.request_device_sign(session, device, encryption_key)?)
-            })?;
-            self.usb_sender.send_from_core(request);
-            Ok(())
-        })
+        let sign_req = coordinator.staged_mutate(&mut *db, |coordinator| {
+            Ok(coordinator.request_device_sign(session_id, device_id, encryption_key)?)
+        })?;
+
+        signing.send_sign_request(sign_req);
+
+        Ok(())
     }
 
     pub fn try_restore_signing_session(

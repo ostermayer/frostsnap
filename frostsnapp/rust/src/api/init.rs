@@ -6,7 +6,6 @@ use crate::{
     frb_generated::{RustAutoOpaque, StreamSink},
 };
 use anyhow::{Context as _, Result};
-use frostsnap_coordinator::frostsnap_comms::signer_protocol::SIGNER_PROTOCOL_V1;
 use frostsnap_coordinator::{DesktopSerial, UsbSerialManager, ValidatedFirmwareBin};
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
 use std::{
@@ -72,8 +71,7 @@ impl super::Api {
         use super::port::FfiSerial;
         let app_dir = PathBuf::from_str(&app_dir)?;
         let ffi_serial = FfiSerial::default();
-        let mut usb_manager = UsbSerialManager::new(Box::new(ffi_serial.clone()))
-            .with_signer_protocols(&[SIGNER_PROTOCOL_V1]);
+        let mut usb_manager = UsbSerialManager::new(Box::new(ffi_serial.clone()));
         if let Some(firmware) = crate::FIRMWARE.map(ValidatedFirmwareBin::new).transpose()? {
             usb_manager = usb_manager.with_firmware_bin(firmware);
         }
@@ -84,8 +82,7 @@ impl super::Api {
     // Desktop function using DesktopSerial
     pub fn load(&self, app_dir: String) -> anyhow::Result<(Coordinator, AppCtx)> {
         let app_dir = PathBuf::from_str(&app_dir)?;
-        let mut usb_manager = UsbSerialManager::new(Box::new(DesktopSerial))
-            .with_signer_protocols(&[SIGNER_PROTOCOL_V1]);
+        let mut usb_manager = UsbSerialManager::new(Box::new(DesktopSerial));
         if let Some(firmware) = crate::FIRMWARE.map(ValidatedFirmwareBin::new).transpose()? {
             usb_manager = usb_manager.with_firmware_bin(firmware);
         }
