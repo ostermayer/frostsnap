@@ -1302,3 +1302,42 @@ fn downstream_disconnect_drops_queued_ack_before_v2_refusal() {
         "stale AnnounceAck must not reach refused v2 signer"
     );
 }
+
+/// Upgrade warnings label a chained signer with its registered name only if that registration
+/// belongs to the same port; an unrelated standalone registration with the same ID must not be
+/// blamed.
+#[test]
+fn chained_refused_signer_does_not_reuse_name_registered_on_another_port() {
+    let firmware_bin = dev_firmware();
+    let ports = FakePorts::default();
+    let (device, shared_id) = (new_id(), new_id());
+    ports.plug(
+        signer_port("standalone"),
+        vec![signer(shared_id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager =
+        UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
+    poll(&mut manager);
+    assert!(registered(
+        &name_it(&ports, &mut manager, "standalone", shared_id, "Bob"),
+        shared_id
+    ));
+
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(shared_id, acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+        ],
+    );
+    poll(&mut manager);
+
+    assert!(manager.registered_devices().contains(&shared_id));
+    assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
+    let (_protocol, states) = upgrade(&manager, &[device], &[device], firmware_bin);
+    assert_eq!(states.last().abort.as_deref(), Some(CHAINED));
+    match manager.run_firmware_upgrade() {
+        Ok(_) => panic!("an upgrade must not stream firmware past a chained v2 signer"),
+        Err(e) => assert_eq!(e.to_string(), CHAINED),
+    };
+}

@@ -894,19 +894,25 @@ impl UsbSerialManager {
             .ports_with_signers
             .iter()
             .filter(|(port, _)| frostsnap_ports.contains(*port))
-            .flat_map(|(_, signers)| signers)
-            .map(|(id, announcement)| self.signer_label(*id, announcement))
+            .flat_map(|(port, signers)| {
+                signers
+                    .iter()
+                    .map(move |(id, announcement)| self.signer_label(port, *id, announcement))
+            })
             .collect();
         chained.sort();
         chained
     }
 
-    /// What to call a signer to the user: its name once registered, else what it announced if
-    /// that can be shown.
-    fn signer_label(&self, id: DeviceId, announcement: &SignerAnnouncement) -> String {
-        let name = self
-            .registered_devices
-            .contains(&id)
+    /// What to call a signer to the user: its name once registered on this port, else what it
+    /// announced if that can be shown.
+    fn signer_label(&self, port: &str, id: DeviceId, announcement: &SignerAnnouncement) -> String {
+        let registered_on_port = self.registered_devices.contains(&id)
+            && self
+                .device_ports
+                .get(&id)
+                .is_some_and(|device_port| device_port.port == port);
+        let name = registered_on_port
             .then(|| self.device_names.get(&id))
             .flatten();
         match (name, announcement.validate()) {
