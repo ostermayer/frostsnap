@@ -642,6 +642,8 @@ impl FfiCoordinator {
             .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
             .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
 
+        signing.ensure_ready_to_sign(session_id, device_id)?;
+
         let sign_req = coordinator.staged_mutate(&mut *db, |coordinator| {
             Ok(coordinator.request_device_sign(session_id, device_id, encryption_key)?)
         })?;
