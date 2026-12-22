@@ -10,11 +10,12 @@ use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
 };
 use frostsnap_coordinator::frostsnap_comms::{
     genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage,
-    CoordinatorUpgradeMessage, DeviceName, DeviceSendBody, GenuineChallenge, Sha256Digest,
+    CoordinatorUpgradeMessage, Destination, DeviceName, DeviceSendBody, GenuineChallenge,
+    Sha256Digest,
 };
 use frostsnap_coordinator::frostsnap_core::message::{
-    signing::{DeviceSigning, GenerationNonces},
-    DeviceToCoordinatorMessage,
+    signing::{CoordinatorSigning, DeviceSigning, GenerationNonces, OpenNonceStreams},
+    CoordinatorToDeviceMessage, DeviceToCoordinatorMessage,
 };
 use frostsnap_coordinator::frostsnap_core::nonce_stream::GenerationId;
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
@@ -1148,4 +1149,109 @@ fn openfrost_generations_signer_chained_behind_frostsnap_blocks_upgrade() {
         Err(e) => assert_eq!(e.to_string(), CHAINED),
     }
     assert_eq!(ports.firmware_bytes("chain"), None);
+}
+
+fn open_nonce_streams_count(bodies: &[Option<CoordinatorSendBody>]) -> usize {
+    bodies
+        .iter()
+        .filter(|body| {
+            matches!(
+                body,
+                Some(CoordinatorSendBody::Core(
+                    CoordinatorToDeviceMessage::Signing(CoordinatorSigning::OpenNonceStreams(_))
+                ))
+            )
+        })
+        .count()
+}
+
+/// Broadcasts are expanded per port into explicit eligible device IDs before queueing, so a
+/// queued broadcast is revoked when a v1 signer reannounces as OpenFROST generations (0x4f02)
+/// instead of surviving via `Destination::All` or another port's devices.
+#[test]
+fn queued_broadcast_is_dropped_after_openfrost_generations_refusal() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(signer_id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    manager.usb_sender().send_cancel_all();
+    manager.usb_sender().send(CoordinatorSendMessage {
+        target_destinations: Destination::All,
+        message_body: CoordinatorSendBody::Core(OpenNonceStreams { streams: vec![] }.into()),
+    });
+    // One poll sends Cancel and leaves the broadcast OpenNonceStreams queued on both ports.
+    manager.poll_ports();
+    assert_eq!(open_nonce_streams_count(&ports.received("signer")), 0);
+    assert_eq!(open_nonce_streams_count(&ports.received("frostsnap")), 0);
+
+    ports.say(
+        "signer",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+    );
+    poll(&mut manager);
+
+    assert_eq!(manager.identity_for_device(signer_id), None);
+    assert_eq!(
+        open_nonce_streams_count(&ports.received("signer")),
+        0,
+        "refused v2 signer must not receive a queued broadcast"
+    );
+    assert_eq!(
+        open_nonce_streams_count(&ports.received_for("frostsnap", device)),
+        1,
+        "eligible device on another port still receives the expanded broadcast"
+    );
+}
+
+/// On a chain carrying both a Frostsnap device and a v1 signer, expanding broadcasts into
+/// explicit IDs ensures refusing the signer's v2 reannouncement drops only the signer's
+/// destination while still delivering to the Frostsnap device (and never sending `Destination::All`).
+#[test]
+fn queued_broadcast_on_chain_drops_refused_signer_destination() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(signer_id, acme(SIGNER_PROTOCOL_V1)),
+        ],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    manager.usb_sender().send_cancel_all();
+    manager.usb_sender().send(CoordinatorSendMessage {
+        target_destinations: Destination::All,
+        message_body: CoordinatorSendBody::Core(OpenNonceStreams { streams: vec![] }.into()),
+    });
+    manager.poll_ports();
+    assert_eq!(open_nonce_streams_count(&ports.received("chain")), 0);
+
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+    );
+    poll(&mut manager);
+
+    assert_eq!(manager.identity_for_device(signer_id), None);
+    assert_eq!(open_nonce_streams_count(&ports.received("chain")), 1);
+    assert_eq!(
+        open_nonce_streams_count(&ports.received_for("chain", device)),
+        1,
+        "Frostsnap device should receive OpenNonceStreams addressed explicitly to it"
+    );
+    assert_eq!(
+        open_nonce_streams_count(&ports.received_for("chain", signer_id)),
+        0,
+        "refused v2 signer must be removed from the queued broadcast destinations"
+    );
 }

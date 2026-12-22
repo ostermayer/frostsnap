@@ -395,7 +395,7 @@ impl UsbSerialManager {
         }
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
-            let mut ports_to_send_on = HashSet::new();
+            let mut ports_to_send_on: BTreeMap<String, BTreeSet<DeviceId>> = BTreeMap::new();
             // Upgrades and the genuine check are for Frostsnap firmware only.
             let frostsnap_only = matches!(
                 send.message_body,
@@ -406,28 +406,30 @@ impl UsbSerialManager {
             let reachable = |device_port: &DevicePort| {
                 !frostsnap_only || !device_port.identity.is_third_party()
             };
-            let wire_destinations = match &mut send.target_destinations {
+            match &mut send.target_destinations {
                 Destination::All => {
-                    ports_to_send_on.extend(
-                        self.device_ports
-                            .values()
-                            .filter(|device_port| reachable(device_port))
-                            .map(|device_port| &device_port.port)
-                            .cloned(),
-                    );
-                    Destination::All
+                    // Expand broadcasts into explicit eligible IDs per port so `unqueue_for`
+                    // revokes queued broadcasts when a signer disconnects or is refused, and
+                    // chains never forward broadcasts to an unacked downstream signer.
+                    for (device_id, device_port) in &self.device_ports {
+                        if reachable(device_port) {
+                            ports_to_send_on
+                                .entry(device_port.port.clone())
+                                .or_default()
+                                .insert(*device_id);
+                        }
+                    }
                 }
                 Destination::Particular(devices) => {
-                    // You might be wondering why we bother to narrow down the wire destinations to
-                    // those devices that are actually available. There is no good reason for this
-                    // atm but it used to be necessary and it's nice to have only the devices that
-                    // were actually visible to the coordinator on a particular port receive
-                    // messages for sanity.
-                    let mut destinations_available_now = BTreeSet::default();
+                    // Narrow wire destinations per port to devices currently reachable on that
+                    // port so unqueueing a device on one port never leaves another port's IDs
+                    // behind.
                     devices.retain(|destination| match self.device_ports.get(destination) {
                         Some(device_port) if reachable(device_port) => {
-                            ports_to_send_on.insert(device_port.port.clone());
-                            destinations_available_now.insert(*destination);
+                            ports_to_send_on
+                                .entry(device_port.port.clone())
+                                .or_default()
+                                .insert(*destination);
                             false
                         }
                         _ => true,
@@ -440,23 +442,20 @@ impl UsbSerialManager {
                             "message not sent to all intended recipients"
                         );
                     }
-
-                    Destination::Particular(destinations_available_now)
                 }
-            };
+            }
 
-            let mut message = send.clone();
-            message.target_destinations = wire_destinations;
-            let dest_span = tracing::span!(
-                Level::DEBUG,
-                "",
-                destinations = message.target_destinations.gist()
-            );
-            let _dest_enter = dest_span.enter();
+            let gist = send.gist();
 
-            let gist = message.gist();
-
-            for port_name in ports_to_send_on {
+            for (port_name, destinations) in ports_to_send_on {
+                let mut message = send.clone();
+                message.target_destinations = Destination::Particular(destinations);
+                let dest_span = tracing::span!(
+                    Level::DEBUG,
+                    "",
+                    destinations = message.target_destinations.gist()
+                );
+                let _dest_enter = dest_span.enter();
                 let span =
                     tracing::span!(Level::INFO, "send on port", port = port_name, gist = gist);
                 let _enter = span.enter();
@@ -471,7 +470,7 @@ impl UsbSerialManager {
                     }
                 };
                 event!(Level::DEBUG, message = message.gist(), "queueing message");
-                port.queue_send(message.clone().into());
+                port.queue_send(message.into());
             }
         }
 
