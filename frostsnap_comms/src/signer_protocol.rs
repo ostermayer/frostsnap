@@ -24,12 +24,13 @@ pub const SIGNER_PROTOCOL_V1: SignerProtocolVersion = SignerProtocolVersion(1);
 pub const SIGNER_PROTOCOL_OPENFROST_GENERATIONS: SignerProtocolVersion =
     SignerProtocolVersion(0x4f02);
 
-/// The versions this build speaks.
+/// The protocol versions defined by this crate. The Frostsnap app and `frostsnap_coordinator`
+/// accept v1 only.
 pub const SUPPORTED_SIGNER_PROTOCOLS: &[SignerProtocolVersion] =
     &[SIGNER_PROTOCOL_V1, SIGNER_PROTOCOL_OPENFROST_GENERATIONS];
 
 impl SignerProtocolVersion {
-    /// What a signer speaking this version supports, or `None` if this build doesn't speak it.
+    /// What a signer speaking this version supports, or `None` if this crate doesn't define it.
     pub fn features(self) -> Option<FirmwareFeatures> {
         match self {
             SIGNER_PROTOCOL_V1 | SIGNER_PROTOCOL_OPENFROST_GENERATIONS => Some(FirmwareFeatures {
@@ -464,8 +465,7 @@ mod test {
         }
     }
 
-    /// The app accepts exactly the versions in the list, and asks each for its features, so the
-    /// two must agree on every version.
+    /// Every version in `SUPPORTED_SIGNER_PROTOCOLS` has features defined, and vice versa.
     #[test]
     fn supported_versions_are_exactly_those_with_features() {
         for n in 0..=u16::MAX {

@@ -178,9 +178,9 @@ and MUST NOT start or end with a space. The app neither acks nor registers an an
 breaks these rules, or that names a protocol version the app doesn't support (section 4). It logs
 it, ignores any name the signer sends, and the signer stays out.
 
-Check the device id's protocol history before sending `AnnounceAck`. If a coordinator has
-recorded OpenFROST generations (v2, `0x4f02`) for that id, it MUST NOT acknowledge or register a
-later v1 announcement from the same id. This rule also applies when the id returns with a
+A v2 coordinator MUST check the device id's protocol history before sending `AnnounceAck`. If it
+has recorded OpenFROST generations (v2, `0x4f02`) for that id, it MUST NOT acknowledge or register
+a later v1 announcement from the same id. This rule also applies when the id returns with a
 Frostsnap firmware digest. A downgrade would let the coordinator name nonce streams again.
 
 An announcement starts a new connection, even under an id the app knows. If the app refuses an
@@ -266,14 +266,16 @@ them after the handshake, and starts over.
 ## 4. Versioning
 
 A protocol version is a `frostsnap_comms::signer_protocol::SignerProtocolVersion`, shown as
-`v{n}`. The Frostsnap app accepts v1 only. The library's `SUPPORTED_SIGNER_PROTOCOLS` also
-includes OpenFROST generations for coordinators that enable it.
+`v{n}`. The Frostsnap app and `frostsnap_coordinator` accept v1 (`SIGNER_PROTOCOL_V1`) only and
+refuse OpenFROST generations (`0x4f02`). `frostsnap_comms`'s `SUPPORTED_SIGNER_PROTOCOLS` also
+includes OpenFROST generations (`0x4f02`) for `frostsnap_core` and separate v2 coordinators.
 
 ### OpenFROST generations and reply order
 
-An exact resend of a sign request is the same request. It gets no place of its own in the reply
-order. The coordinator judges every reply to it, share or refusal, as a reply to the first send.
-A reply to a resend never overrules a reply to a request sent in between.
+In `frostsnap_core`'s OpenFROST generations (v2) state machine, an exact resend of a sign request
+is the same request. It gets no place of its own in the reply order. A v2 coordinator judges every
+reply to it, share or refusal, as a reply to the first send. A reply to a resend never overrules a
+reply to a request sent in between.
 
 ### What v1 promises
 
