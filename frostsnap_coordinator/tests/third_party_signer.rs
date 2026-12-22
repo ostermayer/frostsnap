@@ -1255,3 +1255,50 @@ fn queued_broadcast_on_chain_drops_refused_signer_destination() {
         "refused v2 signer must be removed from the queued broadcast destinations"
     );
 }
+
+/// A downstream disconnect removes the downstream device from `device_ports` and must also
+/// unqueue messages pending for it; otherwise a stale `AnnounceAck` survives a subsequent v2
+/// refusal and reaches the v2 signer.
+#[test]
+fn downstream_disconnect_drops_queued_ack_before_v2_refusal() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("chain"), vec![frostsnap(device)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    // Three queued messages for the Frostsnap device hold the downstream signer's ack in the queue.
+    for _ in 0..3 {
+        manager.usb_sender().send(CoordinatorSendMessage::to(
+            device,
+            CoordinatorSendBody::Cancel,
+        ));
+    }
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+    );
+    manager.poll_ports();
+
+    ports.say("chain", device, DeviceSendBody::DisconnectDownstream);
+    manager.poll_ports();
+
+    ports.say(
+        "chain",
+        signer_id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_OPENFROST_GENERATIONS)),
+    );
+    poll(&mut manager);
+
+    assert_eq!(manager.identity_for_device(signer_id), None);
+    let acked = ports
+        .received_for("chain", signer_id)
+        .iter()
+        .filter(|body| matches!(body, Some(CoordinatorSendBody::AnnounceAck)))
+        .count();
+    assert_eq!(
+        acked, 0,
+        "stale AnnounceAck must not reach refused v2 signer"
+    );
+}

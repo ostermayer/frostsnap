@@ -626,6 +626,9 @@ impl UsbSerialManager {
                                         while device_list.len() > index_of_disconnection {
                                             let device_id = device_list.pop().unwrap();
                                             self.device_ports.remove(&device_id);
+                                            if let Some(ready) = self.ready.get_mut(port_name) {
+                                                ready.unqueue_for(device_id);
+                                            }
                                             self.registered_devices.remove(&device_id);
                                             device_changes
                                                 .push(DeviceChange::Disconnected { id: device_id });
