@@ -288,6 +288,7 @@ and the catalog in section 5. Its features (`SignerProtocolVersion::features`) a
 | `check_backup`          | true  |
 | `genuine_check`         | false |
 | `upgrade_digest_no_sig` | false |
+| `nonce_generations`     | false |
 
 The app treats a signer that announces a supported version like this:
 
