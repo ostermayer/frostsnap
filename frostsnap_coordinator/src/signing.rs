@@ -78,31 +78,8 @@ impl SigningDispatcher {
         self.sink.send(state);
     }
 
-    /// Checks session identity and dispatcher readiness before mutating core, so a delayed
-    /// signing callback cannot consume nonces or persist `SentSignReq` after a disconnect,
-    /// cancellation, completion, or session change.
-    pub fn ensure_ready_to_sign(
-        &self,
-        session_id: SignSessionId,
-        device_id: DeviceId,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.session_id == session_id
-                && self.aborted.is_none()
-                && self.finished_signatures.is_none()
-                && !self.got_signatures.contains(&device_id)
-                && self.connected_but_need_request.contains(&device_id),
-            "Signer is not ready for this signing session"
-        );
-        Ok(())
-    }
-
     pub fn send_sign_request(&mut self, sign_req: RequestDeviceSign) {
-        if self.aborted.is_none()
-            && self.finished_signatures.is_none()
-            && !self.got_signatures.contains(&sign_req.device_id)
-            && self.connected_but_need_request.remove(&sign_req.device_id)
-        {
+        if self.connected_but_need_request.remove(&sign_req.device_id) {
             self.outbox_to_devices.push(
                 CoordinatorSend::from(sign_req)
                     .try_into()
@@ -121,8 +98,7 @@ impl UiProtocol for SigningDispatcher {
                     if session_id != self.session_id {
                         return false;
                     }
-                    let removed = self.connected_but_need_request.remove(&from);
-                    if self.got_signatures.insert(from) || removed {
+                    if self.got_signatures.insert(from) {
                         self.emit_state()
                     }
                 }
@@ -134,7 +110,6 @@ impl UiProtocol for SigningDispatcher {
                         return false;
                     }
                     self.finished_signatures = Some(signatures);
-                    self.connected_but_need_request.clear();
                     event!(Level::INFO, "received signatures from all devices");
                     self.emit_state();
                 }
@@ -151,9 +126,7 @@ impl UiProtocol for SigningDispatcher {
     }
 
     fn connected(&mut self, device_id: DeviceId, state: DeviceMode) {
-        if self.aborted.is_none()
-            && self.finished_signatures.is_none()
-            && !self.got_signatures.contains(&device_id)
+        if !self.got_signatures.contains(&device_id)
             && self.targets.contains(&device_id)
             && state == DeviceMode::Ready
         {
@@ -180,8 +153,6 @@ impl UiProtocol for SigningDispatcher {
 
     fn cancel(&mut self) {
         self.aborted = Some("Signing canceled".into());
-        self.connected_but_need_request.clear();
-        self.outbox_to_devices.clear();
         self.emit_state()
     }
 

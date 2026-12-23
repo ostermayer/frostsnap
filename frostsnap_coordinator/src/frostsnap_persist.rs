@@ -15,26 +15,6 @@ use rusqlite::params;
 use std::collections::{HashMap, VecDeque};
 use tracing::{event, Level};
 
-fn ensure_no_generation_state(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    let has_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fs_generation_state')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_table {
-        let has_rows: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM fs_generation_state)",
-            [],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            !has_rows,
-            "Database contains OpenFROST generations (v2) state, which is incompatible with this v1 coordinator"
-        );
-    }
-    Ok(())
-}
-
 impl Persist<rusqlite::Connection> for FrostCoordinator {
     type Update = VecDeque<coordinator::StagedMutation>;
     type LoadParams = ();
@@ -62,8 +42,6 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
     where
         Self: Sized,
     {
-        ensure_no_generation_state(conn)?;
-
         let mut coordinator = FrostCoordinator::new();
         let mut stmt =
             conn.prepare("SELECT mutation, version FROM fs_coordinator_mutations ORDER BY id")?;

@@ -99,7 +99,7 @@ fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
         return Some(e.to_string());
     }
     (announcement.protocol != SIGNER_PROTOCOL_V1)
-        .then(|| AnnouncementError::UnsupportedProtocol(announcement.protocol).to_string())
+        .then(|| format!("protocol {} is not supported", announcement.protocol))
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -395,7 +395,7 @@ impl UsbSerialManager {
         }
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
-            let mut ports_to_send_on: BTreeMap<String, BTreeSet<DeviceId>> = BTreeMap::new();
+            let mut ports_to_send_on = HashSet::new();
             // Upgrades and the genuine check are for Frostsnap firmware only.
             let frostsnap_only = matches!(
                 send.message_body,
@@ -406,30 +406,28 @@ impl UsbSerialManager {
             let reachable = |device_port: &DevicePort| {
                 !frostsnap_only || !device_port.identity.is_third_party()
             };
-            match &mut send.target_destinations {
+            let wire_destinations = match &mut send.target_destinations {
                 Destination::All => {
-                    // Expand broadcasts into explicit eligible IDs per port so `unqueue_for`
-                    // revokes queued broadcasts when a signer disconnects or is refused, and
-                    // chains never forward broadcasts to an unacked downstream signer.
-                    for (device_id, device_port) in &self.device_ports {
-                        if reachable(device_port) {
-                            ports_to_send_on
-                                .entry(device_port.port.clone())
-                                .or_default()
-                                .insert(*device_id);
-                        }
-                    }
+                    ports_to_send_on.extend(
+                        self.device_ports
+                            .values()
+                            .filter(|device_port| reachable(device_port))
+                            .map(|device_port| &device_port.port)
+                            .cloned(),
+                    );
+                    Destination::All
                 }
                 Destination::Particular(devices) => {
-                    // Narrow wire destinations per port to devices currently reachable on that
-                    // port so unqueueing a device on one port never leaves another port's IDs
-                    // behind.
+                    // You might be wondering why we bother to narrow down the wire destinations to
+                    // those devices that are actually available. There is no good reason for this
+                    // atm but it used to be necessary and it's nice to have only the devices that
+                    // were actually visible to the coordinator on a particular port receive
+                    // messages for sanity.
+                    let mut destinations_available_now = BTreeSet::default();
                     devices.retain(|destination| match self.device_ports.get(destination) {
                         Some(device_port) if reachable(device_port) => {
-                            ports_to_send_on
-                                .entry(device_port.port.clone())
-                                .or_default()
-                                .insert(*destination);
+                            ports_to_send_on.insert(device_port.port.clone());
+                            destinations_available_now.insert(*destination);
                             false
                         }
                         _ => true,
@@ -442,20 +440,23 @@ impl UsbSerialManager {
                             "message not sent to all intended recipients"
                         );
                     }
+
+                    Destination::Particular(destinations_available_now)
                 }
-            }
+            };
 
-            let gist = send.gist();
+            let mut message = send.clone();
+            message.target_destinations = wire_destinations;
+            let dest_span = tracing::span!(
+                Level::DEBUG,
+                "",
+                destinations = message.target_destinations.gist()
+            );
+            let _dest_enter = dest_span.enter();
 
-            for (port_name, destinations) in ports_to_send_on {
-                let mut message = send.clone();
-                message.target_destinations = Destination::Particular(destinations);
-                let dest_span = tracing::span!(
-                    Level::DEBUG,
-                    "",
-                    destinations = message.target_destinations.gist()
-                );
-                let _dest_enter = dest_span.enter();
+            let gist = message.gist();
+
+            for port_name in ports_to_send_on {
                 let span =
                     tracing::span!(Level::INFO, "send on port", port = port_name, gist = gist);
                 let _enter = span.enter();
@@ -470,7 +471,7 @@ impl UsbSerialManager {
                     }
                 };
                 event!(Level::DEBUG, message = message.gist(), "queueing message");
-                port.queue_send(message.into());
+                port.queue_send(message.clone().into());
             }
         }
 
@@ -626,9 +627,6 @@ impl UsbSerialManager {
                                         while device_list.len() > index_of_disconnection {
                                             let device_id = device_list.pop().unwrap();
                                             self.device_ports.remove(&device_id);
-                                            if let Some(ready) = self.ready.get_mut(port_name) {
-                                                ready.unqueue_for(device_id);
-                                            }
                                             self.registered_devices.remove(&device_id);
                                             device_changes
                                                 .push(DeviceChange::Disconnected { id: device_id });
@@ -894,30 +892,23 @@ impl UsbSerialManager {
             .ports_with_signers
             .iter()
             .filter(|(port, _)| frostsnap_ports.contains(*port))
-            .flat_map(|(port, signers)| {
-                signers
-                    .iter()
-                    .map(move |(id, announcement)| self.signer_label(port, *id, announcement))
-            })
+            .flat_map(|(_, signers)| signers)
+            .map(|(id, announcement)| self.signer_label(*id, announcement))
             .collect();
         chained.sort();
         chained
     }
 
-    /// What to call a signer to the user: its name once registered on this port, else what it
-    /// announced if that can be shown.
-    fn signer_label(&self, port: &str, id: DeviceId, announcement: &SignerAnnouncement) -> String {
-        let registered_on_port = self.registered_devices.contains(&id)
-            && self
-                .device_ports
-                .get(&id)
-                .is_some_and(|device_port| device_port.port == port);
-        let name = registered_on_port
+    /// What to call a signer to the user: its name once registered, else what it announced if
+    /// that can be shown.
+    fn signer_label(&self, id: DeviceId, announcement: &SignerAnnouncement) -> String {
+        let name = self
+            .registered_devices
+            .contains(&id)
             .then(|| self.device_names.get(&id))
             .flatten();
         match (name, announcement.validate()) {
             (Some(name), _) => name.clone(),
-            // UnsupportedProtocol is reported only after validating all display fields.
             (None, Ok(()) | Err(AnnouncementError::UnsupportedProtocol(_))) => {
                 format!("{} {}", announcement.maker, announcement.model)
             }
