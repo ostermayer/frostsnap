@@ -266,9 +266,9 @@ them after the handshake, and starts over.
 ## 4. Versioning
 
 A protocol version is a `frostsnap_comms::signer_protocol::SignerProtocolVersion`, shown as
-`v{n}`. The Frostsnap app and `frostsnap_coordinator` accept v1 (`SIGNER_PROTOCOL_V1`) only and
-refuse OpenFROST generations (`0x4f02`). `frostsnap_comms`'s `SUPPORTED_SIGNER_PROTOCOLS` also
-includes OpenFROST generations (`0x4f02`) for `frostsnap_core` and separate v2 coordinators.
+`v{n}`. The Frostsnap app and `frostsnap_coordinator` accept v1 (`SIGNER_PROTOCOL_V1`) only.
+`frostsnap_comms`'s `SUPPORTED_SIGNER_PROTOCOLS` also includes OpenFROST generations (`0x4f02`)
+for `frostsnap_core` and separate v2 coordinators.
 
 ### OpenFROST generations and reply order
 
