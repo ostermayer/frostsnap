@@ -2,14 +2,17 @@ use anyhow::{anyhow, Result};
 use bitcoin::constants::genesis_block;
 use bitcoin::Network as BitcoinNetwork;
 use flutter_rust_bridge::frb;
-use frostsnap_coordinator::bitcoin::chain_sync::{ChainClient, ElectrumConfig, SUPPORTED_NETWORKS};
+use frostsnap_coordinator::bitcoin::chain_sync::{ChainClient, SUPPORTED_NETWORKS};
 pub use frostsnap_coordinator::bitcoin::chain_sync::{
     ChainStatus, ChainStatusState, ConnectionResult,
 };
+pub use frostsnap_coordinator::bitcoin::node_check::NodeCheck;
+pub use frostsnap_coordinator::bitcoin::server_config::HeldReason;
+use frostsnap_coordinator::bitcoin::server_config::PublicServers;
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::Persisted;
-pub use frostsnap_coordinator::settings::ElectrumEnabled;
-use frostsnap_coordinator::settings::Settings as RSettings;
+pub use frostsnap_coordinator::settings::{ElectrumEnabled, ServerMode};
+use frostsnap_coordinator::settings::{Mutation, Settings as RSettings};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -22,7 +25,10 @@ use super::super_wallet::SuperWallet;
 
 #[frb(opaque)]
 pub struct Settings {
-    settings: Persisted<RSettings>,
+    /// Behind its own lock so that changing it takes `&self`. The bindings lock this whole object
+    /// for a `&mut self` call, which would then wait for a running server test to time out instead
+    /// of cancelling it.
+    settings: Mutex<Persisted<RSettings>>,
     db: Arc<Mutex<rusqlite::Connection>>,
     chain_clients: HashMap<BitcoinNetwork, ChainClient>,
 
@@ -46,7 +52,7 @@ macro_rules! settings_impl {
         fn $stream_emit_name(&self) {
             if let Some(stream) = &self.$stream_name {
                 stream
-                    .add(<$type_name>::from_settings(&self.settings))
+                    .add(<$type_name>::from_settings(&self.settings.lock().unwrap()))
                     .unwrap();
             }
         }
@@ -60,18 +66,14 @@ impl Settings {
     ) -> anyhow::Result<Self> {
         let persisted: Persisted<RSettings> = {
             let mut db_ = db.lock().unwrap();
-            Persisted::new(&mut *db_, ())?
+            Persisted::new(&mut *db_, PublicServers::default())?
         };
 
         let mut loaded_wallets: HashMap<BitcoinNetwork, SuperWallet> = Default::default();
         let mut chain_apis = HashMap::new();
 
         for network in SUPPORTED_NETWORKS {
-            let electrum_config = ElectrumConfig {
-                enabled: persisted.get_electrum_enabled(network),
-                primary: persisted.get_electrum_server(network),
-                backup: persisted.get_backup_electrum_server(network),
-            };
+            let electrum_config = persisted.electrum_config(network);
 
             let genesis_hash = genesis_block(bitcoin::params::Params::new(network)).block_hash();
 
@@ -116,7 +118,7 @@ impl Settings {
 
         Ok(Self {
             loaded_wallets,
-            settings: persisted,
+            settings: Mutex::new(persisted),
             app_directory,
             chain_clients: chain_apis,
             developer_settings_stream: Default::default(),
@@ -155,12 +157,14 @@ impl Settings {
             .ok_or(anyhow!("unsupported network {:?}", network))
     }
 
-    pub fn set_developer_mode(&mut self, value: bool) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *db, |settings, update| {
-            settings.set_developer_mode(value, update);
-            Ok(())
-        })?;
+    pub fn set_developer_mode(&self, value: bool) -> Result<()> {
+        self.settings.lock().unwrap().mutate_or_keep(
+            &mut *self.db.lock().unwrap(),
+            |settings, update| {
+                settings.set_developer_mode(value, update);
+                Ok(())
+            },
+        )?;
 
         self.emit_developer_settings();
 
@@ -169,15 +173,17 @@ impl Settings {
 
     #[frb(sync)]
     pub fn is_in_developer_mode(&self) -> bool {
-        self.settings.developer_mode
+        self.settings.lock().unwrap().developer_mode
     }
 
-    pub fn set_hide_balance(&mut self, value: bool) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *db, |settings, update| {
-            settings.set_hide_balance(value, update);
-            Ok(())
-        })?;
+    pub fn set_hide_balance(&self, value: bool) -> Result<()> {
+        self.settings.lock().unwrap().mutate_or_keep(
+            &mut *self.db.lock().unwrap(),
+            |settings, update| {
+                settings.set_hide_balance(value, update);
+                Ok(())
+            },
+        )?;
 
         self.emit_display_settings();
 
@@ -186,17 +192,64 @@ impl Settings {
 
     #[frb(sync)]
     pub fn hide_balance(&self) -> bool {
-        self.settings.hide_balance
+        self.settings.lock().unwrap().hide_balance
     }
 
     /// Check that `url` is an electrum server on `network`, without saving it or touching the
-    /// live connection.
+    /// live connection. With the user's own node chosen, only that node is contacted.
     pub fn probe_electrum_server(
         &self,
         network: BitcoinNetwork,
         url: String,
     ) -> Result<ConnectionResult> {
         self.chain_client(network)?.probe_electrum_server(&url)
+    }
+
+    /// Check that `url` can be the user's own node, before choosing it. Fails without connecting
+    /// if it is a known public server.
+    pub fn test_own_node(&self, network: BitcoinNetwork, url: String) -> Result<NodeCheck> {
+        let public_servers = self.settings.lock().unwrap().public_servers().clone();
+        let node = public_servers.own_node(&url)?;
+        self.chain_client(network)?.test_own_node(&node)
+    }
+
+    /// Use only the user's own node at `url`. When this returns, nothing is connected to any
+    /// other server.
+    pub fn use_own_node(&self, network: BitcoinNetwork, url: String) -> Result<()> {
+        self.change_servers(network, |settings, update| {
+            settings.use_own_node(network, &url, update)
+        })
+    }
+
+    /// Leave own-node mode, or replace settings that can't be read, and use these servers.
+    pub fn use_public_servers(
+        &self,
+        network: BitcoinNetwork,
+        primary: String,
+        backup: String,
+    ) -> Result<()> {
+        self.change_servers(network, |settings, update| {
+            settings.use_public_servers(network, primary, backup, update);
+            Ok(())
+        })
+    }
+
+    /// Answer [`HeldReason::UpgradeQuestion`] with "keep using the public backup".
+    pub fn keep_public_backup(&self, network: BitcoinNetwork) -> Result<()> {
+        self.change_servers(network, |settings, update| {
+            settings.keep_public_backup(network, update)
+        })
+    }
+
+    fn change_servers(
+        &self,
+        network: BitcoinNetwork,
+        change: impl FnOnce(&mut RSettings, &mut Vec<Mutation>) -> Result<()>,
+    ) -> Result<()> {
+        self.chain_client(network)?
+            .change_servers(network, &self.settings, &self.db, change)?;
+        self.emit_electrum_settings();
+        Ok(())
     }
 
     pub fn trust_electrum_certificate(
@@ -211,26 +264,19 @@ impl Settings {
     }
 
     pub fn set_electrum_server(
-        &mut self,
+        &self,
         network: BitcoinNetwork,
         url: String,
         is_backup: bool,
     ) -> Result<()> {
-        // Persisted first, so a failed write never leaves the connection on an unsaved url.
-        {
-            let mut db = self.db.lock().unwrap();
-            self.settings.mutate2(&mut *db, |settings, update| {
-                if is_backup {
-                    settings.set_backup_electrum_server(network, url.clone(), update);
-                } else {
-                    settings.set_electrum_server(network, url.clone(), update);
-                }
-                Ok(())
-            })?;
-        }
-        self.chain_client(network)?.set_electrum_url(url, is_backup);
-        self.emit_electrum_settings();
-        Ok(())
+        let (primary, backup) = if is_backup {
+            (None, Some(url))
+        } else {
+            (Some(url), None)
+        };
+        self.change_servers(network, |settings, update| {
+            settings.set_electrum_servers(network, primary, backup, update)
+        })
     }
 
     fn chain_client(&self, network: BitcoinNetwork) -> Result<&ChainClient> {
@@ -254,59 +300,28 @@ impl Settings {
     }
 
     pub fn set_electrum_servers(
-        &mut self,
+        &self,
         network: BitcoinNetwork,
         primary: String,
         backup: String,
     ) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *db, |settings, update| {
-            settings.set_electrum_server(network, primary.clone(), update);
-            settings.set_backup_electrum_server(network, backup.clone(), update);
-            Ok(())
-        })?;
-
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
-
-        chain_api.set_urls(primary, backup);
-
-        self.emit_electrum_settings();
-        Ok(())
+        self.change_servers(network, |settings, update| {
+            settings.set_electrum_servers(network, Some(primary), Some(backup), update)
+        })
     }
 
     pub fn set_electrum_enabled(
-        &mut self,
+        &self,
         network: BitcoinNetwork,
         enabled: ElectrumEnabled,
     ) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *db, |settings, update| {
-            settings.set_electrum_enabled(network, enabled, update);
-            Ok(())
-        })?;
-
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
-
-        chain_api.set_enabled(enabled);
-
-        self.emit_electrum_settings();
-        Ok(())
+        self.change_servers(network, |settings, update| {
+            settings.set_electrum_enabled(network, enabled, update)
+        })
     }
 
     pub fn connect_to(&self, network: BitcoinNetwork, use_backup: bool) -> Result<()> {
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
-
-        chain_api.connect_to(use_backup);
-        Ok(())
+        self.chain_client(network)?.connect_to(use_backup)
     }
 }
 
@@ -336,7 +351,13 @@ impl DisplaySettings {
 
 pub struct ElectrumServer {
     pub network: BitcoinNetwork,
+    /// `None` while the network is held.
+    pub mode: Option<ServerMode>,
+    /// Why the network is kept offline until the user makes a choice.
+    pub held: Option<HeldReason>,
+    /// The primary server, which is the user's own node in own-node mode.
     pub url: String,
+    /// The saved backup server. Not used in own-node mode.
     pub backup_url: String,
     pub enabled: ElectrumEnabled,
 }
@@ -350,11 +371,14 @@ impl ElectrumSettings {
         let electrum_servers = SUPPORTED_NETWORKS
             .into_iter()
             .map(|network| {
+                let config = settings.electrum_config(network);
                 let url = settings.get_electrum_server(network);
                 let backup_url = settings.get_backup_electrum_server(network);
                 let enabled = settings.get_electrum_enabled(network);
                 ElectrumServer {
                     network,
+                    mode: config.mode(),
+                    held: config.held(),
                     url,
                     backup_url,
                     enabled,
@@ -367,10 +391,13 @@ impl ElectrumSettings {
 
 #[frb(mirror(ChainStatus))]
 pub struct _ChainStatus {
+    pub mode: Option<ServerMode>,
+    pub held: Option<HeldReason>,
     pub primary_url: String,
     pub backup_url: String,
     pub on_backup: bool,
     pub state: ChainStatusState,
+    pub problem: Option<String>,
 }
 
 #[frb(mirror(ChainStatusState))]
@@ -403,4 +430,27 @@ pub enum _ElectrumEnabled {
     All,
     PrimaryOnly,
     None,
+}
+
+#[frb(mirror(ServerMode))]
+pub enum _ServerMode {
+    Public,
+    OwnNode,
+}
+
+#[frb(mirror(HeldReason))]
+pub enum _HeldReason {
+    UpgradeQuestion,
+    UnreadableSettings,
+}
+
+#[frb(mirror(NodeCheck))]
+pub enum _NodeCheck {
+    Ready { software: String, height: u32 },
+    Syncing { height: u32, tip_time: u32 },
+    MissingAddressIndex,
+    IndexBusy,
+    WrongNetwork,
+    CertificatePromptNeeded(UntrustedCertificate),
+    Failed(String),
 }

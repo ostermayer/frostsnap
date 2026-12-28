@@ -244,16 +244,19 @@ impl BuildTxState {
         }
         self._trigger_changed();
 
-        let estimates = self._refresh_confirmation_estimates()?;
+        let estimates = self._refresh_confirmation_estimates();
 
+        // Also after a failure, or no later refresh would ever run.
         self.is_refreshing.store(false, Ordering::Release);
         self._trigger_changed();
 
-        Ok(Some(estimates))
+        estimates.map(Some)
     }
 
     fn _refresh_confirmation_estimates(&self) -> anyhow::Result<ConfirmationEstimates> {
         let estimates = self.super_wallet.estimate_fee(vec![3, 2, 1])?;
+        // A node that has seen little traffic, like a new one, has no estimates.
+        anyhow::ensure!(estimates.len() == 3, "the server has no fee estimates");
         let confirmation_estimates = ConfirmationEstimates {
             last_refresh: std::time::UNIX_EPOCH.elapsed()?.as_secs(),
             low: estimates[0].1 as _,
