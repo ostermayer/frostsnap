@@ -924,6 +924,7 @@ class WalletBottomBar extends StatelessWidget {
       await showBottomSheetOrDialog(
         context,
         title: Text('Send'),
+        closesFromAnyStep: true,
         builder: (context, scrollController) => walletCtx.wrap(
           WalletSendPage(
             scrollController: scrollController,

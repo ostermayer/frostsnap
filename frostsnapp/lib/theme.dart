@@ -127,11 +127,15 @@ Future<T?> showAppBottomSheet<T>(
   );
 }
 
+/// The X in the title bar closes like the back button does, so what is shown may
+/// refuse or ask first. Where back goes to the step before,
+/// [closesFromAnyStep] lets the X close at once.
 Future<T?> showBottomSheetOrDialog<T>(
   BuildContext context, {
   required Widget Function(BuildContext, ScrollController) builder,
   Widget? title,
   Color? backgroundColor,
+  bool closesFromAnyStep = false,
 }) {
   final windowSize = WindowSizeContext.of(context);
   backgroundColor = backgroundColor ?? Theme.of(context).colorScheme.surface;
@@ -142,10 +146,13 @@ Future<T?> showBottomSheetOrDialog<T>(
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        TopBar(
-          title: title,
-          backgroundColor: backgroundColor,
-          scrollController: scrollController,
+        Builder(
+          builder: (context) => TopBar(
+            title: title,
+            backgroundColor: backgroundColor,
+            scrollController: scrollController,
+            onClose: closesFromAnyStep ? () => Navigator.pop(context) : null,
+          ),
         ),
         Flexible(
           child: Builder(
@@ -393,6 +400,7 @@ class TopBarSliver extends StatelessWidget {
               title: title,
               leadingButton: leading,
               showClose: showClose,
+              onClose: () => Navigator.pop(context),
             ),
           );
   }
@@ -407,6 +415,9 @@ class TopBar extends StatefulWidget implements PreferredSizeWidget {
   final Widget? leadingButton;
   final bool showClose;
 
+  /// Closes what this bar belongs to. By default a `PopScope` may prevent it.
+  final VoidCallback? onClose;
+
   const TopBar({
     super.key,
     this.title,
@@ -414,6 +425,7 @@ class TopBar extends StatefulWidget implements PreferredSizeWidget {
     this.scrollController,
     this.leadingButton,
     this.showClose = true,
+    this.onClose,
   });
 
   @override
@@ -461,7 +473,7 @@ class _TopBarState extends State<TopBar> {
           ),
           if (isDialog && widget.showClose)
             IconButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: widget.onClose ?? () => Navigator.maybePop(context),
               icon: Icon(Icons.close),
               tooltip: 'Close',
               style: IconButton.styleFrom(
