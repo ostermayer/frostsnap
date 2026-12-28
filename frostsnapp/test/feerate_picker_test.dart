@@ -100,6 +100,31 @@ void main() {
     await refresh;
   });
 
+  testWidgets(
+    'unselected custom ring matches unselected ListTile ring colour',
+    (tester) async {
+      state.estimates = const ConfirmationEstimates(
+        lastRefresh: 0,
+        low: 1.5,
+        medium: 12.5,
+        high: 125.0,
+      );
+      await open(tester, dialogTheme: theme);
+
+      Color? effectiveIconColor(Finder icon) {
+        final widget = tester.widget<Icon>(icon);
+        return widget.color ?? IconTheme.of(tester.element(icon)).color;
+      }
+
+      final rings = find.byIcon(Icons.radio_button_off);
+      expect(rings, findsNWidgets(3));
+      expect(
+        effectiveIconColor(rings.last),
+        equals(effectiveIconColor(rings.first)),
+      );
+    },
+  );
+
   for (final size in const [Size(360, 800), Size(390, 844), Size(1280, 800)]) {
     for (final textScale in const [1.0, 1.3, 2.0]) {
       testWidgets(

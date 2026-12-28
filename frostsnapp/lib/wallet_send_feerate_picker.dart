@@ -240,6 +240,16 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
           style: theme.textTheme.bodyLarge,
           child: timeText,
         );
+        final customLeadingIcon = isSelected
+            ? leadingIcon
+            : IconTheme.merge(
+                data: IconThemeData(
+                  color:
+                      ListTileTheme.of(context).iconColor ??
+                      theme.colorScheme.onSurfaceVariant,
+                ),
+                child: leadingIcon,
+              );
 
         return InkWell(
           onTap: () => _onTapTile(context, eta),
@@ -257,7 +267,7 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
             child: fitsSideBySide
                 ? Row(
                     children: [
-                      leadingIcon,
+                      customLeadingIcon,
                       SizedBox(width: 16),
                       Expanded(child: styledLabel),
                       buildCustomInput(width: fieldWidth),
@@ -270,7 +280,7 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
                     children: [
                       Row(
                         children: [
-                          leadingIcon,
+                          customLeadingIcon,
                           SizedBox(width: 16),
                           Expanded(child: styledLabel),
                         ],
