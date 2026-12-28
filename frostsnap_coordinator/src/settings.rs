@@ -354,10 +354,11 @@ impl Settings {
         backup: String,
         mutations: &mut Vec<Mutation>,
     ) -> Result<()> {
+        check_readable([&primary, &backup])?;
         let mode = ServerMode::Public;
         let enabled = ElectrumEnabled::All;
         self.mutate(Mutation::SetServerMode { network, mode }, mutations);
-        self.set_server_urls(network, Some(primary), Some(backup), mutations)?;
+        self.set_server_urls(network, Some(primary), Some(backup), mutations);
         self.mutate(Mutation::SetElectrumEnabled { network, enabled }, mutations);
         Ok(())
     }
@@ -385,8 +386,10 @@ impl Settings {
         backup: Option<String>,
         mutations: &mut Vec<Mutation>,
     ) -> Result<()> {
+        check_readable(primary.iter().chain(&backup))?;
         self.record_public_mode(network, mutations)?;
-        self.set_server_urls(network, primary, backup, mutations)
+        self.set_server_urls(network, primary, backup, mutations);
+        Ok(())
     }
 
     pub fn set_electrum_enabled(
@@ -434,11 +437,7 @@ impl Settings {
         primary: Option<String>,
         backup: Option<String>,
         mutations: &mut Vec<Mutation>,
-    ) -> Result<()> {
-        // Nothing is written that could not be read again.
-        for url in primary.iter().chain(&backup) {
-            ServerAddress::parse(url)?;
-        }
+    ) {
         if let Some(url) = primary {
             self.mutate(Mutation::SetElectrumServer { network, url }, mutations);
         }
@@ -448,7 +447,6 @@ impl Settings {
                 mutations,
             );
         }
-        Ok(())
     }
 
     fn mutate(&mut self, mutation: Mutation, mutations: &mut Vec<Mutation>) {
@@ -490,6 +488,14 @@ impl Settings {
             }
         }
     }
+}
+
+/// Nothing may be written that could not be read again. To be called before the first mutation.
+fn check_readable<'a>(urls: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    for url in urls {
+        ServerAddress::parse(url)?;
+    }
+    Ok(())
 }
 
 fn is_on_internet(url: &str) -> bool {
@@ -764,6 +770,9 @@ mod test {
                         update,
                     )
                     .unwrap_err();
+                let public_mode = |s: &Settings| s.server_modes.get(&Bitcoin).copied();
+                assert_eq!(public_mode(&settings), None, "changed without being saved");
+                assert_eq!(*update, []);
             }
         }
     }

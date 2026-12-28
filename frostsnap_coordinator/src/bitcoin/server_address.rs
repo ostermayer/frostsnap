@@ -23,8 +23,8 @@ pub struct ServerAddress {
 }
 
 impl ServerAddress {
-    /// `ssl://host:port` or `tcp://host:port`, where no scheme means tcp and an IPv6 address
-    /// needs brackets.
+    /// `ssl://host:port` or `tcp://host:port`, where no scheme means tcp. An IPv6 address needs
+    /// brackets, unless what follows it can only be the port.
     pub fn parse(url: &str) -> Result<Self> {
         let url = url.trim();
         let (scheme, address) = url.split_once("://").unwrap_or(("tcp", url));
@@ -37,14 +37,15 @@ impl ServerAddress {
         let (host, port) = match address.strip_prefix('[') {
             Some(rest) => {
                 let (ip, port) = rest.split_once("]:").context(IPV6_FORM)?;
-                let ip = ip.parse::<Ipv6Addr>().ok().context(IPV6_FORM)?;
-                (ip.to_string(), port)
+                ip.parse::<Ipv6Addr>().ok().context(IPV6_FORM)?;
+                (canonical_host(ip)?, port)
             }
             None => {
                 let (host, port) = address
                     .rsplit_once(':')
                     .context("the address needs a port, like example.com:50001")?;
-                if host.contains(':') {
+                let is_ipv6 = |text: &str| text.parse::<Ipv6Addr>().is_ok();
+                if host.contains(':') && (!is_ipv6(host) || is_ipv6(address)) {
                     return Err(anyhow!(IPV6_FORM));
                 }
                 (canonical_host(host)?, port)
@@ -69,12 +70,12 @@ impl ServerAddress {
 }
 
 /// The one spelling of `host`, which is a name or an IP address without brackets: an IP address in
-/// its shortest form, and a name in lower case without the final dot that only marks it as
+/// its shortest form (an IPv4 address inside an IPv6 one as IPv4), and a name in lower case without the final dot that only marks it as
 /// complete. The TLS handshake names the host in this spelling too.
 pub fn canonical_host(host: &str) -> Result<String> {
     let host = host.strip_suffix('.').unwrap_or(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(ip.to_string());
+        return Ok(ip.to_canonical().to_string());
     }
     if host.split('.').any(str::is_empty) {
         return Err(anyhow!("the address has no complete host name"));
@@ -161,7 +162,10 @@ mod tests {
             "node.local",
             "ssl://node.local",
             "ssl://:50002",
-            "ssl://::1:50002",
+            // Both all of an address and an address with a port.
+            "ssl://::1:5002",
+            "tcp://fd00::1",
+            "tcp://1::2::3:50001",
             "ssl://[::1]",
             "ssl://[::1:50002",
             "ssl://[]:50002",
@@ -189,6 +193,14 @@ mod tests {
             (" Node.Example.:050001 ", "tcp://node.example:50001"),
             ("SSL://[FD00:0::1]:50002", "ssl://[fd00::1]:50002"),
             ("192.168.1.5:50001", "tcp://192.168.1.5:50001"),
+            ("tcp://::1:50001", "tcp://[::1]:50001"),
+            ("ssl://FD00::1:50001", "ssl://[fd00::1]:50001"),
+            ("tcp://1:2:3:4:5:6:7:8:5001", "tcp://[1:2:3:4:5:6:7:8]:5001"),
+            (
+                "tcp://[::ffff:192.168.1.5]:50001",
+                "tcp://192.168.1.5:50001",
+            ),
+            ("tcp://::ffff:192.168.1.5:50001", "tcp://192.168.1.5:50001"),
         ] {
             let address = ServerAddress::parse(url).unwrap();
             assert_eq!(address.to_string(), canonical);

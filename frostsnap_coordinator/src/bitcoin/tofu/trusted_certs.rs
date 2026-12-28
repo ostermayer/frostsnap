@@ -459,7 +459,12 @@ mod tests {
 
     #[test]
     fn a_certificate_is_found_whatever_the_spelling_it_was_saved_under() {
-        let mut db = saved(&[("Node.Example.", &[1]), ("fd00:0::1", &[2])]);
+        let mut db = saved(&[
+            ("Node.Example.", &[1]),
+            ("fd00:0::1", &[2]),
+            ("::ffff:192.168.1.5", &[3]),
+        ]);
+        assert_eq!(trusted(&mut db, "192.168.1.5"), Some(vec![3]));
         assert_eq!(trusted(&mut db, "node.example"), Some(vec![1]));
         assert_eq!(trusted(&mut db, "fd00::1"), Some(vec![2]));
     }
