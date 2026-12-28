@@ -25,6 +25,8 @@ import 'package:frostsnap/wallet_list_controller.dart';
 import 'package:frostsnap/wallet_more.dart';
 import 'package:frostsnap/wallet_receive.dart';
 import 'package:frostsnap/wallet_send.dart';
+import 'package:frostsnap/servers/chain_status.dart';
+import 'package:frostsnap/servers/offline_banner.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet_stranded_coins.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
@@ -380,6 +382,7 @@ class _TxListState extends State<TxList> {
             frostKey: frostKey,
           ),
         ),
+        SliverToBoxAdapter(child: OfflineBanner(network: walletCtx.network)),
         SliverToBoxAdapter(child: StrandedCoinsBanner()),
         StreamBuilder(
           stream: MergeStream<void>([

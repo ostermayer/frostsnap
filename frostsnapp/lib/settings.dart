@@ -20,10 +20,10 @@ import 'package:frostsnap/theme.dart';
 import 'package:rxdart/rxdart.dart';
 import 'package:frostsnap/todo.dart';
 import 'package:frostsnap/udev_setup.dart';
+import 'package:frostsnap/servers/chain_status.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:frostsnap/stream_ext.dart';
-import 'package:frostsnap/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/gestures.dart';
 
@@ -48,9 +48,13 @@ class SettingsContent extends StatelessWidget {
 class SettingsContext extends InheritedWidget {
   final Settings settings;
   late final Stream<DeveloperSettings> developerSettings;
-  late final Stream<ElectrumSettings> electrumSettings;
+  late final BehaviorSubject<ElectrumSettings> electrumSettings;
   late final Stream<DisplaySettings> displaySettings;
   late final List<(BitcoinNetwork, Stream<ChainStatus>)> chainStatuses;
+
+  /// The networks whose question about a public backup was already asked in
+  /// this run of the app, so that it doesn't come up by itself again.
+  final backupQuestionsAsked = <BitcoinNetwork>{};
 
   SettingsContext({super.key, required this.settings, required super.child}) {
     developerSettings = settings.subDeveloperSettings().toBehaviorSubject();
@@ -69,6 +73,12 @@ class SettingsContext extends InheritedWidget {
     // updates are obtained through the streams
     return false;
   }
+
+  /// The server settings of [network], or `null` before they have arrived.
+  ElectrumServer? serverOf(BitcoinNetwork network) => electrumSettings
+      .valueOrNull
+      ?.electrumServers
+      .firstWhereOrNull((server) => server.network == network);
 
   Stream<ChainStatus> chainStatusStream(BitcoinNetwork network) {
     final stream = chainStatuses.firstWhereOrNull((record) {
@@ -106,6 +116,28 @@ class SettingsContext extends InheritedWidget {
     }
     final superWallet = settings.getSuperWallet(network: network);
     return Wallet(superWallet: superWallet, masterAppkey: masterAppkey);
+  }
+}
+
+/// Builds [builder] with the server settings of [network], again each time
+/// they change.
+class NetworkServerBuilder extends StatelessWidget {
+  final BitcoinNetwork network;
+  final Widget Function(BuildContext context, ElectrumServer? server) builder;
+
+  const NetworkServerBuilder({
+    super.key,
+    required this.network,
+    required this.builder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = SettingsContext.of(context)!;
+    return StreamBuilder(
+      stream: settings.electrumSettings,
+      builder: (context, _) => builder(context, settings.serverOf(network)),
+    );
   }
 }
 
@@ -192,7 +224,7 @@ class SettingsPage extends StatelessWidget {
                   },
                 ),
                 SettingsItem(
-                  title: Text('Electrum server'),
+                  title: Text('Bitcoin server'),
                   icon: Icons.cloud,
                   bodyBuilder: (context) {
                     return ElectrumServerSettingsPage();
@@ -624,264 +656,6 @@ class SetNetworkPage extends StatelessWidget {
   Widget build(BuildContext context) {
     return Todo(
       "A page that lets you choose which network the wallet will be on",
-    );
-  }
-}
-
-class ChainStatusIcon extends StatelessWidget {
-  final ChainStatus chainStatus;
-
-  const ChainStatusIcon({super.key, required this.chainStatus});
-
-  @override
-  Widget build(BuildContext context) {
-    IconData iconData;
-    Color iconColor;
-    final double iconSize = IconTheme.of(context).size ?? 30.0;
-    final String statusName;
-    final theme = Theme.of(context);
-
-    final currentUrl = chainStatus.onBackup
-        ? chainStatus.backupUrl
-        : chainStatus.primaryUrl;
-
-    switch (chainStatus.state) {
-      case ChainStatusState.connected:
-        statusName = "Connected";
-        iconData = Icons.link;
-        iconColor = theme.colorScheme.primary;
-        break;
-      case ChainStatusState.connecting:
-        statusName = "Connecting";
-        iconData = Icons.link_off;
-        iconColor = theme.colorScheme.tertiary;
-        break;
-      case ChainStatusState.disconnected:
-        statusName = "Disconnected";
-        iconData = Icons.link_off;
-        iconColor = theme.colorScheme.error;
-        break;
-      case ChainStatusState.idle:
-        statusName = "Idle";
-        iconData = Icons.link_off;
-        iconColor = theme.colorScheme.outline;
-        break;
-    }
-
-    final onBackup =
-        chainStatus.state == ChainStatusState.connected && chainStatus.onBackup;
-
-    return Tooltip(
-      message: "$statusName: $currentUrl",
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          IconButton(
-            iconSize: iconSize,
-            icon: Icon(iconData, color: iconColor),
-            onPressed: () => _showServerStatusSheet(context),
-          ),
-          if (chainStatus.state == ChainStatusState.connecting)
-            Positioned(
-              bottom: 0,
-              right: 0,
-              child: SpinningSyncIcon.always(size: iconSize * 0.7),
-            ),
-          if (onBackup)
-            Positioned(
-              top: 2,
-              right: 2,
-              child: Container(
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.tertiary,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Icons.priority_high,
-                  size: iconSize * 0.4,
-                  color: theme.colorScheme.onTertiary,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  void _showServerStatusSheet(BuildContext context) {
-    final walletCtx = WalletContext.of(context);
-    if (walletCtx == null) return;
-
-    final network = walletCtx.superWallet.network;
-    final settingsCtx = SettingsContext.of(context);
-    if (settingsCtx == null) return;
-
-    final combinedStream = Rx.combineLatest2(
-      settingsCtx.chainStatusStream(network),
-      settingsCtx.electrumSettings,
-      (ChainStatus status, ElectrumSettings settings) {
-        final server = settings.electrumServers.firstWhereOrNull(
-          (s) => s.network == network,
-        );
-        return (
-          status: status,
-          enabled: server?.enabled ?? ElectrumEnabled.all,
-        );
-      },
-    );
-
-    showAppBottomSheet(
-      context,
-      builder: (sheetContext) => StreamBuilder(
-        stream: combinedStream,
-        builder: (context, snapshot) {
-          final status = snapshot.data?.status ?? chainStatus;
-          final enabled = snapshot.data?.enabled ?? ElectrumEnabled.all;
-          final primaryEnabled = enabled != ElectrumEnabled.none;
-          final backupEnabled = enabled == ElectrumEnabled.all;
-
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-                child: Text(
-                  'Server Status',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              _ServerStatusTile(
-                label: 'Primary Server',
-                url: status.primaryUrl,
-                status: _getServerStatusFor(status, false),
-                enabled: primaryEnabled,
-                onTap: primaryEnabled
-                    ? () {
-                        Navigator.pop(sheetContext);
-                        settingsCtx.settings.connectTo(
-                          network: network,
-                          useBackup: false,
-                        );
-                      }
-                    : null,
-                onEnabledChanged: (value) async {
-                  final newEnabled = value
-                      ? ElectrumEnabled.primaryOnly
-                      : ElectrumEnabled.none;
-                  await settingsCtx.settings.setElectrumEnabled(
-                    network: network,
-                    enabled: newEnabled,
-                  );
-                },
-              ),
-              _ServerStatusTile(
-                label: 'Backup Server',
-                url: status.backupUrl,
-                status: _getServerStatusFor(status, true),
-                enabled: backupEnabled,
-                onTap: backupEnabled
-                    ? () {
-                        Navigator.pop(sheetContext);
-                        settingsCtx.settings.connectTo(
-                          network: network,
-                          useBackup: true,
-                        );
-                      }
-                    : null,
-                onEnabledChanged: primaryEnabled
-                    ? (value) async {
-                        final newEnabled = value
-                            ? ElectrumEnabled.all
-                            : ElectrumEnabled.primaryOnly;
-                        await settingsCtx.settings.setElectrumEnabled(
-                          network: network,
-                          enabled: newEnabled,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(height: 8),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  static ChainStatusState _getServerStatusFor(
-    ChainStatus status,
-    bool isBackup,
-  ) {
-    final state = status.state;
-    if (state == ChainStatusState.idle) return ChainStatusState.idle;
-    if (state == ChainStatusState.connected) {
-      return status.onBackup == isBackup
-          ? ChainStatusState.connected
-          : ChainStatusState.idle;
-    }
-    if (state == ChainStatusState.connecting) {
-      return ChainStatusState.connecting;
-    }
-    return state;
-  }
-}
-
-class _ServerStatusTile extends StatelessWidget {
-  final String label;
-  final String url;
-  final ChainStatusState status;
-  final bool enabled;
-  final VoidCallback? onTap;
-  final ValueChanged<bool>? onEnabledChanged;
-
-  const _ServerStatusTile({
-    required this.label,
-    required this.url,
-    required this.status,
-    required this.enabled,
-    this.onTap,
-    this.onEnabledChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    final Color statusColor;
-    if (!enabled) {
-      statusColor = theme.colorScheme.outline;
-    } else {
-      switch (status) {
-        case ChainStatusState.connected:
-          statusColor = theme.colorScheme.primary;
-          break;
-        case ChainStatusState.connecting:
-          statusColor = theme.colorScheme.tertiary;
-          break;
-        case ChainStatusState.disconnected:
-          statusColor = theme.colorScheme.error;
-          break;
-        case ChainStatusState.idle:
-          statusColor = theme.colorScheme.outline;
-          break;
-      }
-    }
-
-    return ListTile(
-      leading: Container(
-        width: 12,
-        height: 12,
-        decoration: BoxDecoration(shape: BoxShape.circle, color: statusColor),
-      ),
-      title: Text(label),
-      subtitle: Text(url, maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: Switch(value: enabled, onChanged: onEnabledChanged),
-      enabled: enabled,
-      onTap: onTap,
     );
   }
 }
