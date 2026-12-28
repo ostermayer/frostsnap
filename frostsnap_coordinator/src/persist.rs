@@ -42,6 +42,26 @@ impl<T> Persisted<T> {
         result
     }
 
+    /// Like [`mutate2`](Self::mutate2), but if the change is refused or can't be saved then memory
+    /// stays as it was. For a database to stay as it was too, `persist_update` must write the
+    /// whole update in one transaction.
+    pub fn mutate_or_keep<C>(
+        &mut self,
+        db: &mut C,
+        mutator: impl FnOnce(&mut T, &mut T::Update) -> Result<()>,
+    ) -> Result<()>
+    where
+        T: Persist<C> + Clone,
+        T::Update: Default,
+    {
+        let mut changed = self.0.clone();
+        let mut update = T::Update::default();
+        mutator(&mut changed, &mut update)?;
+        changed.persist_update(db, update)?;
+        self.0 = changed;
+        Ok(())
+    }
+
     pub fn staged_mutate<C, R>(
         &mut self,
         db: &mut C,

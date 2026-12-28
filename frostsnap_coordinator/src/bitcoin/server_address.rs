@@ -46,11 +46,15 @@ impl ServerAddress {
         })
     }
 
-    /// Whether both reach the same server, whatever the scheme and however the name is written.
-    pub fn same_endpoint(&self, other: &Self) -> bool {
+    /// Whether both name the same host, however the name is written.
+    pub fn same_host(&self, other: &Self) -> bool {
         // A final dot only marks a name as complete.
         let name = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
-        self.port == other.port && name(&self.host) == name(&other.host)
+        name(&self.host) == name(&other.host)
+    }
+
+    pub fn is_ip(&self) -> bool {
+        self.host.parse::<IpAddr>().is_ok()
     }
 }
 
@@ -97,16 +101,16 @@ mod tests {
     }
 
     #[test]
-    fn the_same_endpoint_is_recognised_however_it_is_written() {
+    fn the_same_host_is_recognised_however_it_is_written() {
         let server = ServerAddress::parse("ssl://electrum.example:50002").unwrap();
         for (url, same) in [
-            ("ELECTRUM.example:50002", true),
+            ("ELECTRUM.example:50001", true),
             ("tcp://electrum.example.:50002 ", true),
-            ("ssl://electrum.example:50001", false),
             ("ssl://other.example:50002", false),
+            ("ssl://electrum.example.org:50002", false),
         ] {
             let other = ServerAddress::parse(url).unwrap();
-            assert_eq!(server.same_endpoint(&other), same, "{url}");
+            assert_eq!(server.same_host(&other), same, "{url}");
         }
     }
 }

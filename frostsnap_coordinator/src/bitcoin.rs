@@ -7,6 +7,7 @@ pub mod outgoing;
 pub mod psbt;
 pub mod send;
 pub mod server_address;
+pub mod server_config;
 pub mod status_tracker;
 pub mod tofu;
 pub mod wallet;
