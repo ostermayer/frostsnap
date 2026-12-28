@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -174,68 +175,12 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
       );
     }
 
-    Widget buildCustomInput({double? width}) {
-      final field = TextField(
-        controller: customFeerateController,
-        focusNode: customFeerateFocusNode,
-        textAlign: TextAlign.right,
-        // Highlight on tap.
-        onTap: () => customFeerateController.selection = TextSelection(
-          baseOffset: 0,
-          extentOffset: customFeerateController.text.length,
-        ),
-        // Reset error when user is actively changing the value.
-        onChanged: (_) {
-          if (customFeerateError != null) {
-            setState(() => customFeerateError = null);
-          }
-        },
-        onSubmitted: (text) => _onSubmitCustomFeerate(context, text),
-        enabled: isSelected,
-        decoration: InputDecoration(
-          suffixText: ' sat/vB',
-          suffixStyle: theme.textTheme.labelMedium,
-          border: OutlineInputBorder(),
-          errorText: customFeerateError,
-          errorMaxLines: 2,
-        ),
-        keyboardType: TextInputType.numberWithOptions(
-          signed: false,
-          decimal: true,
-        ),
-        inputFormatters: [
-          FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*$')),
-        ],
-      );
-
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        spacing: 8.0,
-        children: [
-          if (width != null) SizedBox(width: width, child: field) else field,
-          if (isSelected)
-            FilledButton(
-              onPressed: () =>
-                  _onSubmitCustomFeerate(context, customFeerateController.text),
-              child: Text('Confirm'),
-            ),
-        ],
-      );
-    }
-
     return LayoutBuilder(
       builder: (context, constraints) {
         final innerWidth = constraints.maxWidth - 32.0;
-        final desiredFieldWidth = (150.0 * textScale).clamp(150.0, 260.0);
-        final minFieldWidth = (136.0 * textScale).clamp(136.0, 260.0);
-        final labelNeed = 68.0 * textScale;
-        final availableForField = innerWidth - 24.0 - 16.0 - labelNeed;
-        final fitsSideBySide = availableForField >= minFieldWidth;
-        final fieldWidth = availableForField.clamp(
-          minFieldWidth,
-          desiredFieldWidth,
-        );
+        final availableForField = innerWidth - 40.0 - 68.0 * textScale;
+        final fitsSideBySide = availableForField >= 136.0 * textScale;
+        final fieldWidth = math.min(150.0 * textScale, availableForField);
         final styledLabel = DefaultTextStyle.merge(
           style: theme.textTheme.bodyLarge,
           child: timeText,
@@ -264,30 +209,81 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
                     borderRadius: BorderRadius.all(Radius.circular(16)),
                   )
                 : null,
-            child: fitsSideBySide
-                ? Row(
+            child: Flex(
+              direction: fitsSideBySide ? Axis.horizontal : Axis.vertical,
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: fitsSideBySide
+                  ? CrossAxisAlignment.center
+                  : CrossAxisAlignment.stretch,
+              spacing: fitsSideBySide ? 0.0 : 12.0,
+              children: [
+                Flexible(
+                  flex: fitsSideBySide ? 1 : 0,
+                  fit: fitsSideBySide ? FlexFit.tight : FlexFit.loose,
+                  child: Row(
                     children: [
                       customLeadingIcon,
                       SizedBox(width: 16),
                       Expanded(child: styledLabel),
-                      buildCustomInput(width: fieldWidth),
-                    ],
-                  )
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 12.0,
-                    children: [
-                      Row(
-                        children: [
-                          customLeadingIcon,
-                          SizedBox(width: 16),
-                          Expanded(child: styledLabel),
-                        ],
-                      ),
-                      buildCustomInput(),
                     ],
                   ),
+                ),
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  spacing: 8.0,
+                  children: [
+                    SizedBox(
+                      width: fitsSideBySide ? fieldWidth : double.infinity,
+                      child: TextField(
+                        controller: customFeerateController,
+                        focusNode: customFeerateFocusNode,
+                        textAlign: TextAlign.right,
+                        // Highlight on tap.
+                        onTap: () =>
+                            customFeerateController.selection = TextSelection(
+                              baseOffset: 0,
+                              extentOffset: customFeerateController.text.length,
+                            ),
+                        // Reset error when user is actively changing the value.
+                        onChanged: (_) {
+                          if (customFeerateError != null) {
+                            setState(() => customFeerateError = null);
+                          }
+                        },
+                        onSubmitted: (text) =>
+                            _onSubmitCustomFeerate(context, text),
+                        enabled: isSelected,
+                        decoration: InputDecoration(
+                          suffixText: ' sat/vB',
+                          suffixStyle: theme.textTheme.labelMedium,
+                          border: OutlineInputBorder(),
+                          errorText: customFeerateError,
+                          errorMaxLines: 2,
+                        ),
+                        keyboardType: TextInputType.numberWithOptions(
+                          signed: false,
+                          decimal: true,
+                        ),
+                        inputFormatters: [
+                          FilteringTextInputFormatter.allow(
+                            RegExp(r'^\d*\.?\d*$'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (isSelected)
+                      FilledButton(
+                        onPressed: () => _onSubmitCustomFeerate(
+                          context,
+                          customFeerateController.text,
+                        ),
+                        child: Text('Confirm'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
           ),
         );
       },

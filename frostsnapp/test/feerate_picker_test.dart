@@ -125,6 +125,40 @@ void main() {
     },
   );
 
+  testWidgets('custom field keeps keyboard submission across layout switch', (
+    tester,
+  ) async {
+    await open(tester, size: phone, textScale: 1.0, dialogTheme: theme);
+    await tester.tapText('Custom');
+    final fieldFinder = find.byType(TextField);
+    await tester.enterText(fieldFinder, '12.5');
+    await settle(tester);
+
+    final elementBefore = tester.element(fieldFinder);
+    expect(
+      tester.getRect(find.text('Custom')).right,
+      lessThanOrEqualTo(tester.getRect(fieldFinder).left),
+    );
+
+    // Resize narrow enough to switch Custom from row to column, then back.
+    tester.view.physicalSize = const Size(320, 844);
+    await settle(tester);
+    expect(identical(tester.element(fieldFinder), elementBefore), isTrue);
+    expect(
+      tester.getRect(fieldFinder).top,
+      greaterThanOrEqualTo(tester.getRect(find.text('Custom')).bottom),
+    );
+
+    tester.view.physicalSize = phone;
+    await settle(tester);
+    expect(identical(tester.element(fieldFinder), elementBefore), isTrue);
+
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await settle(tester);
+    expect(state.target, const ConfirmationTarget.custom(12.5));
+    expect(find.byType(FeeRatePickerDialog), findsNothing);
+  });
+
   for (final size in const [Size(360, 800), Size(390, 844), Size(1280, 800)]) {
     for (final textScale in const [1.0, 1.3, 2.0]) {
       testWidgets(
@@ -144,7 +178,12 @@ void main() {
           );
           expect(tester.takeException(), isNull);
 
-          final dialogRect = tester.getRect(find.byType(Dialog));
+          final contentRect = tester.getRect(
+            find.descendant(
+              of: find.byType(Dialog),
+              matching: find.byType(SingleChildScrollView),
+            ),
+          );
 
           // The refresh hint must not be clipped by a fixed-height box.
           final refreshFinder = find.text('Pull down or tap to refresh.');
@@ -154,21 +193,37 @@ void main() {
             refreshRect.bottom,
             lessThanOrEqualTo(crossFadeRect.bottom + 0.5),
           );
-          expect(refreshRect.left, greaterThanOrEqualTo(dialogRect.left));
-          expect(refreshRect.right, lessThanOrEqualTo(dialogRect.right));
+          expect(refreshRect.left, greaterThanOrEqualTo(contentRect.left));
+          expect(refreshRect.right, lessThanOrEqualTo(contentRect.right));
 
-          // The custom label and field must fit inside the dialog without
-          // squeezing labels into broken words or vertical letter towers.
+          // All three estimated rates and their units must remain visible.
+          for (final rate in const [
+            '125.0  sat/vB',
+            '12.5  sat/vB',
+            '1.5  sat/vB',
+          ]) {
+            final rateFinder = find.text(rate);
+            expect(rateFinder, findsOneWidget);
+            final rateRect = tester.getRect(rateFinder);
+            expect(rateRect.left, greaterThanOrEqualTo(contentRect.left));
+            expect(rateRect.right, lessThanOrEqualTo(contentRect.right));
+          }
+
+          // The custom label and field must fit inside the visible content
+          // area without squeezing labels into broken words or vertical towers.
           final customFinder = find.text('Custom');
           final fieldFinder = find.byType(TextField);
           final customRect = tester.getRect(customFinder);
           final fieldRect = tester.getRect(fieldFinder);
-          expect(customRect.right, lessThanOrEqualTo(dialogRect.right));
+          expect(customRect.left, greaterThanOrEqualTo(contentRect.left));
+          expect(customRect.right, lessThanOrEqualTo(contentRect.right));
           expect(customRect.height, lessThan(40 * textScale));
-          expect(fieldRect.right, lessThanOrEqualTo(dialogRect.right));
+          expect(fieldRect.left, greaterThanOrEqualTo(contentRect.left));
+          expect(fieldRect.right, lessThanOrEqualTo(contentRect.right));
 
           final etaRect = tester.getRect(find.text('10 min ETA'));
-          expect(etaRect.right, lessThanOrEqualTo(dialogRect.right));
+          expect(etaRect.left, greaterThanOrEqualTo(contentRect.left));
+          expect(etaRect.right, lessThanOrEqualTo(contentRect.right));
           expect(etaRect.height, lessThan(60 * textScale));
 
           if (textScale == 1.0) {
@@ -178,26 +233,57 @@ void main() {
             expect(customRect.bottom, greaterThan(fieldRect.top));
           }
 
-          // Select Custom, check invalid input error and Confirm button fit.
+          // Select Custom, check 125.0 and its unit are fully visible inside
+          // the field without horizontal clipping.
           await tester.tapText('Custom');
           expect(tester.takeException(), isNull);
-          expect(
-            tester.getRect(fieldFinder).right,
-            lessThanOrEqualTo(dialogRect.right),
-          );
-          expect(
-            tester.getRect(find.text('Confirm')).right,
-            lessThanOrEqualTo(dialogRect.right),
-          );
+          await tester.enterText(fieldFinder, '125.0');
+          await settle(tester);
+          expect(tester.takeException(), isNull);
 
+          final selectedFieldRect = tester.getRect(fieldFinder);
+          expect(
+            selectedFieldRect.left,
+            greaterThanOrEqualTo(contentRect.left),
+          );
+          expect(selectedFieldRect.right, lessThanOrEqualTo(contentRect.right));
+          final editable = tester
+              .state<EditableTextState>(
+                find.descendant(
+                  of: fieldFinder,
+                  matching: find.byType(EditableText),
+                ),
+              )
+              .renderEditable;
+          final startCaret = editable.getLocalRectForCaret(
+            const TextPosition(offset: 0),
+          );
+          final endCaret = editable.getLocalRectForCaret(
+            TextPosition(offset: '125.0'.length),
+          );
+          expect(editable.offset.pixels, equals(0.0));
+          expect(startCaret.left, greaterThanOrEqualTo(0));
+          expect(endCaret.right, lessThanOrEqualTo(editable.size.width + 0.5));
+          final suffixFinder = find.descendant(
+            of: fieldFinder,
+            matching: find.text(' sat/vB'),
+          );
+          expect(suffixFinder, findsOneWidget);
+          final suffixRect = tester.getRect(suffixFinder);
+          expect(suffixRect.right, lessThanOrEqualTo(selectedFieldRect.right));
+
+          final confirmRect = tester.getRect(find.text('Confirm'));
+          expect(confirmRect.left, greaterThanOrEqualTo(contentRect.left));
+          expect(confirmRect.right, lessThanOrEqualTo(contentRect.right));
+
+          // Check invalid input error fits inside the content area.
           await tester.enterText(fieldFinder, '1.2.3');
           await tester.tapText('Confirm');
           expect(tester.takeException(), isNull);
           expect(find.text('Invalid feerate'), findsOneWidget);
-          expect(
-            tester.getRect(find.text('Invalid feerate')).right,
-            lessThanOrEqualTo(dialogRect.right),
-          );
+          final errorRect = tester.getRect(find.text('Invalid feerate'));
+          expect(errorRect.left, greaterThanOrEqualTo(contentRect.left));
+          expect(errorRect.right, lessThanOrEqualTo(contentRect.right));
 
           // Valid custom rate still submits cleanly.
           await tester.enterText(fieldFinder, '2.5');
