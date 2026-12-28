@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::verifier::CertificateExt;
 
+use crate::bitcoin::server_address::ServerAddress;
 use crate::persist::{Persist, Persisted};
 
 #[derive(Clone, Debug)]
@@ -314,7 +315,7 @@ impl TrustStore {
         server_url: &str,
         certificate_der: Vec<u8>,
     ) -> Result<()> {
-        let host = host_of(server_url).to_string();
+        let host = host_of(server_url);
         tracing::info!(host, "Trusting certificate");
         let mut certificates = self.certificates.lock().unwrap();
         certificates.mutate2(db, |certificates, update| {
@@ -324,12 +325,11 @@ impl TrustStore {
     }
 }
 
-fn host_of(server_url: &str) -> &str {
-    let addr = server_url
-        .split_once("://")
-        .map(|(_, addr)| addr)
-        .unwrap_or(server_url);
-    addr.split_once(':').map(|(host, _)| host).unwrap_or(addr)
+/// The host the TLS handshake names for `server_url`, which may also be a bare host.
+fn host_of(server_url: &str) -> String {
+    ServerAddress::parse(server_url)
+        .map(|address| address.host)
+        .unwrap_or_else(|_| server_url.to_string())
 }
 
 #[cfg(test)]
@@ -483,5 +483,6 @@ mod tests {
         assert_eq!(host_of("ssl://electrum.example:50002"), "electrum.example");
         assert_eq!(host_of("electrum.example:50002"), "electrum.example");
         assert_eq!(host_of("electrum.example"), "electrum.example");
+        assert_eq!(host_of("ssl://[::1]:50002"), "::1");
     }
 }

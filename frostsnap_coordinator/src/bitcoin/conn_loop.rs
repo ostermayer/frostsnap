@@ -345,7 +345,7 @@ pub(crate) mod tests {
         Arc, Mutex,
     };
     use std::time::Instant;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
@@ -382,9 +382,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn signet_trust_store() -> TrustStore {
-        let mut db = rusqlite::Connection::open_in_memory().unwrap();
-        let certificates = Persisted::<TrustedCertificates>::new(&mut db, Network::Signet).unwrap();
-        TrustStore::new(certificates)
+        signet_trust_store_in(&mut rusqlite::Connection::open_in_memory().unwrap())
+    }
+
+    pub(crate) fn signet_trust_store_in(db: &mut rusqlite::Connection) -> TrustStore {
+        TrustStore::new(Persisted::<TrustedCertificates>::new(db, Network::Signet).unwrap())
+    }
+
+    /// A self-signed certificate for localhost, 127.0.0.1 and ::1, and its key.
+    pub(crate) fn loopback_certificate() -> (
+        rustls_pki_types::CertificateDer<'static>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ) {
+        const CERTIFICATE: &[u8] = include_bytes!("../../tests/certs/loopback.der");
+        const KEY: &[u8] = include_bytes!("../../tests/certs/loopback.key.der");
+        (CERTIFICATE.into(), KEY.try_into().unwrap())
     }
 
     /// A url that always refuses fast (a port we bound then immediately freed).
@@ -498,13 +510,15 @@ pub(crate) mod tests {
         reply(sock, &id, &format!("\"{}\"", signet_genesis_header_hex())).await
     }
 
-    fn signet_genesis_header_hex() -> String {
+    pub(crate) fn signet_genesis_header_hex() -> String {
         consensus::encode::serialize_hex(
             &constants::genesis_block(Params::new(Network::Signet)).header,
         )
     }
 
-    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    pub(crate) async fn read_request(
+        sock: &mut (impl AsyncRead + Unpin),
+    ) -> Option<(String, String)> {
         let mut buf = Vec::new();
         let mut b = [0u8; 1];
         loop {
@@ -531,7 +545,11 @@ pub(crate) mod tests {
         Some((req, id))
     }
 
-    async fn reply(sock: &mut tokio::net::TcpStream, id: &str, result: &str) -> bool {
+    pub(crate) async fn reply(
+        sock: &mut (impl AsyncWrite + Unpin),
+        id: &str,
+        result: &str,
+    ) -> bool {
         let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n");
         sock.write_all(resp.as_bytes()).await.is_ok() && sock.flush().await.is_ok()
     }

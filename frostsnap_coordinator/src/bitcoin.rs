@@ -6,6 +6,7 @@ mod conn_loop;
 pub mod outgoing;
 pub mod psbt;
 pub mod send;
+pub mod server_address;
 pub mod status_tracker;
 pub mod tofu;
 pub mod wallet;

@@ -1,5 +1,8 @@
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use bdk_chain::bitcoin::BlockHash;
+use bdk_electrum_streaming::electrum_streaming_client::{
+    self as client, request, MaybeBatch, RawNotificationOrResponse, Request,
+};
 use futures::{pin_mut, select, FutureExt, StreamExt};
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::ServerName;
@@ -7,11 +10,13 @@ use rustls::ClientConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncBufReadExt;
 use tokio::net::{lookup_host, TcpStream};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
 use super::trusted_certs::TrustedCertificates;
 use super::verifier::{TofuCertVerifier, TofuError};
+use crate::bitcoin::server_address::ServerAddress;
 
 /// RFC 8305 Happy Eyeballs: try IPv6 first, start IPv4 after CONNECTION_ATTEMPT_DELAY if needed
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
@@ -92,12 +97,35 @@ async fn happy_eyeballs_connect(
     }))
 }
 
-type SplitConn<T> = (tokio::io::ReadHalf<T>, tokio::io::WriteHalf<T>);
+/// The read half keeps its buffer for the life of the connection: a server may send a
+/// notification in the same packet as an answer, and what one read leaves behind belongs to the
+/// next.
+type SplitConn<T> = (
+    tokio::io::BufReader<tokio::io::ReadHalf<T>>,
+    tokio::io::WriteHalf<T>,
+);
 
 pub enum Conn {
     Tcp(SplitConn<tokio::net::TcpStream>),
     Ssl(SplitConn<TlsStream<tokio::net::TcpStream>>),
 }
+
+fn split<T: tokio::io::AsyncRead + tokio::io::AsyncWrite>(stream: T) -> SplitConn<T> {
+    let (read_half, write_half) = tokio::io::split(stream);
+    (tokio::io::BufReader::new(read_half), write_half)
+}
+
+/// The server answered with the genesis block of another network.
+#[derive(Debug)]
+pub struct WrongNetwork;
+
+impl std::fmt::Display for WrongNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Electrum server is on a different network")
+    }
+}
+
+impl std::error::Error for WrongNetwork {}
 
 impl Conn {
     pub async fn new(
@@ -107,43 +135,19 @@ impl Conn {
         trusted_certificates: &TrustedCertificates,
     ) -> Result<Self, TofuError> {
         let connect_fut = async {
-            let (is_ssl, socket_addr) = match url.split_once("://") {
-                Some(("ssl", socket_addr)) => (true, socket_addr.to_owned()),
-                Some(("tcp", socket_addr)) => (false, socket_addr.to_owned()),
-                Some((unknown_scheme, _)) => {
-                    return Err(TofuError::Other(anyhow!(
-                        "unknown url scheme '{unknown_scheme}'"
-                    )));
-                }
-                None => (false, url.to_owned()),
-            };
+            let address = ServerAddress::parse(url)?;
             tracing::info!(url, "Connecting");
-            if is_ssl {
-                let host = socket_addr
-                    .clone()
-                    .split_once(":")
-                    .map(|(host, _)| host.to_string())
-                    .unwrap_or(socket_addr.clone());
-
-                let stream = connect_with_tofu(&socket_addr, &host, trusted_certificates).await?;
-                let (mut rh, mut wh) = tokio::io::split(stream);
-                check_conn(&mut rh, &mut wh, genesis_hash)
-                    .await
-                    .map_err(TofuError::Other)
-                    .inspect_err(|e| tracing::error!(url, "Network check failed: {e}"))?;
-                Ok(Conn::Ssl((rh, wh)))
+            let mut conn = if address.tls {
+                Conn::Ssl(split(
+                    connect_with_tofu(&address, trusted_certificates).await?,
+                ))
             } else {
-                let sock = happy_eyeballs_connect(&socket_addr).await.map_err(|e| {
-                    tracing::error!(url, "TCP connection failed: {e}");
-                    TofuError::Other(e.into())
-                })?;
-                let (mut rh, mut wh) = tokio::io::split(sock);
-                check_conn(&mut rh, &mut wh, genesis_hash)
-                    .await
-                    .map_err(TofuError::Other)
-                    .inspect_err(|e| tracing::error!(url, "Network check failed: {e}"))?;
-                Ok(Conn::Tcp((rh, wh)))
-            }
+                Conn::Tcp(split(tcp_connect(&address).await?))
+            };
+            conn.check_network(genesis_hash)
+                .await
+                .inspect_err(|e| tracing::error!(url, "Network check failed: {e}"))?;
+            Ok(conn)
         }
         .fuse();
         pin_mut!(connect_fut);
@@ -165,10 +169,15 @@ impl Conn {
     }
 }
 
+async fn tcp_connect(address: &ServerAddress) -> anyhow::Result<TcpStream> {
+    happy_eyeballs_connect((address.host.as_str(), address.port))
+        .await
+        .context("TCP connection failed")
+}
+
 /// Attempt to connect with TOFU support
 async fn connect_with_tofu(
-    socket_addr: &str,
-    host: &str,
+    address: &ServerAddress,
     trusted_certificates: &TrustedCertificates,
 ) -> Result<TlsStream<TcpStream>, TofuError> {
     // webpki roots only. TOFU certs must never go in here: webpki treats every root as an
@@ -190,13 +199,11 @@ async fn connect_with_tofu(
         .with_custom_certificate_verifier(tofu_verifier.clone())
         .with_no_client_auth();
 
+    let host = address.host.as_str();
     let dnsname = ServerName::try_from(host.to_owned())
         .map_err(|e| TofuError::Other(anyhow!("Invalid DNS name: {}", e)))?;
 
-    let sock = happy_eyeballs_connect(socket_addr).await.map_err(|e| {
-        tracing::error!("TCP connection failed to {}: {}", socket_addr, e);
-        TofuError::Other(anyhow!("TCP connection failed: {}", e))
-    })?;
+    let sock = tcp_connect(address).await?;
 
     let connector = TlsConnector::from(Arc::new(config));
 
@@ -238,28 +245,18 @@ async fn connect_with_tofu(
     }
 }
 
-/// Check that the connection actually connects to an Electrum server and the server is on the right
-/// network.
-async fn check_conn<R, W>(rh: R, wh: W, genesis_hash: BlockHash) -> anyhow::Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    use bdk_electrum_streaming::electrum_streaming_client::request;
-
-    let resp = one_request(rh, wh, request::Header { height: 0 }).await?;
-    if genesis_hash != resp.header.block_hash() {
-        return Err(anyhow!("Electrum server is on a different network"));
-    }
-    Ok(())
-}
-
 impl Conn {
+    /// Check that this is an Electrum server and that it is on the right network.
+    async fn check_network(&mut self, genesis_hash: BlockHash) -> anyhow::Result<()> {
+        let genesis = self.request(request::Header { height: 0 }).await?;
+        if genesis_hash != genesis.header.block_hash() {
+            return Err(WrongNetwork.into());
+        }
+        Ok(())
+    }
+
     /// Send one request on this connection and wait for its response.
-    pub async fn request<Req>(&mut self, req: Req) -> anyhow::Result<Req::Response>
-    where
-        Req: bdk_electrum_streaming::electrum_streaming_client::Request,
-    {
+    pub async fn request<Req: Request>(&mut self, req: Req) -> anyhow::Result<Req::Response> {
         match self {
             Conn::Tcp((rh, wh)) => one_request(rh, wh, req).await,
             Conn::Ssl((rh, wh)) => one_request(rh, wh, req).await,
@@ -267,49 +264,170 @@ impl Conn {
     }
 }
 
-async fn one_request<Req, R, W>(rh: R, mut wh: W, req: Req) -> anyhow::Result<Req::Response>
+async fn one_request<Req, R, W>(mut rh: R, mut wh: W, req: Req) -> anyhow::Result<Req::Response>
 where
-    Req: bdk_electrum_streaming::electrum_streaming_client::Request,
-    R: tokio::io::AsyncRead + Unpin,
+    Req: Request,
+    R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use bdk_electrum_streaming::electrum_streaming_client as client;
-    use client::RawNotificationOrResponse;
-    use futures::io::BufReader;
-    use tokio_util::compat::TokioAsyncReadCompatExt;
-
     let req_id = rand::random::<u32>();
     client::io::tokio_write(&mut wh, client::RawRequest::from_request(req_id, req)).await?;
 
-    let mut read_stream = client::io::ReadStreamer::new(BufReader::new(rh.compat()));
-    let raw_resp = match read_stream
-        .next()
-        .await
-        .ok_or(anyhow!("failed to get response from server"))??
-    {
-        RawNotificationOrResponse::Notification(_) => {
-            return Err(anyhow!("Received unexpected notification from server"))
+    let answer = loop {
+        let mut line = Vec::new();
+        if rh.read_until(b'\n', &mut line).await? == 0 {
+            return Err(anyhow!("failed to get response from server"));
         }
-        RawNotificationOrResponse::Response(raw_resp) => raw_resp,
+        let messages: MaybeBatch<RawNotificationOrResponse> =
+            client::serde_json::from_slice(&line)?;
+        // Anything else is a notification, or the answer to a request nobody waits for.
+        let answer = messages
+            .into_vec()
+            .into_iter()
+            .find_map(|message| match message {
+                RawNotificationOrResponse::Response(answer) if answer.id == req_id => Some(answer),
+                _ => None,
+            });
+        if let Some(answer) = answer {
+            break answer;
+        }
     };
 
-    if raw_resp.id != req_id {
-        return Err(anyhow!(
-            "Response id {} does not match request id {}",
-            raw_resp.id,
-            req_id
-        ));
-    }
-
-    let raw_val = raw_resp
+    let value = answer
         .result
         .map_err(|err| anyhow!("Server responded with error: {err}"))?;
-    Ok(client::serde_json::from_value(raw_val)?)
+    Ok(client::serde_json::from_value(value)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitcoin::conn_loop::tests::{
+        loopback_certificate, read_request, reply, signet_genesis, signet_genesis_header_hex,
+        signet_trust_store, signet_trust_store_in,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn answer_genesis(mut sock: impl AsyncRead + AsyncWrite + Unpin) {
+        while let Some((_, id)) = read_request(&mut sock).await {
+            reply(
+                &mut sock,
+                &id,
+                &format!("\"{}\"", signet_genesis_header_hex()),
+            )
+            .await;
+        }
+    }
+
+    /// A signet server on `ip`, over TLS or plain TCP. Returns its port.
+    async fn spawn_genesis_server(ip: &str, tls: bool) -> u16 {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (certificate, key) = loopback_certificate();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                if !tls {
+                    tokio::spawn(answer_genesis(sock));
+                } else if let Ok(sock) = acceptor.accept(sock).await {
+                    tokio::spawn(answer_genesis(sock));
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn connects_over_tcp_to_ipv4_ipv6_and_names() {
+        for (bind, host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "[::1]"),
+            ("127.0.0.1", "localhost"),
+        ] {
+            let port = spawn_genesis_server(bind, false).await;
+            let url = format!("tcp://{host}:{port}");
+            let certs = signet_trust_store().snapshot();
+            if let Err(err) = Conn::new(signet_genesis(), &url, TIMEOUT, &certs).await {
+                panic!("{url}: {err:?}");
+            }
+        }
+    }
+
+    /// The first connection asks about the certificate; once it is trusted for the url, the next
+    /// one goes through.
+    #[tokio::test]
+    async fn connects_over_tls_to_ipv4_ipv6_and_names_once_trusted() {
+        for (bind, host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "[::1]"),
+            ("::1", "[0:0:0:0:0:0:0:1]"),
+            ("127.0.0.1", "localhost"),
+        ] {
+            let port = spawn_genesis_server(bind, true).await;
+            let url = format!("ssl://{host}:{port}");
+            let mut db = rusqlite::Connection::open_in_memory().unwrap();
+            let trust = signet_trust_store_in(&mut db);
+
+            let refused = Conn::new(signet_genesis(), &url, TIMEOUT, &trust.snapshot()).await;
+            let Err(TofuError::NotTrusted(cert)) = refused else {
+                panic!(
+                    "{url}: expected a certificate prompt, got {:?}",
+                    refused.err()
+                );
+            };
+            trust.trust(&mut db, &url, cert.certificate_der).unwrap();
+
+            let trusted = Conn::new(signet_genesis(), &url, TIMEOUT, &trust.snapshot()).await;
+            if let Err(err) = trusted {
+                panic!("{url}: {err:?}");
+            }
+        }
+    }
+
+    /// Notifications may arrive at any time once something is subscribed, also in the same packet
+    /// as an answer.
+    #[tokio::test]
+    async fn answers_are_matched_by_id_among_notifications() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("tcp://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let header = signet_genesis_header_hex();
+            let notification = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.headers.subscribe\",\"params\":[{{\"height\":1,\"hex\":\"{header}\"}}]}}\n"
+            );
+            while let Some((_, id)) = read_request(&mut sock).await {
+                let other = id.parse::<u32>().unwrap().wrapping_add(1);
+                let answer = |id: &str, result: &str| {
+                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\"{result}\"}}\n")
+                };
+                let packet = [
+                    notification.clone(),
+                    answer(&other.to_string(), "not yours"),
+                    answer(&id, &header),
+                    notification.clone(),
+                ]
+                .concat();
+                sock.write_all(packet.as_bytes()).await.unwrap();
+            }
+        });
+        let certs = signet_trust_store().snapshot();
+        let mut conn = Conn::new(signet_genesis(), &url, TIMEOUT, &certs)
+            .await
+            .expect("the genesis answer was among the messages");
+        use bdk_electrum_streaming::electrum_streaming_client::request;
+        for _ in 0..3 {
+            let answer = conn.request(request::Header { height: 0 }).await.unwrap();
+            assert_eq!(answer.header.block_hash(), signet_genesis());
+        }
+    }
 
     #[tokio::test]
     #[ignore] // requires network
