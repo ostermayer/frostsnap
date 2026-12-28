@@ -124,7 +124,8 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
       ),
     );
 
-    final Widget feerateTextOrInput;
+    final textScale = MediaQuery.textScalerOf(context).scale(1);
+
     if (eta != null) {
       final estimateFeerate =
           switch (eta) {
@@ -133,61 +134,86 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
             Eta.high => estimates?.high,
           } ??
           '~';
-      feerateTextOrInput = Padding(
-        padding: EdgeInsets.only(right: 16.0),
-        child: Text.rich(
-          TextSpan(
-            children: [
-              TextSpan(text: '$estimateFeerate '),
-              TextSpan(
-                text: ' sat/vB',
-                style: TextStyle(
-                  fontSize: theme.textTheme.labelMedium!.fontSize,
-                ),
-              ),
-            ],
-          ),
+      final feerateText = Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(text: '$estimateFeerate '),
+            TextSpan(
+              text: ' sat/vB',
+              style: TextStyle(fontSize: theme.textTheme.labelMedium!.fontSize),
+            ),
+          ],
         ),
       );
-    } else {
-      feerateTextOrInput = Column(
+
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final innerWidth = constraints.maxWidth - 32.0;
+          final fitsSideBySide = innerWidth >= 210.0 * textScale;
+          return ListTile(
+            enabled: estimates != null,
+            onTap: () => _onTapTile(context, eta),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.all(Radius.circular(16)),
+            ),
+            selected: isSelected,
+            leading: leadingIcon,
+            title: timeText,
+            subtitle: fitsSideBySide ? null : feerateText,
+            trailing: fitsSideBySide
+                ? Padding(
+                    padding: EdgeInsets.only(right: 16.0),
+                    child: feerateText,
+                  )
+                : null,
+            leadingAndTrailingTextStyle: theme.textTheme.titleMedium,
+            subtitleTextStyle: theme.textTheme.titleMedium,
+            contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+          );
+        },
+      );
+    }
+
+    Widget buildCustomInput({double? width}) {
+      final field = TextField(
+        controller: customFeerateController,
+        focusNode: customFeerateFocusNode,
+        textAlign: TextAlign.right,
+        // Highlight on tap.
+        onTap: () => customFeerateController.selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: customFeerateController.text.length,
+        ),
+        // Reset error when user is actively changing the value.
+        onChanged: (_) {
+          if (customFeerateError != null) {
+            setState(() => customFeerateError = null);
+          }
+        },
+        onSubmitted: (text) => _onSubmitCustomFeerate(context, text),
+        enabled: isSelected,
+        decoration: InputDecoration(
+          suffixText: ' sat/vB',
+          suffixStyle: theme.textTheme.labelMedium,
+          border: OutlineInputBorder(),
+          errorText: customFeerateError,
+          errorMaxLines: 2,
+        ),
+        keyboardType: TextInputType.numberWithOptions(
+          signed: false,
+          decimal: true,
+        ),
+        inputFormatters: [
+          FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*$')),
+        ],
+      );
+
+      return Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.end,
         spacing: 8.0,
         children: [
-          SizedBox(
-            width: 150,
-            child: TextField(
-              controller: customFeerateController,
-              focusNode: customFeerateFocusNode,
-              textAlign: TextAlign.right,
-              // Highlight on tap.
-              onTap: () => customFeerateController.selection = TextSelection(
-                baseOffset: 0,
-                extentOffset: customFeerateController.text.length,
-              ),
-              // Reset error when user is actively changing the value.
-              onChanged: (_) {
-                if (customFeerateError != null)
-                  setState(() => customFeerateError = null);
-              },
-              onSubmitted: (text) => _onSubmitCustomFeerate(context, text),
-              enabled: isSelected,
-              decoration: InputDecoration(
-                suffixText: ' sat/vB',
-                suffixStyle: theme.textTheme.labelMedium,
-                border: OutlineInputBorder(),
-                errorText: customFeerateError,
-              ),
-              keyboardType: TextInputType.numberWithOptions(
-                signed: false,
-                decimal: true,
-              ),
-              inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*$')),
-              ],
-            ),
-          ),
+          if (width != null) SizedBox(width: width, child: field) else field,
           if (isSelected)
             FilledButton(
               onPressed: () =>
@@ -198,40 +224,63 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
       );
     }
 
-    if (eta == null && isSelected) {
-      return InkWell(
-        onTap: () => _onTapTile(context, eta),
-        borderRadius: BorderRadius.all(Radius.circular(16)),
-        child: Container(
-          padding: EdgeInsets.symmetric(vertical: 8, horizontal: 16),
-          decoration: BoxDecoration(
-            color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.3),
-            borderRadius: BorderRadius.all(Radius.circular(16)),
-          ),
-          child: Row(
-            children: [
-              leadingIcon,
-              SizedBox(width: 16),
-              Expanded(child: timeText),
-              feerateTextOrInput,
-            ],
-          ),
-        ),
-      );
-    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final innerWidth = constraints.maxWidth - 32.0;
+        final desiredFieldWidth = (150.0 * textScale).clamp(150.0, 260.0);
+        final minFieldWidth = (136.0 * textScale).clamp(136.0, 260.0);
+        final labelNeed = 68.0 * textScale;
+        final availableForField = innerWidth - 24.0 - 16.0 - labelNeed;
+        final fitsSideBySide = availableForField >= minFieldWidth;
+        final fieldWidth = availableForField.clamp(
+          minFieldWidth,
+          desiredFieldWidth,
+        );
+        final styledLabel = DefaultTextStyle.merge(
+          style: theme.textTheme.bodyLarge,
+          child: timeText,
+        );
 
-    return ListTile(
-      enabled: eta == null || estimates != null,
-      onTap: () => _onTapTile(context, eta),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(16)),
-      ),
-      selected: isSelected,
-      leading: leadingIcon,
-      title: timeText,
-      trailing: feerateTextOrInput,
-      leadingAndTrailingTextStyle: theme.textTheme.titleMedium,
-      contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+        return InkWell(
+          onTap: () => _onTapTile(context, eta),
+          borderRadius: BorderRadius.all(Radius.circular(16)),
+          child: Container(
+            padding: EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+            decoration: isSelected
+                ? BoxDecoration(
+                    color: theme.colorScheme.secondaryContainer.withValues(
+                      alpha: 0.3,
+                    ),
+                    borderRadius: BorderRadius.all(Radius.circular(16)),
+                  )
+                : null,
+            child: fitsSideBySide
+                ? Row(
+                    children: [
+                      leadingIcon,
+                      SizedBox(width: 16),
+                      Expanded(child: styledLabel),
+                      buildCustomInput(width: fieldWidth),
+                    ],
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 12.0,
+                    children: [
+                      Row(
+                        children: [
+                          leadingIcon,
+                          SizedBox(width: 16),
+                          Expanded(child: styledLabel),
+                        ],
+                      ),
+                      buildCustomInput(),
+                    ],
+                  ),
+          ),
+        );
+      },
     );
   }
 
@@ -249,23 +298,29 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
         borderRadius: BorderRadius.circular(4.0),
       ),
       onTap: widget.rates.refresh,
-      child: SizedBox(
-        height: 32.0,
-        width: 192.0,
-        child: Center(
-          child: AnimatedCrossFade(
-            firstChild: LinearProgressIndicator(
-              borderRadius: BorderRadius.circular(4.0),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 32.0),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16.0),
+          child: Center(
+            child: AnimatedCrossFade(
+              firstChild: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 192.0),
+                child: LinearProgressIndicator(
+                  borderRadius: BorderRadius.circular(4.0),
+                ),
+              ),
+              secondChild: Text(
+                'Pull down or tap to refresh.',
+                textAlign: TextAlign.center,
+                softWrap: true,
+                style: theme.textTheme.labelSmall,
+              ),
+              crossFadeState: state.isRefreshingConfirmationEstimates()
+                  ? CrossFadeState.showFirst
+                  : CrossFadeState.showSecond,
+              duration: Durations.medium2,
             ),
-            secondChild: Text(
-              'Pull down or tap to refresh.',
-              softWrap: true,
-              style: theme.textTheme.labelSmall,
-            ),
-            crossFadeState: state.isRefreshingConfirmationEstimates()
-                ? CrossFadeState.showFirst
-                : CrossFadeState.showSecond,
-            duration: Durations.medium2,
           ),
         ),
       ),

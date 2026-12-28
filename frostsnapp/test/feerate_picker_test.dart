@@ -6,19 +6,30 @@ import 'package:frostsnap/wallet_send_feerate_picker.dart';
 
 import 'support/fee_fakes.dart';
 import 'support/server_fakes.dart';
+import 'support/server_scenes.dart';
 
 const _late = 'Can\'t get fee rates: the server did not answer in time.';
 
 void main() {
+  late final ThemeData theme;
   late FakeBuildTxState state;
   late FeeRates rates;
+
+  setUpAll(() async {
+    theme = await loadAppTheme();
+  });
 
   setUp(() {
     state = FakeBuildTxState();
     rates = FeeRates(state);
   });
 
-  Future<void> open(WidgetTester tester) async {
+  Future<void> open(
+    WidgetTester tester, {
+    Size size = phone,
+    double textScale = 1.0,
+    ThemeData? dialogTheme,
+  }) async {
     await pumpPage(
       tester,
       FakeSettings(publicServer),
@@ -31,6 +42,9 @@ void main() {
           child: const Text('open'),
         ),
       ),
+      size: size,
+      textScale: textScale,
+      theme: dialogTheme,
     );
     await tester.tapText('open');
   }
@@ -85,4 +99,89 @@ void main() {
     await fail(tester);
     await refresh;
   });
+
+  for (final size in const [Size(360, 800), Size(390, 844), Size(1280, 800)]) {
+    for (final textScale in const [1.0, 1.3, 2.0]) {
+      testWidgets(
+        'fits at width ${size.width.toInt()} and text scale $textScale',
+        (tester) async {
+          state.estimates = const ConfirmationEstimates(
+            lastRefresh: 0,
+            low: 1.5,
+            medium: 12.5,
+            high: 125.0,
+          );
+          await open(
+            tester,
+            size: size,
+            textScale: textScale,
+            dialogTheme: theme,
+          );
+          expect(tester.takeException(), isNull);
+
+          final dialogRect = tester.getRect(find.byType(Dialog));
+
+          // The refresh hint must not be clipped by a fixed-height box.
+          final refreshFinder = find.text('Pull down or tap to refresh.');
+          final refreshRect = tester.getRect(refreshFinder);
+          final crossFadeRect = tester.getRect(find.byType(AnimatedCrossFade));
+          expect(
+            refreshRect.bottom,
+            lessThanOrEqualTo(crossFadeRect.bottom + 0.5),
+          );
+          expect(refreshRect.left, greaterThanOrEqualTo(dialogRect.left));
+          expect(refreshRect.right, lessThanOrEqualTo(dialogRect.right));
+
+          // The custom label and field must fit inside the dialog without
+          // squeezing labels into broken words or vertical letter towers.
+          final customFinder = find.text('Custom');
+          final fieldFinder = find.byType(TextField);
+          final customRect = tester.getRect(customFinder);
+          final fieldRect = tester.getRect(fieldFinder);
+          expect(customRect.right, lessThanOrEqualTo(dialogRect.right));
+          expect(customRect.height, lessThan(40 * textScale));
+          expect(fieldRect.right, lessThanOrEqualTo(dialogRect.right));
+
+          final etaRect = tester.getRect(find.text('10 min ETA'));
+          expect(etaRect.right, lessThanOrEqualTo(dialogRect.right));
+          expect(etaRect.height, lessThan(60 * textScale));
+
+          if (textScale == 1.0) {
+            // At normal text size, the Custom label stays beside the field.
+            expect(customRect.right, lessThanOrEqualTo(fieldRect.left));
+            expect(customRect.top, lessThan(fieldRect.bottom));
+            expect(customRect.bottom, greaterThan(fieldRect.top));
+          }
+
+          // Select Custom, check invalid input error and Confirm button fit.
+          await tester.tapText('Custom');
+          expect(tester.takeException(), isNull);
+          expect(
+            tester.getRect(fieldFinder).right,
+            lessThanOrEqualTo(dialogRect.right),
+          );
+          expect(
+            tester.getRect(find.text('Confirm')).right,
+            lessThanOrEqualTo(dialogRect.right),
+          );
+
+          await tester.enterText(fieldFinder, '1.2.3');
+          await tester.tapText('Confirm');
+          expect(tester.takeException(), isNull);
+          expect(find.text('Invalid feerate'), findsOneWidget);
+          expect(
+            tester.getRect(find.text('Invalid feerate')).right,
+            lessThanOrEqualTo(dialogRect.right),
+          );
+
+          // Valid custom rate still submits cleanly.
+          await tester.enterText(fieldFinder, '2.5');
+          await tester.tapText('Confirm');
+          expect(tester.takeException(), isNull);
+          expect(state.target, const ConfirmationTarget.custom(2.5));
+          expect(find.byType(FeeRatePickerDialog), findsNothing);
+        },
+      );
+    }
+  }
 }
