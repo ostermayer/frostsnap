@@ -2,7 +2,7 @@
 //! compared with the known public servers all come from this one reading, so they can't disagree.
 //! So does what we say about the way to the server.
 use anyhow::{anyhow, Context, Result};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// How far away a server is, going by its address. It decides who could read or change what is sent
 /// to it without encryption.
@@ -17,8 +17,7 @@ pub enum Reach {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerAddress {
     pub tls: bool,
-    /// A name, or an IP address without brackets in its shortest form, as the TLS handshake
-    /// names it.
+    /// The one spelling of the host, by [`canonical_host`].
     pub host: String,
     pub port: u16,
 }
@@ -34,37 +33,27 @@ impl ServerAddress {
             "tcp" => false,
             _ => return Err(anyhow!("unknown url scheme '{scheme}'")),
         };
+        const IPV6_FORM: &str = "an IPv6 address must be written like [::1]:50001";
         let (host, port) = match address.strip_prefix('[') {
-            Some(rest) => rest
-                .split_once("]:")
-                .context("an IPv6 address must be written like [::1]:50001")?,
-            None => address
-                .rsplit_once(':')
-                .context("the address needs a port, like example.com:50001")?,
+            Some(rest) => {
+                let (ip, port) = rest.split_once("]:").context(IPV6_FORM)?;
+                let ip = ip.parse::<Ipv6Addr>().ok().context(IPV6_FORM)?;
+                (ip.to_string(), port)
+            }
+            None => {
+                let (host, port) = address
+                    .rsplit_once(':')
+                    .context("the address needs a port, like example.com:50001")?;
+                if host.contains(':') {
+                    return Err(anyhow!(IPV6_FORM));
+                }
+                (canonical_host(host)?, port)
+            }
         };
-        if host.is_empty() {
-            return Err(anyhow!("the address has no host"));
+        match port.parse() {
+            Ok(port) if port != 0 => Ok(Self { tls, host, port }),
+            _ => Err(anyhow!("the port must be a number from 1 to 65535")),
         }
-        if host.contains(':') && !address.starts_with('[') {
-            return Err(anyhow!("an IPv6 address must be written like [::1]:50001"));
-        }
-        Ok(Self {
-            tls,
-            host: host
-                .parse::<IpAddr>()
-                .map_or_else(|_| host.to_string(), |ip| ip.to_string()),
-            port: port.parse().with_context(|| format!("bad port '{port}'"))?,
-        })
-    }
-
-    /// Whether both name the same host, however the name is written.
-    pub fn same_host(&self, other: &Self) -> bool {
-        self.name() == other.name()
-    }
-
-    /// A final dot only marks a name as complete.
-    fn name(&self) -> String {
-        self.host.trim_end_matches('.').to_ascii_lowercase()
     }
 
     pub fn is_ip(&self) -> bool {
@@ -74,7 +63,39 @@ impl ServerAddress {
     pub fn reach(&self) -> Reach {
         match self.host.parse::<IpAddr>() {
             Ok(ip) => reach_of_ip(ip.to_canonical()),
-            Err(_) => reach_of_name(&self.name()),
+            Err(_) => reach_of_name(&self.host),
+        }
+    }
+}
+
+/// The one spelling of `host`, which is a name or an IP address without brackets: an IP address in
+/// its shortest form, and a name in lower case without the final dot that only marks it as
+/// complete. The TLS handshake names the host in this spelling too.
+pub fn canonical_host(host: &str) -> Result<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    if host.split('.').any(str::is_empty) {
+        return Err(anyhow!("the address has no complete host name"));
+    }
+    let is_allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if !host.chars().all(is_allowed) {
+        return Err(anyhow!(
+            "a host name can only have the letters a to z, digits, dots, - and _"
+        ));
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+/// The canonical url, which [`ServerAddress::parse`] reads back.
+impl std::fmt::Display for ServerAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = if self.tls { "ssl" } else { "tcp" };
+        if self.host.contains(':') {
+            write!(f, "{scheme}://[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{scheme}://{}:{}", self.host, self.port)
         }
     }
 }
@@ -125,6 +146,9 @@ mod tests {
             ("tcp://[fd00:0:0::0001]:50001", false, "fd00::1", 50001),
             ("node.local:50001", false, "node.local", 50001),
             (" SSL://node.local:50002 \n", true, "node.local", 50002),
+            ("tcp://Node.Example.:50001", false, "node.example", 50001),
+            ("tcp://my_node-2:50001", false, "my_node-2", 50001),
+            ("tcp://192.168.1.5.:50001", false, "192.168.1.5", 50001),
         ] {
             assert_eq!(parsed(url), (tls, host.to_string(), port), "{url}");
         }
@@ -144,22 +168,31 @@ mod tests {
             "http://node.local:80",
             "tcp://node.local:99999",
             "tcp://node.local:50001/path",
+            "tcp://node.local:0",
+            "tcp://node.local..:50001",
+            "tcp://.:50001",
+            "tcp://node local:50001",
+            "tcp://node\u{202e}.local:50001",
+            "tcp://node\u{0}.local:50001",
+            "tcp://n\u{f6}de.local:50001",
+            "tcp://user@node.local:50001",
+            "tcp://[node.local]:50001",
+            "tcp://[192.168.1.5]:50001",
         ] {
             assert!(ServerAddress::parse(url).is_err(), "{url} was accepted");
         }
     }
 
     #[test]
-    fn the_same_host_is_recognised_however_it_is_written() {
-        let server = ServerAddress::parse("ssl://electrum.example:50002").unwrap();
-        for (url, same) in [
-            ("ELECTRUM.example:50001", true),
-            ("tcp://electrum.example.:50002 ", true),
-            ("ssl://other.example:50002", false),
-            ("ssl://electrum.example.org:50002", false),
+    fn an_address_has_one_spelling() {
+        for (url, canonical) in [
+            (" Node.Example.:050001 ", "tcp://node.example:50001"),
+            ("SSL://[FD00:0::1]:50002", "ssl://[fd00::1]:50002"),
+            ("192.168.1.5:50001", "tcp://192.168.1.5:50001"),
         ] {
-            let other = ServerAddress::parse(url).unwrap();
-            assert_eq!(server.same_host(&other), same, "{url}");
+            let address = ServerAddress::parse(url).unwrap();
+            assert_eq!(address.to_string(), canonical);
+            assert_eq!(ServerAddress::parse(canonical).unwrap(), address);
         }
     }
 

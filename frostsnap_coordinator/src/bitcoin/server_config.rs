@@ -50,19 +50,18 @@ impl PublicServers {
     pub fn contains(&self, url: &str) -> bool {
         ServerAddress::parse(url).is_ok_and(|address| {
             self.0.iter().any(|public| {
-                public.same_host(&address) && (!public.is_ip() || public.port == address.port)
+                public.host == address.host && (!public.is_ip() || public.port == address.port)
             })
         })
     }
 
     /// Take `url` as the address of the user's own node.
     pub fn own_node(&self, url: &str) -> Result<OwnNode> {
-        let url = url.trim();
-        ServerAddress::parse(url)?;
-        if self.contains(url) {
+        let url = ServerAddress::parse(url)?.to_string();
+        if self.contains(&url) {
             return Err(anyhow!("{url} is a public server, not your own node"));
         }
-        Ok(OwnNode(url.to_string()))
+        Ok(OwnNode(url))
     }
 
     /// Take what the user typed as the address of their node. `tls` says whether to encrypt if
@@ -77,7 +76,7 @@ impl PublicServers {
     }
 }
 
-/// The address of the user's own node. Made only by [`PublicServers::own_node`].
+/// The canonical url of the user's own node. Made only by [`PublicServers::own_node`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnNode(String);
 
@@ -100,10 +99,7 @@ impl OwnNode {
 
     /// Whether `url` leads to this node, however its host is written.
     pub(crate) fn is_at(&self, url: &str) -> bool {
-        let node = self.address();
-        ServerAddress::parse(url).is_ok_and(|other| {
-            node.same_host(&other) && (node.tls, node.port) == (other.tls, other.port)
-        })
+        ServerAddress::parse(url).is_ok_and(|other| self.address() == other)
     }
 
     /// Whether both are the same port, reached the same way, whatever the host.
@@ -305,12 +301,12 @@ mod tests {
         ] {
             assert!(public.own_node(url).is_err(), "{url} was accepted");
         }
-        for url in [
-            "tcp://10.0.0.9:2",
-            "ssl://[::1]:50002",
-            "umbrel.local:50001",
+        for (url, saved) in [
+            ("tcp://10.0.0.9:2", "tcp://10.0.0.9:2"),
+            ("ssl://[::1]:50002", "ssl://[::1]:50002"),
+            (" Umbrel.local.:50001", "tcp://umbrel.local:50001"),
         ] {
-            assert_eq!(public.own_node(url).unwrap().url(), url);
+            assert_eq!(public.own_node(url).unwrap().url(), saved);
         }
         assert!(public.own_node("not a url").is_err());
     }

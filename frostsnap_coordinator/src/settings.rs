@@ -122,6 +122,10 @@ impl ServerRow {
 
     fn read(self, network: bitcoin::Network, value: Option<String>) -> Result<Mutation> {
         let value = value.ok_or_else(|| anyhow!("the value is not text"))?;
+        let is_url = matches!(self, Self::Primary | Self::Backup | Self::FormerPrimary);
+        if is_url {
+            ServerAddress::parse(&value)?;
+        }
         Ok(match self {
             ServerRow::Mode => Mutation::SetServerMode {
                 network,
@@ -252,10 +256,13 @@ impl Settings {
     /// The primary server to offer when the user goes from their own node to public servers: the
     /// one they had before, or else the default.
     pub fn public_electrum_server(&self, network: bitcoin::Network) -> String {
+        let own_node = self.server_modes.get(&network) == Some(&ServerMode::OwnNode);
+        let may_be_public =
+            |url: &&String| self.public_servers.contains(url) || (!own_node && is_on_internet(url));
         let former = self.former_electrum_servers.get(&network);
-        let current = self.electrum_servers.get(&network);
+        let current = self.electrum_servers.get(&network).filter(may_be_public);
         former
-            .or(current.filter(|url| self.public_servers.contains(url)))
+            .or(current)
             .cloned()
             .unwrap_or_else(|| default_electrum_server(network).to_string())
     }
@@ -269,10 +276,14 @@ impl Settings {
             return BlockExplorer::None;
         }
         let chosen = self.block_explorers.get(&network).cloned();
-        chosen.unwrap_or_else(|| match self.electrum_config(network) {
+        let explorer = chosen.unwrap_or_else(|| match self.electrum_config(network) {
             ElectrumConfig::Public { .. } => BlockExplorer::default(),
             ElectrumConfig::OwnNode { .. } | ElectrumConfig::Held(_) => BlockExplorer::None,
-        })
+        });
+        match explorer.tx_url_base(network) {
+            Some(_) => explorer,
+            None => BlockExplorer::None,
+        }
     }
 
     pub fn set_block_explorer(
@@ -303,15 +314,16 @@ impl Settings {
         if before.mode() != Some(ServerMode::OwnNode) {
             self.set_block_explorer(network, BlockExplorer::None, mutations);
         }
-        if let ElectrumConfig::Public { primary: url, .. } = before {
-            let is_public =
-                ServerAddress::parse(&url).is_ok_and(|address| address.reach() == Reach::Internet);
-            if is_public && !node.is_at(&url) {
-                self.mutate(
-                    Mutation::SetFormerElectrumServer { network, url },
-                    mutations,
-                );
-            }
+        let former = match before {
+            ElectrumConfig::Public { primary, .. } => Some(primary),
+            ElectrumConfig::Held(_) => Some(self.public_electrum_server(network)),
+            ElectrumConfig::OwnNode { .. } => None,
+        };
+        if let Some(url) = former.filter(|url| is_on_internet(url) && !node.is_at(url)) {
+            self.mutate(
+                Mutation::SetFormerElectrumServer { network, url },
+                mutations,
+            );
         }
         let url = node.url().to_string();
         let mode = ServerMode::OwnNode;
@@ -329,12 +341,13 @@ impl Settings {
         primary: String,
         backup: String,
         mutations: &mut Vec<Mutation>,
-    ) {
+    ) -> Result<()> {
         let mode = ServerMode::Public;
         let enabled = ElectrumEnabled::All;
         self.mutate(Mutation::SetServerMode { network, mode }, mutations);
-        self.set_server_urls(network, Some(primary), Some(backup), mutations);
+        self.set_server_urls(network, Some(primary), Some(backup), mutations)?;
         self.mutate(Mutation::SetElectrumEnabled { network, enabled }, mutations);
+        Ok(())
     }
 
     /// Answer the upgrade question with "keep the public backup".
@@ -361,8 +374,7 @@ impl Settings {
         mutations: &mut Vec<Mutation>,
     ) -> Result<()> {
         self.record_public_mode(network, mutations)?;
-        self.set_server_urls(network, primary, backup, mutations);
-        Ok(())
+        self.set_server_urls(network, primary, backup, mutations)
     }
 
     pub fn set_electrum_enabled(
@@ -410,7 +422,11 @@ impl Settings {
         primary: Option<String>,
         backup: Option<String>,
         mutations: &mut Vec<Mutation>,
-    ) {
+    ) -> Result<()> {
+        // Nothing is written that could not be read again.
+        for url in primary.iter().chain(&backup) {
+            ServerAddress::parse(url)?;
+        }
         if let Some(url) = primary {
             self.mutate(Mutation::SetElectrumServer { network, url }, mutations);
         }
@@ -420,6 +436,7 @@ impl Settings {
                 mutations,
             );
         }
+        Ok(())
     }
 
     fn mutate(&mut self, mutation: Mutation, mutations: &mut Vec<Mutation>) {
@@ -461,6 +478,10 @@ impl Settings {
             }
         }
     }
+}
+
+fn is_on_internet(url: &str) -> bool {
+    ServerAddress::parse(url).is_ok_and(|address| address.reach() == Reach::Internet)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -702,6 +723,39 @@ mod test {
         assert_eq!(public(&regtest), ElectrumEnabled::All);
     }
 
+    /// Damage to an address is no reason to ask who may see the user's wallet.
+    #[test]
+    fn an_address_that_cannot_be_read_is_unreadable() {
+        let (primary, backup) = ("electrum_server_bitcoin", "backup_electrum_server_bitcoin");
+        for damaged in ["", "nonsense", "tcp://um\u{202e}brel:50001", "tcp://mine:0"] {
+            assert_eq!(config(&[(primary, damaged)], Bitcoin), UNREADABLE);
+            assert_eq!(config(&[(backup, damaged)], Bitcoin), UNREADABLE);
+            let own = [
+                ("server_mode_bitcoin", "own_node"),
+                (primary, MINE),
+                (backup, damaged),
+            ];
+            assert_eq!(config(&own, Bitcoin).mode(), Some(ServerMode::OwnNode));
+
+            let mut settings = Settings::default();
+            let (good, bad) = (MINE.to_string(), damaged.to_string());
+            let update = &mut vec![];
+            for (primary, backup) in [(&good, &bad), (&bad, &good)] {
+                settings
+                    .use_public_servers(Bitcoin, primary.clone(), backup.clone(), update)
+                    .unwrap_err();
+                settings
+                    .set_electrum_servers(
+                        Bitcoin,
+                        Some(primary.clone()),
+                        Some(backup.clone()),
+                        update,
+                    )
+                    .unwrap_err();
+            }
+        }
+    }
+
     #[test]
     fn an_own_node_row_without_a_node_is_unreadable() {
         let own = ("server_mode_signet", "own_node");
@@ -828,8 +882,7 @@ mod test {
 
             settings
                 .mutate_or_keep(&mut db, |s, update| {
-                    s.use_public_servers(Signet, MINE.into(), "tcp://b:1".into(), update);
-                    Ok(())
+                    s.use_public_servers(Signet, MINE.into(), "tcp://b:1".into(), update)
                 })
                 .unwrap();
             assert_eq!(
@@ -901,7 +954,11 @@ mod test {
     #[test]
     fn choosing_an_own_node_turns_transaction_links_off() {
         let my_explorer = BlockExplorer::custom("http://umbrel.local:3006/").unwrap();
-        for before in [None, Some("blockstream"), Some("mempool.space")] {
+        for before in [
+            None,
+            Some("custom:http://ex.example"),
+            Some("mempool.space"),
+        ] {
             let mut db = database(&[]);
             if let Some(before) = before {
                 let explorer = before.parse().unwrap();
@@ -933,8 +990,20 @@ mod test {
         change(&mut db, |s, u| s.use_own_node(Signet, MINE, u).unwrap());
         change(&mut db, |s, u| {
             s.use_public_servers(Signet, "tcp://p:1".into(), "tcp://b:1".into(), u)
+                .unwrap()
         });
         assert_eq!(explorer(&mut db), BlockExplorer::None);
+    }
+
+    #[test]
+    fn an_explorer_without_pages_for_the_network_is_none() {
+        for (network, rows) in [
+            (Regtest, &[][..]),
+            (Signet, &[("block_explorer_signet", "blockstream")]),
+        ] {
+            let settings = load(&mut database(rows));
+            assert_eq!(settings.block_explorer(network), BlockExplorer::None);
+        }
     }
 
     #[test]
@@ -993,13 +1062,26 @@ mod test {
         }
 
         let known = "ssl://mempool.space:60602";
-        for (primary, offered) in [(known, known), (theirs, default)] {
+        for (primary, offered) in [(known, known), (theirs, theirs), (MINE, default)] {
             let damaged = [
                 ("server_mode_signet", "damaged"),
                 ("electrum_server_signet", primary),
             ];
-            let settings = load(&mut database(&damaged));
+            let mut db = database(&damaged);
+            let mut offers = || load(&mut db).public_electrum_server(Signet);
+            assert_eq!(offers(), offered);
+            change(&mut db, |s, u| s.use_own_node(Signet, MINE, u).unwrap());
+            let settings = load(&mut db);
             assert_eq!(settings.public_electrum_server(Signet), offered);
         }
+
+        // The user's node may be on the Internet too, but it is not a public server.
+        let mut db = database(&[]);
+        change(&mut db, |s, u| s.use_own_node(Signet, theirs, u).unwrap());
+        assert_eq!(load(&mut db).public_electrum_server(Signet), default);
+        let question = [("electrum_server_signet", theirs)];
+        let mut db = database(&question);
+        change(&mut db, |s, u| s.use_own_node(Signet, theirs, u).unwrap());
+        assert_eq!(load(&mut db).public_electrum_server(Signet), default);
     }
 }

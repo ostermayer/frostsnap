@@ -240,8 +240,7 @@ impl Settings {
         backup: String,
     ) -> Result<()> {
         self.change_servers(network, |settings, update| {
-            settings.use_public_servers(network, primary, backup, update);
-            Ok(())
+            settings.use_public_servers(network, primary, backup, update)
         })
     }
 

@@ -403,6 +403,23 @@ mod tests {
         }
     }
 
+    /// A host written in another way is the same host, so another certificate there is a change
+    /// and not a first meeting.
+    #[tokio::test]
+    async fn a_changed_certificate_is_noticed_under_another_spelling() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let port = spawn_genesis_server("127.0.0.1", true).await;
+        signet_trust_store_in(&mut db)
+            .trust(&mut db, &format!("ssl://LocalHost:{port}"), vec![1])
+            .unwrap();
+        let certificates = signet_trust_store_in(&mut db).snapshot();
+        let url = format!("ssl://localhost.:{port}");
+        match Conn::new(signet_genesis(), &url, TIMEOUT, &certificates).await {
+            Err(TofuError::NotTrusted(certificate)) => assert!(certificate.is_changed),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+
     /// Notifications may arrive at any time once something is subscribed, also in the same packet
     /// as an answer.
     #[tokio::test]

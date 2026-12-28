@@ -523,8 +523,7 @@ fn a_failed_node_does_not_send_the_user_to_the_backup_first() {
             status.state == ChainStatusState::Disconnected
         });
     app.change(|settings, update| {
-        settings.use_public_servers(NETWORK, public.url.clone(), backup.url.clone(), update);
-        Ok(())
+        settings.use_public_servers(NETWORK, public.url.clone(), backup.url.clone(), update)
     })
     .unwrap();
     app.live
@@ -689,8 +688,7 @@ fn no_request_slips_past_a_switch() {
             std::thread::sleep(Duration::from_millis(20));
             let after = (public.accepted(), public.open());
             app.change(|s, update| {
-                s.use_public_servers(NETWORK, public.url.clone(), public.url.clone(), update);
-                Ok(())
+                s.use_public_servers(NETWORK, public.url.clone(), public.url.clone(), update)
             })
             .unwrap();
             std::thread::sleep(Duration::from_millis(5));

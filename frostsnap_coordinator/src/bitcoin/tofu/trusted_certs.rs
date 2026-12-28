@@ -2,13 +2,13 @@ use anyhow::Result;
 use bdk_chain::{bitcoin, rusqlite_impl::migrate_schema};
 use rusqlite::params;
 use rustls_pki_types::CertificateDer;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::verifier::CertificateExt;
 
-use crate::bitcoin::server_address::ServerAddress;
+use crate::bitcoin::server_address::{canonical_host, ServerAddress};
 use crate::persist::{Persist, Persisted};
 
 #[derive(Clone, Debug)]
@@ -21,7 +21,7 @@ pub struct TrustedCertificate {
 pub struct TrustedCertificates {
     /// The network this certificate store is for
     network: bitcoin::Network,
-    /// Maps server_url -> trusted certificate
+    /// Maps the canonical host -> trusted certificate
     certificates: HashMap<String, TrustedCertificate>,
 }
 
@@ -207,6 +207,7 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
             certificates: HashMap::new(),
         };
 
+        let mut disputed = HashSet::new();
         for cert_result in cert_iter {
             match cert_result {
                 Ok((server_url, cert)) => {
@@ -217,12 +218,30 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                         cert.added_at
                     );
                     // Directly insert to preserve the original added_at timestamp
-                    trusted_certs.certificates.insert(server_url, cert);
+                    match trusted_certs.certificates.entry(host_key(server_url)) {
+                        Entry::Vacant(free) => {
+                            free.insert(cert);
+                        }
+                        Entry::Occupied(other) => {
+                            if other.get().certificate != cert.certificate {
+                                disputed.insert(other.key().clone());
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("Failed to load trusted certificate: {:?}", e);
                 }
             }
+        }
+
+        // Which of them the user meant is not known, so they are asked again.
+        for host in disputed {
+            tracing::warn!(
+                host,
+                "Two trusted certificates for one host, trusting neither"
+            );
+            trusted_certs.certificates.remove(&host);
         }
 
         tracing::info!(
@@ -235,6 +254,7 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
     }
 
     fn persist_update(&self, conn: &mut rusqlite::Connection, update: Self::Update) -> Result<()> {
+        let db_tx = conn.transaction()?;
         for mutation in update {
             match mutation {
                 CertificateMutation::Add {
@@ -250,7 +270,8 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                         network
                     );
 
-                    conn.execute(
+                    delete_host(&db_tx, network, &server_url)?;
+                    db_tx.execute(
                         "INSERT OR REPLACE INTO fs_trusted_certificates
                          (network, server_url, certificate, added_at)
                          VALUES (?1, ?2, ?3, ?4)",
@@ -272,12 +293,7 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                         network
                     );
 
-                    let rows_affected = conn.execute(
-                        "DELETE FROM fs_trusted_certificates WHERE network = ?1 AND server_url = ?2",
-                        params![network.to_string(), server_url],
-                    )?;
-
-                    if rows_affected == 0 {
+                    if delete_host(&db_tx, network, &server_url)? == 0 {
                         tracing::warn!(
                             "Attempted to remove certificate for {} but it was not found",
                             server_url
@@ -286,8 +302,39 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                 }
             }
         }
+        db_tx.commit()?;
         Ok(())
     }
+}
+
+/// What a certificate saved under `host` is found by. Earlier versions saved the host as the user
+/// had written it.
+fn host_key(host: String) -> String {
+    canonical_host(&host).unwrap_or(host)
+}
+
+/// Delete the certificates of `host` under every spelling, and say how many there were.
+fn delete_host(
+    db: &rusqlite::Connection,
+    network: bitcoin::Network,
+    host: &str,
+) -> rusqlite::Result<usize> {
+    let network = network.to_string();
+    let mut stmt =
+        db.prepare("SELECT server_url FROM fs_trusted_certificates WHERE network = ?1")?;
+    let saved = stmt
+        .query_map([&network], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut deleted = 0;
+    for spelling in saved {
+        if host_key(spelling.clone()) == host_key(host.to_string()) {
+            deleted += db.execute(
+                "DELETE FROM fs_trusted_certificates WHERE network = ?1 AND server_url = ?2",
+                params![network, spelling],
+            )?;
+        }
+    }
+    Ok(deleted)
 }
 
 /// The trust store shared by everything that connects: the connection loop and the settings probe
@@ -329,7 +376,7 @@ impl TrustStore {
 fn host_of(server_url: &str) -> String {
     ServerAddress::parse(server_url)
         .map(|address| address.host)
-        .unwrap_or_else(|_| server_url.to_string())
+        .unwrap_or_else(|_| host_key(server_url.to_string()))
 }
 
 #[cfg(test)]
@@ -387,6 +434,52 @@ mod tests {
         let trusted = store.snapshot();
         assert!(trusted.get_certificate_for_server("node").is_none());
         Ok(())
+    }
+
+    /// The certificates of `rows`, each saved by an earlier version of the app under its own
+    /// spelling of the host.
+    fn saved(rows: &[(&str, &[u8])]) -> rusqlite::Connection {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        TrustedCertificates::migrate(&mut db).unwrap();
+        for (host, certificate) in rows {
+            db.execute(
+                "INSERT INTO fs_trusted_certificates VALUES ('signet', ?1, ?2, 0)",
+                params![host, certificate],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn trusted(db: &mut rusqlite::Connection, host: &str) -> Option<Vec<u8>> {
+        let certificates = TrustedCertificates::load(db, bitcoin::Network::Signet).unwrap();
+        let certificate = certificates.get_certificate_for_server(host);
+        certificate.map(|certificate| certificate.to_vec())
+    }
+
+    #[test]
+    fn a_certificate_is_found_whatever_the_spelling_it_was_saved_under() {
+        let mut db = saved(&[("Node.Example.", &[1]), ("fd00:0::1", &[2])]);
+        assert_eq!(trusted(&mut db, "node.example"), Some(vec![1]));
+        assert_eq!(trusted(&mut db, "fd00::1"), Some(vec![2]));
+    }
+
+    #[test]
+    fn two_certificates_for_one_host_are_both_not_trusted_until_the_user_chooses() {
+        let mut db = saved(&[("Node.Example", &[1]), ("node.example", &[1])]);
+        assert_eq!(trusted(&mut db, "node.example"), Some(vec![1]));
+
+        let mut db = saved(&[
+            ("NODE.example", &[1]),
+            ("Node.Example", &[2]),
+            ("node.example", &[1]),
+        ]);
+        assert_eq!(trusted(&mut db, "node.example"), None);
+        let store = TrustStore::new(Persisted::new(&mut db, bitcoin::Network::Signet).unwrap());
+        store
+            .trust(&mut db, "ssl://Node.example:1", vec![3])
+            .unwrap();
+        assert_eq!(trusted(&mut db, "node.example"), Some(vec![3]));
     }
 
     #[test]
