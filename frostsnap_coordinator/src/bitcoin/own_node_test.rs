@@ -15,18 +15,24 @@ use crate::settings::{ElectrumEnabled, Mutation, ServerMode, Settings};
 use anyhow::Result;
 use bdk_chain::bitcoin::{consensus::encode::serialize_hex, constants::genesis_block, Network};
 use frostsnap_core::{schnorr_fun::fun::Point, tweak::BitcoinAccountKeychain, MasterAppkey};
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 const NETWORK: Network = Network::Signet;
 /// Far below every timeout, so work that ends within it was cancelled.
 const PROMPTLY: Duration = Duration::from_millis(700);
 /// For a connection that should not be there to show up.
 const A_MOMENT: Duration = Duration::from_millis(100);
+/// For what must happen, however busy the machine is.
+const PATIENTLY: Duration = Duration::from_secs(4);
+/// The request line of [`Server::mark`], which the app never sends.
+const MARK: &str = "mark";
 
 enum Answer {
     Result(String),
@@ -41,9 +47,9 @@ struct Server {
     url: String,
     accepted: Arc<AtomicUsize>,
     open: Arc<AtomicUsize>,
-    /// Who connected, in the order in which they did.
-    peers: Arc<Mutex<Vec<SocketAddr>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    /// Keeps the port of a server that is down from being given to anyone else.
+    _reserved: Option<Arc<TcpSocket>>,
 }
 
 impl Server {
@@ -53,19 +59,26 @@ impl Server {
             url: format!("tcp://{}", listener.local_addr().unwrap()),
             accepted: Arc::default(),
             open: Arc::default(),
-            peers: Arc::default(),
             requests: Arc::default(),
+            _reserved: None,
         };
         let answer = Arc::new(answer);
         let shared = server.clone();
         tokio::spawn(async move {
-            while let Ok((mut sock, peer)) = listener.accept().await {
-                shared.peers.lock().unwrap().push(peer);
+            while let Ok((sock, _)) = listener.accept().await {
                 let number = shared.accepted.fetch_add(1, Ordering::SeqCst);
                 shared.open.fetch_add(1, Ordering::SeqCst);
                 let (shared, answer) = (shared.clone(), answer.clone());
                 tokio::spawn(async move {
+                    // `read_request` reads byte by byte, which is too slow on a busy machine
+                    // without a buffer: the end of the connection would be seen late.
+                    let mut sock = tokio::io::BufReader::new(sock);
                     while let Some((request, id)) = read_request(&mut sock).await {
+                        if request == MARK {
+                            let reply = format!("{number}\n");
+                            let _ = sock.get_mut().write_all(reply.as_bytes()).await;
+                            continue;
+                        }
                         let body = match answer(number, &request) {
                             Answer::Result(result) => format!("\"result\":{result}"),
                             Answer::Error(message) => {
@@ -77,7 +90,7 @@ impl Server {
                         shared.requests.lock().unwrap().push(request);
                         if !body.is_empty() {
                             let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{body}}}\n");
-                            let _ = sock.write_all(line.as_bytes()).await;
+                            let _ = sock.get_mut().write_all(line.as_bytes()).await;
                         }
                     }
                     shared.open.fetch_sub(1, Ordering::SeqCst);
@@ -101,14 +114,16 @@ impl Server {
         Self::spawn(|_, _| Answer::Silence).await
     }
 
-    /// Nothing listens at its url.
+    /// Nothing listens at its url, and nothing else can while this server is kept.
     async fn down() -> Self {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         Self {
-            url: super::conn_loop::tests::refused_url().await,
+            url: format!("tcp://{}", socket.local_addr().unwrap()),
             accepted: Arc::default(),
             open: Arc::default(),
-            peers: Arc::default(),
             requests: Arc::default(),
+            _reserved: Some(Arc::new(socket)),
         }
     }
 
@@ -125,20 +140,18 @@ impl Server {
     /// however late the server is.
     fn mark(&self) -> usize {
         let address = self.url.strip_prefix("tcp://").unwrap();
-        let mark = std::net::TcpStream::connect(address).unwrap();
-        let me = mark.local_addr().unwrap();
-        let place = |server: &Self| {
-            let peers = server.peers.lock().unwrap();
-            // The system may give a port out again, so the last one is this one.
-            peers.iter().rposition(|peer| *peer == me)
-        };
-        self.wait_until("accepted the mark", |server| place(server).is_some());
-        place(self).unwrap()
+        let mut mark = TcpStream::connect_timeout(&address.parse().unwrap(), PATIENTLY).unwrap();
+        mark.set_read_timeout(Some(PATIENTLY)).unwrap();
+        mark.write_all(format!("{MARK}\n").as_bytes()).unwrap();
+        let mut number = String::new();
+        BufReader::new(mark)
+            .read_line(&mut number)
+            .expect("the server never answered the mark");
+        number.trim_end().parse().unwrap()
     }
 
     fn wait_until(&self, what: &str, pred: impl Fn(&Self) -> bool) {
-        let within = Duration::from_secs(4);
-        assert!(self.becomes(within, pred), "never {what}");
+        assert!(self.becomes(PATIENTLY, pred), "never {what}");
     }
 
     fn becomes(&self, within: Duration, pred: impl Fn(&Self) -> bool) -> bool {
@@ -215,6 +228,12 @@ impl App {
         assert!(start.elapsed() < PROMPTLY, "took {:?}", start.elapsed());
     }
 
+    fn turn_connections_off(&self) -> Result<()> {
+        self.change(|settings, update| {
+            settings.set_electrum_enabled(NETWORK, ElectrumEnabled::None, update)
+        })
+    }
+
     /// What the next start of the app would load.
     fn config_after_restart(&self) -> ElectrumConfig {
         let mut db = self.db.lock().unwrap();
@@ -253,6 +272,27 @@ impl App {
                     && [&status.primary_url, &status.backup_url][status.on_backup as usize]
                         == &server.url
             });
+    }
+}
+
+/// Ends the workers of a thread scope when dropped, also when the test fails. The scope waits for
+/// them, so without this a failed test would hang.
+struct StopWorkers<'a> {
+    app: &'a App,
+    stop: &'a AtomicBool,
+}
+
+impl Drop for StopWorkers<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Ends the fee requests, which nobody answers.
+        let turn_off = || self.app.turn_connections_off();
+        if std::thread::panicking() {
+            // A second panic would abort the process and hide the first.
+            let _ = catch_unwind(AssertUnwindSafe(turn_off));
+        } else {
+            turn_off().unwrap();
+        }
     }
 }
 
@@ -487,6 +527,7 @@ fn only_the_own_node_is_asked_if_it_is_syncing() {
     let app = App::start(&servers(&server, &server), &[]);
     app.open_a_wallet();
     app.wait_connected(&server);
+    server.wait_until("subscribed", |s| s.requests("headers.subscribe") > 0);
     std::thread::sleep(3 * super::chain_sync::test::TIP_CHECK_DELAY);
     assert_eq!(server.requests("headers.subscribe"), 1, "the session's own");
 
@@ -783,10 +824,7 @@ fn a_fee_request_never_waits_for_a_server_that_is_gone() {
 
     let waiting = ask();
     std::thread::sleep(A_MOMENT);
-    let off = |app: &App| {
-        app.change(|s, update| s.set_electrum_enabled(NETWORK, ElectrumEnabled::None, update))
-    };
-    off(&app).unwrap();
+    app.turn_connections_off().unwrap();
     waiting.recv_timeout(PROMPTLY).unwrap().unwrap_err();
     ask().recv_timeout(PROMPTLY).unwrap().unwrap_err();
 }
@@ -825,8 +863,12 @@ fn no_request_slips_past_a_switch() {
     let app = App::start(&servers(&public, &public), &[&public]);
     app.open_a_wallet();
     let candidate = app.public.own_node(&other.url).unwrap();
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let stop_workers = StopWorkers {
+            app: &app,
+            stop: &stop,
+        };
         for worker in 0..14 {
             let (client, stop) = (app.live.client.clone(), &stop);
             let (url, candidate) = (&public.url, &candidate);
@@ -862,10 +904,7 @@ fn no_request_slips_past_a_switch() {
             (later != 0 || !all_closed).then_some((later, all_closed))
         });
         app.use_own_node(&node);
-        stop.store(true, Ordering::SeqCst);
-        // Ends the fee requests, which nobody answers.
-        app.change(|s, update| s.set_electrum_enabled(NETWORK, ElectrumEnabled::None, update))
-            .unwrap();
+        drop(stop_workers);
         assert_eq!(slipped, None, "(connections after a switch, all closed)");
     });
     public.wait_until("closed", |public| public.open() == 0);
