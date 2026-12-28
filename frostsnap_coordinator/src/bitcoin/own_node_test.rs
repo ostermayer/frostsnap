@@ -709,6 +709,30 @@ fn switching_stops_the_test_of_another_node() {
     other.wait_until("closed", |other| other.open() == 0);
 }
 
+/// Also when the settings stay as they are, since the caller is promised that nothing else is
+/// connected to. The session with the node itself goes on.
+#[test]
+fn choosing_the_same_node_again_stops_the_test_of_another() {
+    let ((node, other), _servers) =
+        start_servers(|| async { (Server::quiet().await, Server::stalled().await) });
+    let app = App::start(&[], &[]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    app.wait_connected(&node);
+    let candidate = app.public.own_node(&other.url).unwrap();
+    let test = in_background({
+        let client = app.live.client.clone();
+        move || client.test_own_node(&candidate).unwrap()
+    });
+    other.wait_until("tested", |other| other.open() == 1);
+    app.use_own_node(&node);
+    let check = test.recv_timeout(PROMPTLY).unwrap();
+    assert!(matches!(check, NodeCheck::Failed(_)), "{check:?}");
+    other.wait_until("closed", |other| other.open() == 0);
+    std::thread::sleep(A_MOMENT);
+    assert_eq!((node.open(), node.accepted()), (1, 1), "the session ended");
+}
+
 /// Finds the nodes that answer without waiting for the one that doesn't, whatever the settings
 /// say, and asks them nothing about a wallet.
 #[test]

@@ -98,8 +98,12 @@ impl OwnNode {
         self.address().reach()
     }
 
+    /// Whether `url` leads to this node, however its host is written.
     pub(crate) fn is_at(&self, url: &str) -> bool {
-        ServerAddress::parse(url).is_ok_and(|other| self.address() == other)
+        let node = self.address();
+        ServerAddress::parse(url).is_ok_and(|other| {
+            node.same_host(&other) && (node.tls, node.port) == (other.tls, other.port)
+        })
     }
 
     /// Whether both are the same port, reached the same way, whatever the host.
@@ -269,6 +273,8 @@ mod tests {
         assert!(public(ElectrumEnabled::None).allows_probe("tcp://any:1"));
         let own = own("tcp://mine:1", true);
         assert!(own.allows_probe(" TCP://mine:1"));
+        assert!(own.allows_probe("tcp://Mine.:1"));
+        assert!(!own.allows_probe("ssl://mine:1"));
         assert!(!own.allows_probe("tcp://mine:2"));
         assert!(!own.allows_probe("tcp://b:1"));
         assert!(!own.allows_probe("nonsense"));

@@ -402,12 +402,11 @@ impl ChainClient {
 
     fn set_config(&self, config: ElectrumConfig) {
         self.desired.send_if_modified(|desired| {
-            if desired.config == config {
-                return false;
-            }
+            let changed = desired.config != config;
             desired.config = config;
+            // Also when nothing changed, since that ends the test of another node.
             self.gate.withdraw_disallowed(desired);
-            true
+            changed
         });
         self.status.refresh();
     }
