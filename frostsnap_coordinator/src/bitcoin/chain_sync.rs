@@ -281,6 +281,7 @@ impl ChainClient {
         let txid = transaction.compute_txid();
         event!(Level::DEBUG, "Broadcasting: {}", txid);
         self.broadcast_on_its_own_connection(transaction)
+            .map_err(|err| anyhow!(node_check::shown(&format!("{err:#}"))))
             .inspect_err(|err| {
                 tracing::error!(
                     txid = txid.to_string(),

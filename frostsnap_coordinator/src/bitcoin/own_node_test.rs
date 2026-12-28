@@ -725,6 +725,28 @@ fn switching_stops_a_broadcast() {
     }
 }
 
+/// A refusal helps the user, but it is the server that words it.
+#[test]
+fn why_a_broadcast_was_refused_is_made_safe_to_show() {
+    let (node, _servers) = start_servers(|| async {
+        Server::spawn(|_, request| match request {
+            _ if request.contains("transaction.broadcast") => {
+                Answer::Error("fee too low\u{202e}\u{2028}")
+            }
+            _ => genesis_or(request, Answer::Silence),
+        })
+        .await
+    });
+    let app = App::start(&[], &[]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    app.wait_connected(&node);
+    let result = app.live.broadcast_within(Duration::from_secs(2));
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("fee too low"), "{err}");
+    assert!(!err.contains(['\u{202e}', '\u{2028}']), "{err:?}");
+}
+
 #[test]
 fn switching_stops_a_probe() {
     let ((node, public), _servers) =
