@@ -38,6 +38,7 @@ class OwnNodeSetupController extends ChangeNotifier {
   NodeCheck? _check;
 
   /// The address that [check] is about.
+  OwnNodeAddress? get tested => _tested;
   OwnNodeAddress? _tested;
 
   /// What is wrong with the address, or why it couldn't be tested.
@@ -131,6 +132,13 @@ class OwnNodeSetupController extends ChangeNotifier {
       if (attempt != _attempts) return;
       _tested = address;
       _check = check;
+      _found = _found
+          ?.map(
+            (node) => node.url == address.url
+                ? FoundNode(url: node.url, check: check)
+                : node,
+          )
+          .toList();
     } catch (e) {
       if (attempt != _attempts) return;
       _error = _sentence(displayExceptionMessage(e));

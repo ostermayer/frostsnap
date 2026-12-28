@@ -71,6 +71,23 @@ void main() {
       expect(settings.calls, ['enable primaryOnly']);
     });
 
+    testWidgets('a server that is off can\'t be connected to', (tester) async {
+      final server = serverWith(
+        mode: ServerMode.public,
+        enabled: ElectrumEnabled.primaryOnly,
+      );
+      final settings = await open(
+        tester,
+        server,
+        statusOf(server, ChainStatusState.connected),
+      );
+      await tester.tap(find.text(backup));
+      await settle(tester);
+      expect(settings.calls, isEmpty);
+      await tester.tap(find.text(primary));
+      expect(settings.calls, ['connect primary']);
+    });
+
     testWidgets('leads to the question while held', (tester) async {
       await open(
         tester,

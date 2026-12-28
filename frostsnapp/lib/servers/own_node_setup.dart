@@ -90,8 +90,10 @@ class _OwnNodeSetupState extends State<OwnNodeSetup> {
     });
   }
 
-  Future<void> _use(OwnNodeAddress address) async {
-    if (_saving) return;
+  Future<void> _use() async {
+    // The button may still show what held before the last edit.
+    final address = _setup.usable;
+    if (_saving || address == null) return;
     final sheet = context;
     final route = ModalRoute.of(sheet)!;
     if (!route.isCurrent) return;
@@ -129,7 +131,7 @@ class _OwnNodeSetupState extends State<OwnNodeSetup> {
               ? _form(context)
               : TofuCertificateDialog(
                   certificateInfo: untrusted,
-                  serverUrl: untrusted.serverUrl,
+                  serverUrl: _setup.tested!.url,
                   onAccept: () => _setup.trust(untrusted),
                   onReject: _setup.rejectCertificate,
                 );
@@ -139,7 +141,6 @@ class _OwnNodeSetupState extends State<OwnNodeSetup> {
   }
 
   Widget _form(BuildContext context) {
-    final usable = _setup.usable;
     final busy = _setup.isTesting || _saving;
     return ServerSheetBody(
       scrollController: widget.scrollController,
@@ -149,7 +150,7 @@ class _OwnNodeSetupState extends State<OwnNodeSetup> {
           child: const Text('Test connection'),
         ),
         FilledButton(
-          onPressed: usable == null || busy ? null : () => _use(usable),
+          onPressed: _setup.usable == null || busy ? null : _use,
           child: const Text('Use my node'),
         ),
       ],

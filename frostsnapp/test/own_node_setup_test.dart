@@ -176,6 +176,18 @@ void main() {
     await settle(tester);
   });
 
+  testWidgets('an address edited in the instant of the tap is not used', (
+    tester,
+  ) async {
+    final settings = await openSetup(tester);
+    await testAddress(tester, settings, 'localhost:50001', ready);
+    final use = tester.getCenter(find.text('Use my node'));
+    await tester.enterText(find.byType(TextField), 'localhost:50009');
+    await tester.tapAt(use);
+    await settle(tester);
+    expect(settings.calls, ['test tcp://localhost:50001']);
+  });
+
   testWidgets('an unencrypted node elsewhere asks once before saving', (
     tester,
   ) async {
@@ -246,6 +258,7 @@ void main() {
     final untrusted = NodeCheck.certificatePromptNeeded(certificateFor(url));
     await testAddress(tester, settings, url, untrusted);
     expect(find.byType(TofuCertificateDialog), findsOneWidget);
+    expect(find.text(url), findsOneWidget, reason: 'the address with its port');
     await tester.tapText('Reject');
     expect(find.byType(TofuCertificateDialog), findsNothing);
     expect(isEnabled(tester, 'Use my node'), isFalse);
@@ -323,6 +336,26 @@ void main() {
       await tester.tapText('A node');
       await tester.tapText('Trust Certificate');
       expect(settings.calls, ['find', 'trust $url [1, 2, 3]']);
+      await tester.answer(settings.answers.last, null);
+      await tester.answer(settings.answers.last, ready);
+      expect(find.text('rbitcoin 0.10.5'), findsOneWidget, reason: 'its row');
+      expect(find.textContaining('trust its certificate'), findsNothing);
+    });
+
+    desktopTest('the X of the title bar waits for a save too', (tester) async {
+      final settings = await openSetup(tester, size: desktop);
+      await testAddress(tester, settings, 'localhost:50001', ready);
+      await tester.tapText('Use my node');
+      await tester.tap(find.byTooltip('Close'));
+      await settle(tester);
+      expect(find.byType(OwnNodeSetup), findsOneWidget);
+      settings.answers.last.completeError('disk full');
+      await settle(tester);
+      expect(find.text('disk full'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(find.byType(OwnNodeSetup), findsNothing);
     });
 
     desktopTest('a search that finds nothing or fails says so', (tester) async {

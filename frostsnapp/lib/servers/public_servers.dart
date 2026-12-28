@@ -5,6 +5,15 @@ import 'package:frostsnap/servers/server_status.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 
+extension PublicServersInUse on ElectrumServer {
+  /// Whether the primary or the backup server is turned on.
+  bool uses({required bool isBackup}) => switch (enabled) {
+    ElectrumEnabled.all => true,
+    ElectrumEnabled.primaryOnly => !isBackup,
+    ElectrumEnabled.none => false,
+  };
+}
+
 /// The primary and the backup server of a network in public mode.
 class PublicServers extends StatelessWidget {
   final ElectrumServer server;
@@ -74,12 +83,6 @@ class PublicServerTile extends StatelessWidget {
     this.trailing,
   });
 
-  bool get isOn => switch (server.enabled) {
-    ElectrumEnabled.all => true,
-    ElectrumEnabled.primaryOnly => !isBackup,
-    ElectrumEnabled.none => false,
-  };
-
   ElectrumEnabled _enabledWith(bool on) => isBackup
       ? (on ? ElectrumEnabled.all : ElectrumEnabled.primaryOnly)
       : (on ? ElectrumEnabled.primaryOnly : ElectrumEnabled.none);
@@ -87,6 +90,7 @@ class PublicServerTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final settings = SettingsContext.of(context)!.settings;
+    final isOn = server.uses(isBackup: isBackup);
     // There is no backup without a primary.
     final canSwitch = !isBackup || server.enabled != ElectrumEnabled.none;
     final title = isBackup ? 'Backup Server' : 'Primary Server';

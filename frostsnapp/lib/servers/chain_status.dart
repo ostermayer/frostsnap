@@ -161,7 +161,9 @@ class ServerStatusSheet extends StatelessWidget {
             server: server,
             isBackup: isBackup,
             status: status,
-            onTap: () => _connectTo(context, useBackup: isBackup),
+            onTap: server.uses(isBackup: isBackup)
+                ? () => _connectTo(context, useBackup: isBackup)
+                : null,
           ),
       ],
     );
