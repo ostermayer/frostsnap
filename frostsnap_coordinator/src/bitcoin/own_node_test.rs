@@ -6,7 +6,7 @@
 use super::chain_sync::test::{
     empty_transaction, live_loop_after, start_servers, LiveLoop, Servers,
 };
-use super::chain_sync::{ChainStatusState, ConnectionResult};
+use super::chain_sync::{ChainStatusState, ConnectionResult, ProblemKind};
 use super::conn_loop::tests::{read_request, signet_genesis_header_hex};
 use super::node_check::NodeCheck;
 use super::server_config::{ElectrumConfig, HeldReason, PublicServers};
@@ -129,7 +129,7 @@ impl Server {
 }
 
 fn genesis_or(request: &str, otherwise: Answer) -> Answer {
-    if request.contains("blockchain.block.header") {
+    if request.contains("blockchain.block.header\"") {
         Answer::Result(format!("\"{}\"", signet_genesis_header_hex()))
     } else {
         otherwise
@@ -267,9 +267,11 @@ fn a_node_that_is_down_is_never_replaced() {
             s.state == ChainStatusState::Disconnected
                 && s.mode == Some(ServerMode::OwnNode)
                 && (s.primary_url.as_str(), s.backup_url.as_str()) == (node.url.as_str(), "")
-                && s.problem
-                    .as_ref()
-                    .is_some_and(|p| p.contains("may be stopped or still doing its first sync"))
+                && s.problem.as_ref().is_some_and(|p| {
+                    p.kind == ProblemKind::Unreachable
+                        && p.text
+                            .contains("may be stopped or still doing its first sync")
+                })
         });
     // Past the first retry.
     std::thread::sleep(super::conn_loop::RECONNECT_DELAY + A_MOMENT);
@@ -400,6 +402,69 @@ fn switching_leaves_a_live_session_and_a_stalled_connect() {
         std::thread::sleep(A_MOMENT);
         assert_eq!(old.accepted(), 1, "went back to the old server");
     }
+}
+
+/// A server that is synced up to `age` seconds ago.
+async fn node_with_tip(age: Arc<AtomicUsize>) -> Server {
+    Server::spawn(move |_, request| {
+        genesis_or(
+            request,
+            if request.contains("headers.subscribe") {
+                let age = age.load(Ordering::SeqCst) as u64;
+                Answer::Result(tip(Duration::from_secs(age)))
+            } else {
+                Answer::Silence
+            },
+        )
+    })
+    .await
+}
+
+const THREE_HOURS: usize = 3 * 60 * 60;
+
+/// A balance from a node that is still syncing is old, so "Connected" alone would mislead.
+#[test]
+fn a_session_says_while_the_own_node_is_still_syncing() {
+    let age = Arc::new(AtomicUsize::new(THREE_HOURS));
+    let (node, _servers) = start_servers({
+        let age = age.clone();
+        || node_with_tip(age)
+    });
+    let app = App::start(&[], &[]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    app.live
+        .wait_for(Duration::from_secs(2), "syncing", |status| {
+            status.state == ChainStatusState::Connected && status.syncing_at == Some(321)
+        });
+    age.store(60, Ordering::SeqCst);
+    app.live
+        .wait_for(Duration::from_secs(2), "synced", |status| {
+            status.state == ChainStatusState::Connected && status.syncing_at.is_none()
+        });
+    assert_eq!(node.accepted(), 1, "the session was replaced");
+}
+
+/// Public servers are used as before. The same server as the user's own node is looked at, also
+/// when the session goes on.
+#[test]
+fn only_the_own_node_is_asked_if_it_is_syncing() {
+    let age = Arc::new(AtomicUsize::new(THREE_HOURS));
+    let (server, _servers) = start_servers(|| node_with_tip(age));
+    let app = App::start(&servers(&server, &server), &[]);
+    app.open_a_wallet();
+    app.wait_connected(&server);
+    std::thread::sleep(3 * super::chain_sync::test::TIP_CHECK_DELAY);
+    assert_eq!(server.requests("headers.subscribe"), 1, "the session's own");
+
+    app.use_own_node(&server);
+    let seen = app
+        .live
+        .statuses_until(Duration::from_secs(2), |s| s.syncing_at.is_some());
+    assert!(seen
+        .iter()
+        .all(|s| s.mode == Some(ServerMode::OwnNode) || s.syncing_at.is_none()));
+    assert_eq!(server.accepted(), 1);
 }
 
 /// What the user reads right after a switch is about the server they chose: never that the new
@@ -682,10 +747,9 @@ fn a_node_without_an_address_index_is_explained_and_left_alone() {
         app.live
             .wait_for(Duration::from_secs(2), "explained", |status| {
                 status.state == ChainStatusState::Disconnected
-                    && status
-                        .problem
-                        .as_ref()
-                        .is_some_and(|p| p.contains(expected))
+                    && status.problem.as_ref().is_some_and(|p| {
+                        p.kind == ProblemKind::NotReady && p.text.contains(expected)
+                    })
             });
         if expected == "--sh-index" {
             std::thread::sleep(super::conn_loop::RECONNECT_DELAY + A_MOMENT);

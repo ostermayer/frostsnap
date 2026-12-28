@@ -17,7 +17,7 @@ class ChainStatusIcon extends StatelessWidget {
 
   const ChainStatusIcon({super.key, required this.chainStatus});
 
-  String get _summary {
+  String _summary(BuildContext context) {
     final held = chainStatus.held;
     if (held != null) return heldTitle(held);
     final url = chainStatus.onBackup
@@ -33,6 +33,8 @@ class ChainStatusIcon extends StatelessWidget {
       ': $url',
       if (ownNode && chainStatus.state == ChainStatusState.disconnected)
         '. $notUsingPublicServers',
+      if (chainStatus.syncingAt case final newest?)
+        '. ${stillSyncing(context, newest)}',
     ].join();
   }
 
@@ -44,7 +46,7 @@ class ChainStatusIcon extends StatelessWidget {
     final connected = state == ChainStatusState.connected;
 
     return Tooltip(
-      message: _summary,
+      message: _summary(context),
       child: Stack(
         clipBehavior: Clip.none,
         children: [
@@ -64,7 +66,8 @@ class ChainStatusIcon extends StatelessWidget {
               right: 0,
               child: SpinningSyncIcon.always(size: iconSize * 0.7),
             ),
-          if (connected && chainStatus.onBackup)
+          if (connected &&
+              (chainStatus.onBackup || chainStatus.syncingAt != null))
             Positioned(
               top: 2,
               right: 2,

@@ -12,7 +12,8 @@ import 'package:frostsnap/theme.dart';
 const _staleBalance = 'Your balance may be out of date.';
 
 /// Says under a wallet's balance that the balance may be old, when the app
-/// stays offline rather than use a server the user has not agreed to. Asks
+/// stays offline rather than use a server the user has not agreed to, and
+/// while the user's own node is still syncing. Asks
 /// the open question about a public backup once in each run of the app.
 class OfflineBanner extends StatelessWidget {
   final BitcoinNetwork network;
@@ -50,22 +51,36 @@ class OfflineBanner extends StatelessWidget {
         builder: (context, snap) {
           final status = snap.data;
           if (status == null) return const SizedBox(width: double.infinity);
+          if (status.syncingAt case final newest?) {
+            return _BannerCard(
+              icon: Icons.hourglass_top,
+              title: 'Still syncing',
+              text: 'Connected. ${stillSyncing(context, newest)}',
+            );
+          }
           return OwnNodeAway(
             status: status,
             builder: (context, away) => away == null
                 ? const SizedBox(width: double.infinity)
-                : _BannerCard(
-                    title: 'Can\'t reach your node',
-                    text: [
-                      notUsingPublicServers,
-                      _staleBalance,
-                      ?_awayFromHome,
-                    ].join(' '),
-                    actions: TryNodeAgain(server: server),
-                  ),
+                : _away(server, away.problem),
           );
         },
       );
+
+  Widget _away(ElectrumServer server, ConnProblem? problem) {
+    final isUnreachable =
+        problem == null || problem.kind == ProblemKind.unreachable;
+    final consequence = [
+      notUsingPublicServers,
+      _staleBalance,
+      if (isUnreachable) ?_awayFromHome,
+    ].join(' ');
+    return _BannerCard(
+      title: awayTitle(problem),
+      text: [?problem?.text, consequence].join('\n'),
+      actions: TryNodeAgain(server: server),
+    );
+  }
 
   static String? get _awayFromHome => switch (defaultTargetPlatform) {
     TargetPlatform.android || TargetPlatform.iOS =>
@@ -110,14 +125,16 @@ class _HeldBannerState extends State<_HeldBanner> {
 }
 
 class _BannerCard extends StatelessWidget {
+  final IconData icon;
   final String title;
   final String text;
-  final Widget actions;
+  final Widget? actions;
 
   const _BannerCard({
+    this.icon = Icons.link_off,
     required this.title,
     required this.text,
-    required this.actions,
+    this.actions,
   });
 
   @override
@@ -138,7 +155,7 @@ class _BannerCard extends StatelessWidget {
               spacing: 12,
               children: [
                 ExcludeSemantics(
-                  child: Icon(Icons.link_off, color: theme.colorScheme.error),
+                  child: Icon(icon, color: theme.colorScheme.error),
                 ),
                 Expanded(
                   child: Text(title, style: theme.textTheme.titleMedium),
@@ -146,7 +163,8 @@ class _BannerCard extends StatelessWidget {
               ],
             ),
             Text(text, style: theme.textTheme.bodyMedium),
-            Align(alignment: AlignmentDirectional.centerEnd, child: actions),
+            if (actions case final actions?)
+              Align(alignment: AlignmentDirectional.centerEnd, child: actions),
           ],
         ),
       ),

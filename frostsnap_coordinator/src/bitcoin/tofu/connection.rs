@@ -160,7 +160,7 @@ impl Conn {
 
         let result = select! {
             conn_res = connect_fut => conn_res,
-            _ = timeout_fut => Err(TofuError::Other(anyhow!("timed out after {timeout:?}"))),
+            _ = timeout_fut => Err(TofuError::Other(timed_out(timeout).into())),
         };
 
         // Attribute every failure to its server so the url travels with the error itself
@@ -170,6 +170,11 @@ impl Conn {
             not_trusted => not_trusted,
         })
     }
+}
+
+fn timed_out(timeout: Duration) -> std::io::Error {
+    let what = format!("timed out after {timeout:?}");
+    std::io::Error::new(std::io::ErrorKind::TimedOut, what)
 }
 
 async fn tcp_connect(address: &ServerAddress) -> anyhow::Result<TcpStream> {

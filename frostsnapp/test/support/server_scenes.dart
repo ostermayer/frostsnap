@@ -13,6 +13,9 @@ import 'package:google_fonts/google_fonts.dart';
 import 'server_fakes.dart';
 
 const _ready = NodeCheck.ready(software: 'rbitcoin 0.10.5', height: 890123);
+const _noIndex =
+    'The node runs without an address index. For rbitcoin, restart it with '
+    '--sh-index.';
 const _local = 'tcp://127.0.0.1:50001';
 
 /// Loads the fonts of the app, so that text has its real size.
@@ -39,6 +42,8 @@ class Scene {
   final ElectrumServer server;
   final ChainStatusState state;
   final String? problem;
+  final ProblemKind kind;
+  final int? syncingAt;
   final Widget? page;
   final Steps? steps;
 
@@ -46,6 +51,8 @@ class Scene {
     this.server, {
     this.state = ChainStatusState.connected,
     this.problem,
+    this.kind = ProblemKind.unreachable,
+    this.syncingAt,
     this.page,
     this.steps,
   });
@@ -57,7 +64,15 @@ class Scene {
     required ThemeData theme,
   }) async {
     final settings = FakeSettings(server);
-    settings.status.add(statusOf(server, state, problem: problem));
+    settings.status.add(
+      statusOf(
+        server,
+        state,
+        problem: problem,
+        kind: kind,
+        syncingAt: syncingAt,
+      ),
+    );
     await pumpPage(
       tester,
       settings,
@@ -112,6 +127,7 @@ final serverScenes = <String, Scene>{
     state: ChainStatusState.disconnected,
     problem: refused,
   ),
+  'page-own-node-syncing': Scene(ownNode, syncingAt: 700000),
   'page-question': Scene(upgradeQuestion, state: ChainStatusState.idle),
   'page-unreadable': Scene(unreadable, state: ChainStatusState.idle),
   'question': Scene(
@@ -187,6 +203,14 @@ final serverScenes = <String, Scene>{
     ownNode,
     state: ChainStatusState.disconnected,
     problem: refused,
+    page: _banner,
+  ),
+  'wallet-own-node-syncing': Scene(ownNode, syncingAt: 700000, page: _banner),
+  'wallet-own-node-not-ready': Scene(
+    ownNode,
+    state: ChainStatusState.disconnected,
+    problem: _noIndex,
+    kind: ProblemKind.notReady,
     page: _banner,
   ),
   'wallet-held': Scene(unreadable, state: ChainStatusState.idle, page: _banner),

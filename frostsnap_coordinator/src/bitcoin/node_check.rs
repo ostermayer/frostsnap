@@ -1,4 +1,5 @@
 //! Finding out whether the user's own node can serve a wallet, and saying what is wrong if not.
+use super::chain_sync::{ConnProblem, ProblemKind};
 use super::tofu::{
     connection::{Conn, WrongNetwork},
     verifier::{TofuError, UntrustedCertificate},
@@ -60,8 +61,24 @@ pub(super) fn index_problem(err: &anyhow::Error) -> Option<IndexProblem> {
     }
 }
 
-/// Why there is no connection, for the user to read.
-pub(super) fn explain(err: &anyhow::Error, own_node: bool) -> String {
+/// Why there is no connection.
+pub(super) fn problem(err: &anyhow::Error, own_node: bool) -> ConnProblem {
+    // Whatever goes wrong on the way to a server is an io error.
+    let on_the_way = |cause: &(dyn std::error::Error + 'static)| cause.is::<std::io::Error>();
+    ConnProblem {
+        kind: if index_problem(err).is_some() {
+            ProblemKind::NotReady
+        } else if err.chain().any(on_the_way) {
+            ProblemKind::Unreachable
+        } else {
+            ProblemKind::Unusable
+        },
+        text: explain(err, own_node),
+    }
+}
+
+/// What went wrong, for the user to read.
+fn explain(err: &anyhow::Error, own_node: bool) -> String {
     match index_problem(err) {
         Some(IndexProblem::Missing) => {
             "The node runs without an address index. For rbitcoin, restart it with --sh-index."
@@ -95,6 +112,15 @@ pub(super) fn shown(text: &str) -> String {
         shown.push('…');
     }
     shown
+}
+
+/// Whether a node whose newest block is from `tip_time` is still syncing.
+pub(super) fn is_stale(tip_time: u32, genesis_hash: BlockHash) -> bool {
+    // Regtest blocks are made on demand, so their age says nothing.
+    let regtest = genesis_hash == genesis_block(Network::Regtest).block_hash();
+    let tip_time = UNIX_EPOCH + Duration::from_secs(tip_time.into());
+    let age = SystemTime::now().duration_since(tip_time);
+    !regtest && age.is_ok_and(|age| age > STALE_TIP)
 }
 
 /// Check the node behind `connection`, which has already been asked for its genesis block.
@@ -137,11 +163,7 @@ async fn ask_node(mut conn: Conn, genesis_hash: BlockHash) -> Result<NodeCheck> 
     })
     .await?;
 
-    // Regtest blocks are made on demand, so their age says nothing.
-    let regtest = genesis_hash == genesis_block(Network::Regtest).block_hash();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let tip_age = now.saturating_sub(Duration::from_secs(tip.header.time.into()));
-    Ok(if !regtest && tip_age > STALE_TIP {
+    Ok(if is_stale(tip.header.time, genesis_hash) {
         NodeCheck::Syncing {
             height: tip.height,
             tip_time: tip.header.time,

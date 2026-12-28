@@ -50,6 +50,8 @@ ChainStatus statusOf(
   ElectrumServer server,
   ChainStatusState state, {
   String? problem,
+  ProblemKind kind = ProblemKind.unreachable,
+  int? syncingAt,
   bool onBackup = false,
 }) => ChainStatus(
   mode: server.mode,
@@ -58,7 +60,8 @@ ChainStatus statusOf(
   backupUrl: server.mode == ServerMode.public ? server.backupUrl : '',
   onBackup: onBackup,
   state: state,
-  problem: problem,
+  problem: problem == null ? null : ConnProblem(kind: kind, text: problem),
+  syncingAt: syncingAt,
 );
 
 const refused =

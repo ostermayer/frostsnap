@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-use super::chain_sync::{ChainStatus, ChainStatusState, Desired};
+use super::chain_sync::{ChainStatus, ChainStatusState, ConnProblem, Desired};
 use super::server_config::Server;
 use crate::Sink;
 
@@ -15,11 +15,14 @@ pub(super) enum ConnPhase {
     /// Not busy with any server.
     Idle,
     Connecting(Server),
-    Connected(Server),
+    Connected {
+        server: Server,
+        /// The newest block of a server that is still syncing.
+        syncing_at: Option<u32>,
+    },
     Disconnected {
         server: Server,
-        /// Why there is no connection, for the user to read.
-        problem: Option<String>,
+        problem: Option<ConnProblem>,
     },
 }
 
@@ -28,14 +31,21 @@ impl ConnPhase {
         match self {
             ConnPhase::Idle => None,
             ConnPhase::Connecting(server)
-            | ConnPhase::Connected(server)
+            | ConnPhase::Connected { server, .. }
             | ConnPhase::Disconnected { server, .. } => Some(server),
         }
     }
 
-    fn problem(&self) -> Option<String> {
+    fn problem(&self) -> Option<ConnProblem> {
         match self {
             ConnPhase::Disconnected { problem, .. } => problem.clone(),
+            _ => None,
+        }
+    }
+
+    fn syncing_at(&self) -> Option<u32> {
+        match self {
+            ConnPhase::Connected { syncing_at, .. } => *syncing_at,
             _ => None,
         }
     }
@@ -45,7 +55,7 @@ impl ConnPhase {
     fn state(&self, desired: &Desired) -> ChainStatusState {
         match self {
             ConnPhase::Connecting(_) => ChainStatusState::Connecting,
-            ConnPhase::Connected(_) => ChainStatusState::Connected,
+            ConnPhase::Connected { .. } => ChainStatusState::Connected,
             ConnPhase::Disconnected { .. } => ChainStatusState::Disconnected,
             ConnPhase::Idle if desired.should_connect() => ChainStatusState::Connecting,
             ConnPhase::Idle => ChainStatusState::Idle,
@@ -98,6 +108,7 @@ impl StatusTracker {
             on_backup: phase.server().is_some_and(|server| server.on_backup),
             state: phase.state(&desired),
             problem: phase.problem(),
+            syncing_at: phase.syncing_at(),
         }
     }
 
@@ -118,15 +129,23 @@ impl StatusTracker {
     }
 
     /// Move the current server, if there is one, into Disconnected.
-    pub(super) fn set_disconnected(&mut self, problem: Option<String>) {
+    pub(super) fn set_disconnected(&mut self, problem: Option<ConnProblem>) {
         if let Some(server) = self.phase.server().cloned() {
             self.set_phase(ConnPhase::Disconnected { server, problem });
         }
     }
 
+    /// Say whether the server of the live session is still syncing, and up to which block.
+    pub(super) fn set_syncing(&mut self, newest_block: Option<u32>) {
+        if let ConnPhase::Connected { syncing_at, .. } = &mut self.phase {
+            *syncing_at = newest_block;
+            self.emit();
+        }
+    }
+
     fn connected_server(&self) -> Option<Server> {
         match &self.phase {
-            ConnPhase::Connected(server) => Some(server.clone()),
+            ConnPhase::Connected { server, .. } => Some(server.clone()),
             _ => None,
         }
     }
@@ -156,8 +175,12 @@ impl SharedStatus {
         self.0.lock().unwrap().set_phase(phase);
     }
 
-    pub(super) fn set_disconnected(&self, problem: Option<String>) {
+    pub(super) fn set_disconnected(&self, problem: Option<ConnProblem>) {
         self.0.lock().unwrap().set_disconnected(problem);
+    }
+
+    pub(super) fn set_syncing(&self, newest_block: Option<u32>) {
+        self.0.lock().unwrap().set_syncing(newest_block);
     }
 
     pub(super) fn refresh(&self) {
@@ -174,7 +197,7 @@ impl SharedStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitcoin::chain_sync::ElectrumConfig;
+    use crate::bitcoin::chain_sync::{ElectrumConfig, ProblemKind};
     use crate::settings::ElectrumEnabled;
 
     struct Recorder(Arc<Mutex<Vec<ChainStatus>>>);
@@ -209,7 +232,10 @@ mod tests {
     }
 
     fn connected(on_backup: bool) -> ConnPhase {
-        ConnPhase::Connected(server(on_backup))
+        ConnPhase::Connected {
+            server: server(on_backup),
+            syncing_at: None,
+        }
     }
 
     /// `ChainStatus` is a total projection of the phase (+ config urls): every phase maps to
@@ -253,11 +279,15 @@ mod tests {
 
         for on_backup in [false, true] {
             t.set_phase(connected(on_backup));
-            t.set_disconnected(Some("refused".into()));
+            let refused = ConnProblem {
+                kind: ProblemKind::Unreachable,
+                text: "refused".into(),
+            };
+            t.set_disconnected(Some(refused.clone()));
             let status = log.lock().unwrap().last().unwrap().clone();
             assert_eq!(status.state, ChainStatusState::Disconnected);
             assert_eq!(status.on_backup, on_backup);
-            assert_eq!(status.problem.as_deref(), Some("refused"));
+            assert_eq!(status.problem, Some(refused));
         }
     }
 

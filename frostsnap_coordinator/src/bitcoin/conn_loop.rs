@@ -10,7 +10,7 @@ use bdk_electrum_streaming::{
     electrum_streaming_client::request, AsyncReceiver, AsyncState, Update,
 };
 use futures::{channel::mpsc, pin_mut, select, select_biased, Future, FutureExt};
-use std::time::Duration;
+use std::{convert::Infallible, io::ErrorKind, time::Duration};
 use tokio::sync::watch;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -83,6 +83,7 @@ pub(super) struct ConnLoop {
     pub(super) gate: Gate,
     pub(super) status: SharedStatus,
     pub(super) trust: TrustStore,
+    pub(super) tip_check_delay: Duration,
     pub(super) client: KeychainClient,
     pub(super) client_recv: AsyncReceiver<KeychainId>,
     pub(super) update_sender: mpsc::UnboundedSender<Update<KeychainId>>,
@@ -153,7 +154,7 @@ impl ConnLoop {
     async fn back_off(&mut self, config: &ElectrumConfig, err: anyhow::Error) -> Result<(), ()> {
         let own_node = config.mode() == Some(ServerMode::OwnNode);
         self.status
-            .set_disconnected(Some(node_check::explain(&err, own_node)));
+            .set_disconnected(Some(node_check::problem(&err, own_node)));
         let no_index = node_check::index_problem(&err).is_some();
         let delay = if no_index && config.servers().len() == 1 {
             INDEX_RETRY_DELAY
@@ -179,6 +180,8 @@ impl ConnLoop {
             client_recv,
             electrum_state,
             update_sender,
+            genesis_hash,
+            tip_check_delay,
             ..
         } = self;
 
@@ -186,12 +189,20 @@ impl ConnLoop {
             let session =
                 run_connection(&mut conn, electrum_state, client_recv, update_sender).fuse();
             let keepalive = keepalive(client).fuse();
+            let syncing = watch_syncing(
+                client,
+                desired.clone(),
+                status,
+                *genesis_hash,
+                *tip_check_delay,
+            )
+            .fuse();
             let reconnect = desired
                 .wait_for(|d| d.reconnect.generation != generation)
                 .map(|res| res.is_ok())
                 .fuse();
             let withdrawn = lease.withdrawn().fuse();
-            pin_mut!(session, keepalive, reconnect, withdrawn);
+            pin_mut!(session, keepalive, syncing, reconnect, withdrawn);
             select_biased! {
                 _ = withdrawn => {
                     tracing::info!(url = server.url, "Leaving the server: no longer allowed");
@@ -207,6 +218,7 @@ impl ConnLoop {
                     tracing::error!(error = format!("{err:#}"), "Failed to keep connection alive");
                     SessionEnd::Failed(err)
                 },
+                never = syncing => match never {},
                 err = session => {
                     tracing::warn!(error = format!("{err:#}"), "Connection service failed");
                     SessionEnd::Failed(err)
@@ -253,7 +265,10 @@ async fn try_connect(
 
         match lease.connect(genesis_hash, &certificates).await {
             Ok(conn) => {
-                status.set_phase(ConnPhase::Connected(server.clone()));
+                status.set_phase(ConnPhase::Connected {
+                    server: server.clone(),
+                    syncing_at: None,
+                });
                 tracing::info!("Connection established with {}.", url);
                 return Ok(Session {
                     conn,
@@ -272,6 +287,36 @@ async fn try_connect(
     Err(last_err)
 }
 
+/// Keep the status up to date on whether the user's own node is still syncing. Until it is not,
+/// the balance it gives is an old one. Public servers are not asked.
+async fn watch_syncing(
+    client: &KeychainClient,
+    mut desired: watch::Receiver<Desired>,
+    status: &SharedStatus,
+    genesis_hash: BlockHash,
+    delay: Duration,
+) -> Infallible {
+    loop {
+        let mode = desired.borrow_and_update().config.mode();
+        if mode != Some(ServerMode::OwnNode) {
+            status.set_syncing(None);
+        } else if let Ok(tip) = client.send_request(request::HeadersSubscribe).await {
+            let is_syncing = node_check::is_stale(tip.header.time, genesis_hash);
+            status.set_syncing(is_syncing.then_some(tip.height));
+        }
+        // The session may outlive a change of mode, which is a reason to look again at once.
+        if let Ok(Err(_)) = tokio::time::timeout(delay, desired.changed()).await {
+            // The app is closing.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The error of a session that ended because of the connection.
+fn lost(kind: ErrorKind, what: &'static str) -> anyhow::Error {
+    std::io::Error::new(kind, what).into()
+}
+
 async fn keepalive(client: &KeychainClient) -> anyhow::Error {
     loop {
         tokio::time::sleep(PING_DELAY).await;
@@ -288,7 +333,7 @@ async fn keepalive(client: &KeychainClient) -> anyhow::Error {
                 tracing::trace!("Received pong from server");
             },
             _ = req_timeout_fut => {
-                return anyhow!("Timeout waiting for pong");
+                return lost(ErrorKind::TimedOut, "Timeout waiting for pong");
             },
         }
     }
@@ -325,7 +370,10 @@ async fn run_connection(
         }
     };
     match conn_result {
-        Ok(()) => anyhow!("the server closed the session"),
+        Ok(()) => lost(
+            ErrorKind::ConnectionAborted,
+            "the server closed the session",
+        ),
         Err(err) => err,
     }
 }

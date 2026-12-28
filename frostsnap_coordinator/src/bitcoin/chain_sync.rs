@@ -57,6 +57,9 @@ const BROADCAST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// Long enough to first connect to the primary or, after it times out, to the backup.
 const FEE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Between two looks at whether the user's own node is still syncing.
+const TIP_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub const SUPPORTED_NETWORKS: [bitcoin::Network; 4] = {
     use bitcoin::Network::*;
     [Bitcoin, Signet, Testnet, Regtest]
@@ -152,6 +155,7 @@ impl ChainClient {
                 gate,
                 status,
                 trust,
+                tip_check_delay: TIP_CHECK_DELAY,
             },
         )
     }
@@ -492,6 +496,7 @@ pub struct ConnectionHandler {
     gate: Gate,
     status: SharedStatus,
     trust: TrustStore,
+    tip_check_delay: std::time::Duration,
 }
 
 impl ConnectionHandler {
@@ -554,6 +559,7 @@ impl ConnectionHandler {
             gate: self.gate,
             status: self.status,
             trust: self.trust,
+            tip_check_delay: self.tip_check_delay,
             client: self.client,
             client_recv: self.client_recv,
             update_sender,
@@ -609,7 +615,27 @@ pub struct ChainStatus {
     pub on_backup: bool,
     pub state: ChainStatusState,
     /// While disconnected, why there is no connection, if that is known.
-    pub problem: Option<String>,
+    pub problem: Option<ConnProblem>,
+    /// While the user's own node is connected but still syncing, its newest block. What it says
+    /// about a wallet may be out of date.
+    pub syncing_at: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnProblem {
+    pub kind: ProblemKind,
+    /// For the user to read.
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProblemKind {
+    /// Nothing answers, or no longer.
+    Unreachable,
+    /// The server answers but can't look up addresses, or not yet.
+    NotReady,
+    /// The server answers, but not in a way we accept.
+    Unusable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -774,6 +800,9 @@ pub(super) mod test {
         live_loop_after(public(enabled, &primary, &backup), |_| {})
     }
 
+    /// Instead of the minute that users wait.
+    pub(in crate::bitcoin) const TIP_CHECK_DELAY: Duration = Duration::from_millis(50);
+
     pub(in crate::bitcoin) fn live_loop_after(
         config: ElectrumConfig,
         before_the_loop_runs: impl FnOnce(&ChainClient),
@@ -782,7 +811,8 @@ pub(super) mod test {
         let certs =
             Persisted::<TrustedCertificates>::new(&mut db, bitcoin::Network::Signet).unwrap();
         let genesis = conn_loop::tests::signet_genesis();
-        let (client, handler) = ChainClient::new(genesis, config, certs);
+        let (client, mut handler) = ChainClient::new(genesis, config, certs);
+        handler.tip_check_delay = TIP_CHECK_DELAY;
         let (status_tx, statuses) = std::sync::mpsc::channel();
         client.set_status_sink(Box::new(StatusChannel(sync::Mutex::new(status_tx))));
         before_the_loop_runs(&client);

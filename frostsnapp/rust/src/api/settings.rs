@@ -4,7 +4,7 @@ use bitcoin::Network as BitcoinNetwork;
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::chain_sync::{ChainClient, SUPPORTED_NETWORKS};
 pub use frostsnap_coordinator::bitcoin::chain_sync::{
-    ChainStatus, ChainStatusState, ConnectionResult,
+    ChainStatus, ChainStatusState, ConnProblem, ConnectionResult, ProblemKind,
 };
 pub use frostsnap_coordinator::bitcoin::node_check::NodeCheck;
 pub use frostsnap_coordinator::bitcoin::node_finder::FoundNode;
@@ -465,7 +465,21 @@ pub struct _ChainStatus {
     pub backup_url: String,
     pub on_backup: bool,
     pub state: ChainStatusState,
-    pub problem: Option<String>,
+    pub problem: Option<ConnProblem>,
+    pub syncing_at: Option<u32>,
+}
+
+#[frb(mirror(ConnProblem))]
+pub struct _ConnProblem {
+    pub kind: ProblemKind,
+    pub text: String,
+}
+
+#[frb(mirror(ProblemKind))]
+pub enum _ProblemKind {
+    Unreachable,
+    NotReady,
+    Unusable,
 }
 
 #[frb(mirror(ChainStatusState))]

@@ -6,6 +6,20 @@ import 'package:frostsnap/src/rust/api/settings.dart';
 
 const notUsingPublicServers = 'Not using public servers.';
 
+/// Says that a node that has only got to block [newest] gives an old balance.
+String stillSyncing(BuildContext context, int newest) {
+  final block = MaterialLocalizations.of(context).formatDecimal(newest);
+  return 'Your node is still syncing (block $block), so your balance may be '
+      'out of date.';
+}
+
+/// What is wrong with a node that is not connected because of [problem].
+String awayTitle(ConnProblem? problem) => switch (problem?.kind) {
+  ProblemKind.unreachable || null => 'Can\'t reach your node',
+  ProblemKind.notReady => 'Your node isn\'t ready',
+  ProblemKind.unusable => 'Can\'t use your node',
+};
+
 /// The user's own node as the only server of its network: what it is doing,
 /// and a switch.
 class OwnNodeTile extends StatelessWidget {
@@ -25,9 +39,14 @@ class OwnNodeTile extends StatelessWidget {
     return OwnNodeAway(status: status, builder: _tile);
   }
 
-  String _state(ChainStatus? away) {
+  String _state(BuildContext context, ChainStatus? away) {
     if (!_isOn) return 'Turned off. $notUsingPublicServers';
-    if (away != null) return 'Can\'t reach your node. $notUsingPublicServers';
+    if (away != null) {
+      return '${awayTitle(away.problem)}. $notUsingPublicServers';
+    }
+    if (status?.syncingAt case final newest?) {
+      return 'Connected. ${stillSyncing(context, newest)}';
+    }
     return switch (status?.state) {
       ChainStatusState.connected => 'Connected',
       ChainStatusState.connecting => 'Connecting…',
@@ -38,7 +57,7 @@ class OwnNodeTile extends StatelessWidget {
   Widget _tile(BuildContext context, ChainStatus? away) {
     final settings = SettingsContext.of(context)!.settings;
     final network = server.network;
-    final problem = _isOn ? away?.problem : null;
+    final problem = _isOn ? away?.problem?.text : null;
     final dot = away?.state ?? status?.state;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -46,7 +65,9 @@ class OwnNodeTile extends StatelessWidget {
         ListTile(
           leading: ServerDot(state: _isOn ? dot : null),
           title: const Text('My node'),
-          subtitle: Text([server.url, _state(away), ?problem].join('\n')),
+          subtitle: Text(
+            [server.url, _state(context, away), ?problem].join('\n'),
+          ),
           trailing: Semantics(
             label: 'Use my node',
             child: Switch(

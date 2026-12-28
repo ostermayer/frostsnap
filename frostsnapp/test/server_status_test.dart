@@ -10,6 +10,9 @@ import 'package:frostsnap/src/rust/api/settings.dart';
 import 'support/rust_lib.dart';
 import 'support/server_fakes.dart';
 
+const _syncing =
+    'Your node is still syncing (block 700,000), so your balance may be out '
+    'of date.';
 const _question = 'May Frostsnap use a public server?';
 
 void main() {
@@ -46,6 +49,16 @@ void main() {
       expect(settings.calls, ['enable none', 'connect primary']);
     });
 
+    testWidgets('says that my node is still syncing', (tester) async {
+      final status = statusOf(
+        ownNode,
+        ChainStatusState.connected,
+        syncingAt: 700000,
+      );
+      await open(tester, ownNode, status);
+      expect(find.textContaining('Connected. $_syncing'), findsOneWidget);
+    });
+
     testWidgets('has both servers in public mode', (tester) async {
       final settings = await open(
         tester,
@@ -75,6 +88,10 @@ void main() {
       (
         statusOf(ownNode, ChainStatusState.disconnected),
         'My node, Disconnected: $node. Not using public servers.',
+      ),
+      (
+        statusOf(ownNode, ChainStatusState.connected, syncingAt: 700000),
+        'My node, Connected: $node. $_syncing',
       ),
       (
         statusOf(upgradeQuestion, ChainStatusState.idle),
@@ -156,6 +173,44 @@ void main() {
       settings.status.add(statusOf(ownNode, ChainStatusState.connected));
       await settle(tester);
       expect(find.textContaining(words), findsNothing);
+    });
+
+    testWidgets('my node still syncing is said until it is done', (
+      tester,
+    ) async {
+      final settings = await open(tester, ownNode);
+      settings.status.add(
+        statusOf(ownNode, ChainStatusState.connected, syncingAt: 700000),
+      );
+      await settle(tester);
+      expect(find.text('Connected. $_syncing'), findsOneWidget);
+      settings.status.add(statusOf(ownNode, ChainStatusState.connected));
+      await settle(tester);
+      expect(find.byType(Card), findsNothing);
+    });
+
+    testWidgets('says what is wrong, and advises a VPN only for a way there', (
+      tester,
+    ) async {
+      final settings = await open(tester, ownNode);
+      for (final (kind, title, advice) in [
+        (ProblemKind.unreachable, 'Can\'t reach your node', findsOneWidget),
+        (ProblemKind.notReady, 'Your node isn\'t ready', findsNothing),
+        (ProblemKind.unusable, 'Can\'t use your node', findsNothing),
+      ]) {
+        settings.status.add(
+          statusOf(
+            ownNode,
+            ChainStatusState.disconnected,
+            problem: 'why $kind',
+            kind: kind,
+          ),
+        );
+        await settle(tester);
+        expect(find.text(title), findsOneWidget);
+        expect(find.textContaining('why $kind'), findsOneWidget);
+        expect(find.textContaining('VPN'), advice);
+      }
     });
 
     testWidgets('public servers being away looks as before', (tester) async {
