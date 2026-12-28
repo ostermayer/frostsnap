@@ -10,13 +10,16 @@ use rustls::ClientConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::net::{lookup_host, TcpStream};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
 use super::trusted_certs::TrustedCertificates;
 use super::verifier::{TofuCertVerifier, TofuError};
 use crate::bitcoin::server_address::ServerAddress;
+
+/// The longest line to accept in answer to one request. The answers are far shorter.
+const MAX_RESPONSE_LINE: u64 = 1024 * 1024;
 
 /// RFC 8305 Happy Eyeballs: try IPv6 first, start IPv4 after CONNECTION_ATTEMPT_DELAY if needed
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
@@ -275,8 +278,12 @@ where
 
     let answer = loop {
         let mut line = Vec::new();
-        if rh.read_until(b'\n', &mut line).await? == 0 {
+        let mut limited = (&mut rh).take(MAX_RESPONSE_LINE);
+        if limited.read_until(b'\n', &mut line).await? == 0 {
             return Err(anyhow!("failed to get response from server"));
+        }
+        if limited.limit() == 0 && !line.ends_with(b"\n") {
+            return Err(anyhow!("the server's answer is too long"));
         }
         let messages: MaybeBatch<RawNotificationOrResponse> =
             client::serde_json::from_slice(&line)?;
@@ -427,6 +434,18 @@ mod tests {
             let answer = conn.request(request::Header { height: 0 }).await.unwrap();
             assert_eq!(answer.header.block_hash(), signet_genesis());
         }
+    }
+
+    /// Or a server could fill the memory by never ending a line.
+    #[tokio::test]
+    async fn an_answer_that_does_not_end_is_refused() {
+        let endless = tokio::io::repeat(b'x').take(4 * MAX_RESPONSE_LINE);
+        let mut endless = tokio::io::BufReader::new(endless);
+        let request = request::Header { height: 0 };
+        let refused = one_request(&mut endless, tokio::io::sink(), request).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("too long"), "{why}");
+        assert!(endless.get_ref().limit() > 2 * MAX_RESPONSE_LINE, "read on");
     }
 
     #[tokio::test]

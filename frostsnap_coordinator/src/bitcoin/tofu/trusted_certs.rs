@@ -318,7 +318,7 @@ impl TrustStore {
         let host = host_of(server_url);
         tracing::info!(host, "Trusting certificate");
         let mut certificates = self.certificates.lock().unwrap();
-        certificates.mutate2(db, |certificates, update| {
+        certificates.mutate_or_keep(db, |certificates, update| {
             certificates.add_certificate(certificate_der.into(), host, update);
             Ok(())
         })
@@ -371,6 +371,21 @@ mod tests {
             .certificates
             .contains_key("test.example.com:443"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_saved_is_not_trusted() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        let store = TrustStore::new(Persisted::new(&mut db, bitcoin::Network::Signet)?);
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON fs_trusted_certificates
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )?;
+        let refused = store.trust(&mut db, "ssl://node:1", create_test_cert().to_vec());
+        assert!(refused.is_err());
+        let trusted = store.snapshot();
+        assert!(trusted.get_certificate_for_server("node").is_none());
         Ok(())
     }
 
