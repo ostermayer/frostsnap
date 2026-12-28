@@ -30,5 +30,7 @@
 	<string>NSApplication</string>
 	<key>NSCameraUsageDescription</key>
 	<string>This app needs camera access to scan QR codes for Bitcoin addresses and PSBTs.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Frostsnap connects to your own Bitcoin node on your network, if you set one up.</string>
 </dict>
 </plist>
