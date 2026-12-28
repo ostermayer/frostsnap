@@ -229,6 +229,14 @@ async fn connect_with_tofu(
                 // No TOFU error stored, return the rustls error
                 tracing::error!("TLS handshake failed for {}: {}", host, e);
 
+                let is_tls_error = |inner: &(dyn std::error::Error + Send + Sync + 'static)| {
+                    inner.is::<rustls::Error>()
+                };
+                if !e.get_ref().is_some_and(is_tls_error) {
+                    let err = anyhow::Error::new(e).context("TLS handshake failed");
+                    return Err(TofuError::Other(err));
+                }
+
                 // The error from connector.connect() is std::io::Error
                 // We need to check if it contains a rustls error
                 let error_msg = if let Some(inner) = e.get_ref() {
@@ -285,7 +293,8 @@ where
         let mut line = Vec::new();
         let mut limited = (&mut rh).take(MAX_RESPONSE_LINE);
         if limited.read_until(b'\n', &mut line).await? == 0 {
-            return Err(anyhow!("failed to get response from server"));
+            let closed = std::io::ErrorKind::UnexpectedEof;
+            return Err(std::io::Error::new(closed, "the server closed the connection").into());
         }
         if limited.limit() == 0 && !line.ends_with(b"\n") {
             return Err(anyhow!("the server's answer is too long"));
@@ -417,6 +426,34 @@ mod tests {
         match Conn::new(signet_genesis(), &url, TIMEOUT, &certificates).await {
             Err(TofuError::NotTrusted(certificate)) => assert!(certificate.is_changed),
             other => panic!("{:?}", other.err()),
+        }
+    }
+
+    /// What to tell the user depends on it: advice about the network helps only if the network is
+    /// the problem.
+    #[tokio::test]
+    async fn a_server_that_hangs_up_is_told_from_one_that_answers_wrongly() {
+        use crate::bitcoin::{chain_sync::ProblemKind, node_check};
+        for (scheme, answer, kind) in [
+            ("tcp", "", ProblemKind::Unreachable),
+            ("ssl", "", ProblemKind::Unreachable),
+            ("tcp", "not electrum\n", ProblemKind::Unusable),
+            ("ssl", "not tls at all\n", ProblemKind::Unusable),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("{scheme}://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0; 4096]).await;
+                let _ = sock.write_all(answer.as_bytes()).await;
+            });
+            let certs = signet_trust_store().snapshot();
+            let err = match Conn::new(signet_genesis(), &url, TIMEOUT, &certs).await {
+                Err(TofuError::Other(err)) => err,
+                other => panic!("{:?}", other.err()),
+            };
+            let problem = node_check::problem(&err, true);
+            assert_eq!(problem.kind, kind, "{scheme} {answer:?}: {err:#}");
         }
     }
 

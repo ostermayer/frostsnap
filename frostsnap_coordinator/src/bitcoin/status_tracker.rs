@@ -3,6 +3,7 @@ use tokio::sync::watch;
 
 use super::chain_sync::{ChainStatus, ChainStatusState, ConnProblem, Desired};
 use super::server_config::Server;
+use crate::settings::ServerMode;
 use crate::Sink;
 
 /// The connection's observable lifecycle phase — the single source of truth for status.
@@ -22,6 +23,8 @@ pub(super) enum ConnPhase {
     },
     Disconnected {
         server: Server,
+        /// Whose servers were used. The problem is told in the words for that.
+        mode: Option<ServerMode>,
         problem: Option<ConnProblem>,
     },
 }
@@ -96,10 +99,16 @@ impl StatusTracker {
         let desired = self.config_rx.borrow();
         let config = &desired.config;
         let (primary, backup) = config.slots();
-        let phase = match self.phase.server() {
-            Some(server) if !desired.wants(server) => &ConnPhase::Idle,
-            _ => &self.phase,
+        let is_outdated = match &self.phase {
+            ConnPhase::Disconnected { mode, .. } if *mode != config.mode() => true,
+            phase => phase.server().is_some_and(|server| !desired.wants(server)),
         };
+        let phase = if is_outdated {
+            &ConnPhase::Idle
+        } else {
+            &self.phase
+        };
+        let own_node = config.mode() == Some(ServerMode::OwnNode);
         ChainStatus {
             mode: config.mode(),
             held: config.held(),
@@ -108,7 +117,7 @@ impl StatusTracker {
             on_backup: phase.server().is_some_and(|server| server.on_backup),
             state: phase.state(&desired),
             problem: phase.problem(),
-            syncing_at: phase.syncing_at(),
+            syncing_at: phase.syncing_at().filter(|_| own_node),
         }
     }
 
@@ -129,9 +138,17 @@ impl StatusTracker {
     }
 
     /// Move the current server, if there is one, into Disconnected.
-    pub(super) fn set_disconnected(&mut self, problem: Option<ConnProblem>) {
+    pub(super) fn set_disconnected(
+        &mut self,
+        mode: Option<ServerMode>,
+        problem: Option<ConnProblem>,
+    ) {
         if let Some(server) = self.phase.server().cloned() {
-            self.set_phase(ConnPhase::Disconnected { server, problem });
+            self.set_phase(ConnPhase::Disconnected {
+                server,
+                mode,
+                problem,
+            });
         }
     }
 
@@ -175,8 +192,8 @@ impl SharedStatus {
         self.0.lock().unwrap().set_phase(phase);
     }
 
-    pub(super) fn set_disconnected(&self, problem: Option<ConnProblem>) {
-        self.0.lock().unwrap().set_disconnected(problem);
+    pub(super) fn set_disconnected(&self, mode: Option<ServerMode>, problem: Option<ConnProblem>) {
+        self.0.lock().unwrap().set_disconnected(mode, problem);
     }
 
     pub(super) fn set_syncing(&self, newest_block: Option<u32>) {
@@ -198,6 +215,7 @@ impl SharedStatus {
 mod tests {
     use super::*;
     use crate::bitcoin::chain_sync::{ElectrumConfig, ProblemKind};
+    use crate::bitcoin::server_config::PublicServers;
     use crate::settings::ElectrumEnabled;
 
     struct Recorder(Arc<Mutex<Vec<ChainStatus>>>);
@@ -249,6 +267,7 @@ mod tests {
         t.set_phase(connected(false));
         t.set_phase(ConnPhase::Disconnected {
             server: server(true),
+            mode: Some(ServerMode::Public),
             problem: None,
         });
         t.set_phase(ConnPhase::Idle);
@@ -283,12 +302,44 @@ mod tests {
                 kind: ProblemKind::Unreachable,
                 text: "refused".into(),
             };
-            t.set_disconnected(Some(refused.clone()));
+            t.set_disconnected(Some(ServerMode::Public), Some(refused.clone()));
             let status = log.lock().unwrap().last().unwrap().clone();
             assert_eq!(status.state, ChainStatusState::Disconnected);
             assert_eq!(status.on_backup, on_backup);
             assert_eq!(status.problem, Some(refused));
         }
+    }
+
+    /// The same server can be used in either mode, but what is said about it differs.
+    #[test]
+    fn what_was_said_in_one_mode_is_not_shown_in_the_other() {
+        let own_node = || ElectrumConfig::OwnNode {
+            node: PublicServers::for_test(&[]).own_node("tcp://p:1").unwrap(),
+            enabled: true,
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut t, tx) = tracker(log.clone());
+        let last = || log.lock().unwrap().last().unwrap().clone();
+
+        tx.send_modify(|desired| desired.config = own_node());
+        t.set_phase(connected(false));
+        t.set_syncing(Some(7));
+        assert_eq!(last().syncing_at, Some(7));
+        tx.send_modify(|desired| desired.config = public("tcp://p:1"));
+        t.refresh();
+        assert_eq!(last().state, ChainStatusState::Connected);
+        assert_eq!(last().syncing_at, None);
+
+        let problem = Some(ConnProblem {
+            kind: ProblemKind::Unreachable,
+            text: "as said of a public server".into(),
+        });
+        t.set_disconnected(Some(ServerMode::Public), problem.clone());
+        assert_eq!(last().problem, problem);
+        tx.send_modify(|desired| desired.config = own_node());
+        t.refresh();
+        assert_eq!(last().state, ChainStatusState::Connecting);
+        assert_eq!(last().problem, None);
     }
 
     /// Identical successive statuses are not re-emitted; a config-url change re-emits.

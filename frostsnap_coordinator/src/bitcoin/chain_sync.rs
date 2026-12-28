@@ -378,7 +378,7 @@ impl ChainClient {
         self.trust.trust(db, server_url, certificate_der)
     }
 
-    fn start(&self) {
+    pub(super) fn start(&self) {
         self.desired
             .send_if_modified(|d| !std::mem::replace(&mut d.started, true));
     }

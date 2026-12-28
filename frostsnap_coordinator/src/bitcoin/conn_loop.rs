@@ -128,7 +128,7 @@ impl ConnLoop {
             let session = match unless_desired_changes(&mut self.desired, attempt).await {
                 Raced::Done(Ok(session)) => session,
                 Raced::Done(Err(err)) => {
-                    if self.back_off(&desired.config, err).await.is_err() {
+                    if self.back_off(err).await.is_err() {
                         return;
                     }
                     continue;
@@ -137,13 +137,15 @@ impl ConnLoop {
                 Raced::Closed => return,
             };
 
-            let on_backup = session.server.on_backup;
+            let server = session.server.clone();
             match self.serve(session, generation).await {
                 SessionEnd::Closed => return,
                 SessionEnd::NoLongerWanted => {}
                 SessionEnd::Failed(err) => {
-                    prefer_backup = !on_backup && servers.len() > 1;
-                    if self.back_off(&desired.config, err).await.is_err() {
+                    // The session may have outlived the settings it was opened under.
+                    servers = self.desired.borrow().config.servers();
+                    prefer_backup = servers.len() > 1 && servers[0] == server;
+                    if self.back_off(err).await.is_err() {
                         return;
                     }
                 }
@@ -151,10 +153,11 @@ impl ConnLoop {
         }
     }
 
-    async fn back_off(&mut self, config: &ElectrumConfig, err: anyhow::Error) -> Result<(), ()> {
+    async fn back_off(&mut self, err: anyhow::Error) -> Result<(), ()> {
+        let config = self.desired.borrow().config.clone();
         let own_node = config.mode() == Some(ServerMode::OwnNode);
         self.status
-            .set_disconnected(Some(node_check::problem(&err, own_node)));
+            .set_disconnected(config.mode(), Some(node_check::problem(&err, own_node)));
         let no_index = node_check::index_problem(&err).is_some();
         let delay = if no_index && config.servers().len() == 1 {
             INDEX_RETRY_DELAY
@@ -300,9 +303,13 @@ async fn watch_syncing(
         let mode = desired.borrow_and_update().config.mode();
         if mode != Some(ServerMode::OwnNode) {
             status.set_syncing(None);
-        } else if let Ok(tip) = client.send_request(request::HeadersSubscribe).await {
-            let is_syncing = node_check::is_stale(tip.header.time, genesis_hash);
-            status.set_syncing(is_syncing.then_some(tip.height));
+        } else {
+            let answer = client.send_request(request::HeadersSubscribe);
+            // Without an answer, what the node said last stays.
+            if let Ok(Ok(tip)) = tokio::time::timeout(node_check::CHECK_TIMEOUT, answer).await {
+                let is_syncing = node_check::is_stale(tip.header.time, genesis_hash);
+                status.set_syncing(is_syncing.then_some(tip.height));
+            }
         }
         // The session may outlive a change of mode, which is a reason to look again at once.
         if let Ok(Err(_)) = tokio::time::timeout(delay, desired.changed()).await {

@@ -137,11 +137,19 @@ impl Server {
     }
 
     fn wait_until(&self, what: &str, pred: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let within = Duration::from_secs(4);
+        assert!(self.becomes(within, pred), "never {what}");
+    }
+
+    fn becomes(&self, within: Duration, pred: impl Fn(&Self) -> bool) -> bool {
+        let deadline = Instant::now() + within;
         while !pred(self) {
-            assert!(Instant::now() < deadline, "never {what}");
+            if Instant::now() > deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        true
     }
 
     fn requests(&self, method: &str) -> usize {
@@ -559,6 +567,108 @@ fn a_failed_node_does_not_send_the_user_to_the_backup_first() {
 }
 
 /// The user has just started the node with its index, and would otherwise wait for half a minute.
+/// As above, from one pair of public servers to another.
+#[test]
+fn a_failed_primary_does_not_send_the_user_to_the_next_backup_first() {
+    let ((failing, first, second), _servers) = start_servers(|| async {
+        let failing = Server::spawn(|_, request| genesis_or(request, Answer::HangUp)).await;
+        (failing, Server::quiet().await, Server::quiet().await)
+    });
+    let app = App::start(&servers(&failing, &failing), &[&failing]);
+    app.open_a_wallet();
+    app.live
+        .wait_for(Duration::from_secs(2), "Disconnected", |status| {
+            status.state == ChainStatusState::Disconnected
+        });
+    app.change(|settings, update| {
+        settings.use_public_servers(NETWORK, first.url.clone(), second.url.clone(), update)
+    })
+    .unwrap();
+    app.wait_connected(&first);
+    assert_eq!(second.accepted(), 0);
+}
+
+/// A server without an address index, and another one.
+fn server_without_index_and_backup() -> ((Server, Server), Servers) {
+    start_servers(|| async {
+        let server = Server::spawn(|_, request| {
+            let scripthash = request.contains("blockchain.scripthash");
+            let otherwise = match scripthash {
+                true => Answer::Error("scripthash index disabled"),
+                false => Answer::Silence,
+            };
+            genesis_or(request, otherwise)
+        });
+        (server.await, Server::quiet().await)
+    })
+}
+
+/// A session goes on when only the mode changes. What comes after it goes by the new settings:
+/// here a longer wait, since there is no backup any more.
+#[test]
+fn a_session_that_outlives_its_backup_is_not_tried_again_too_early() {
+    let ((server, backup), _servers) = server_without_index_and_backup();
+    let app = App::start(&servers(&server, &backup), &[]);
+    app.live.client.start();
+    app.wait_connected(&server);
+    app.use_own_node(&server);
+    app.open_a_wallet();
+    app.live
+        .wait_for(Duration::from_secs(2), "explained", |status| {
+            status.problem.as_ref().map(|p| p.kind) == Some(ProblemKind::NotReady)
+        });
+    std::thread::sleep(super::conn_loop::RECONNECT_DELAY + A_MOMENT);
+    assert_eq!(server.accepted(), 1, "tried again too early");
+}
+
+/// The other way round: there is a backup now, and it is next.
+#[test]
+fn a_session_that_got_a_backup_on_its_way_fails_over_to_it() {
+    let ((server, backup), _servers) = server_without_index_and_backup();
+    let app = App::start(&[], &[&backup]);
+    app.use_own_node(&server);
+    app.live.client.start();
+    app.wait_connected(&server);
+    app.change(|settings, update| {
+        settings.use_public_servers(NETWORK, server.url.clone(), backup.url.clone(), update)
+    })
+    .unwrap();
+    app.open_a_wallet();
+    let within = super::conn_loop::RECONNECT_DELAY + PROMPTLY;
+    assert!(
+        backup.becomes(within, |backup| backup.accepted() == 1),
+        "the backup was not tried"
+    );
+    assert_eq!(server.accepted(), 1, "the failed server was tried first");
+}
+
+/// Or the wallet would say for good what the node said last, or nothing.
+#[test]
+fn a_node_that_does_not_answer_about_its_tip_is_asked_again() {
+    let (node, _servers) = start_servers(|| async {
+        let asked = AtomicUsize::new(0);
+        Server::spawn(move |_, request| {
+            let is_tip = request.contains("headers.subscribe");
+            // The first two are the session's own and the first look.
+            let answered = is_tip && asked.fetch_add(1, Ordering::SeqCst) >= 2;
+            let otherwise = match answered {
+                true => Answer::Result(tip(Duration::from_secs(THREE_HOURS as u64))),
+                false => Answer::Silence,
+            };
+            genesis_or(request, otherwise)
+        })
+        .await
+    });
+    let app = App::start(&[], &[]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    app.live
+        .wait_for(Duration::from_secs(8), "syncing", |status| {
+            status.syncing_at == Some(321)
+        });
+    assert_eq!(node.accepted(), 1, "the session was replaced");
+}
+
 #[test]
 fn choosing_a_node_without_an_index_again_tries_it_at_once() {
     let (node, _servers) = start_servers(|| {
@@ -721,19 +831,20 @@ fn no_request_slips_past_a_switch() {
             let switched = public.mark();
             std::thread::sleep(Duration::from_millis(20));
             let later = public.mark() - switched - 1;
+            let all_closed = public.becomes(PROMPTLY, |public| public.open() == 0);
             app.change(|s, update| {
                 s.use_public_servers(NETWORK, public.url.clone(), public.url.clone(), update)
             })
             .unwrap();
             std::thread::sleep(Duration::from_millis(15));
-            (later != 0).then_some(later)
+            (later != 0 || !all_closed).then_some((later, all_closed))
         });
         app.use_own_node(&node);
         stop.store(true, Ordering::SeqCst);
         // Ends the fee requests, which nobody answers.
         app.change(|s, update| s.set_electrum_enabled(NETWORK, ElectrumEnabled::None, update))
             .unwrap();
-        assert_eq!(slipped, None, "connections after a switch");
+        assert_eq!(slipped, None, "(connections after a switch, all closed)");
     });
     public.wait_until("closed", |public| public.open() == 0);
     assert!(public.accepted() > 75, "the public server was hardly used");

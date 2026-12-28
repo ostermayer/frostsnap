@@ -9,7 +9,7 @@ use bdk_chain::bitcoin::{constants::genesis_block, BlockHash, Network};
 use bdk_electrum_streaming::electrum_streaming_client::{request, serde_json::Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// A tip older than this means the node is still syncing. Blocks come every ten minutes, so a gap
 /// this long is very rare on a synced node.
 const STALE_TIP: Duration = Duration::from_secs(2 * 60 * 60);
@@ -63,8 +63,14 @@ pub(super) fn index_problem(err: &anyhow::Error) -> Option<IndexProblem> {
 
 /// Why there is no connection.
 pub(super) fn problem(err: &anyhow::Error, own_node: bool) -> ConnProblem {
-    // Whatever goes wrong on the way to a server is an io error.
-    let on_the_way = |cause: &(dyn std::error::Error + 'static)| cause.is::<std::io::Error>();
+    // Whatever goes wrong on the way to a server is an io error. TLS wraps what it finds wrong
+    // with the server itself in one too.
+    let on_the_way = |cause: &(dyn std::error::Error + 'static)| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|err| {
+            !err.get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        })
+    };
     ConnProblem {
         kind: if index_problem(err).is_some() {
             ProblemKind::NotReady
