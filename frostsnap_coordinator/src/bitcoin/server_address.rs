@@ -70,8 +70,9 @@ impl ServerAddress {
 }
 
 /// The one spelling of `host`, which is a name or an IP address without brackets: an IP address in
-/// its shortest form (an IPv4 address inside an IPv6 one as IPv4), and a name in lower case without the final dot that only marks it as
-/// complete. The TLS handshake names the host in this spelling too.
+/// its shortest form (an IPv4 address inside an IPv6 one as IPv4), and a name in lower case without
+/// the final dot that only marks it as complete. The TLS handshake names the host in this spelling
+/// too.
 pub fn canonical_host(host: &str) -> Result<String> {
     let host = host.strip_suffix('.').unwrap_or(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
