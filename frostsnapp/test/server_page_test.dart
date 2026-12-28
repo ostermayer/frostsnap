@@ -153,6 +153,13 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(
+        find.text(
+          'If you keep the backup: Links to a block explorer will be on. They '
+          'open mempool.space, which then sees the transaction you look at.',
+        ),
+        findsOneWidget,
+      );
       await tester.tapText(answer);
       expect(settings.calls, [call]);
       settings.answers.last.completeError('disk full');

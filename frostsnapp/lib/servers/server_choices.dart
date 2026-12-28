@@ -22,6 +22,8 @@ Future<void> askAboutPublicBackup(BuildContext context, ElectrumServer server) {
         'Frostsnap use the public server ${server.backupUrl}?',
       ),
       const Text('A public server can see the addresses in your wallet.'),
+      if (server.explorer != server.publicExplorer)
+        Text('If you keep the backup: ${explorerSummaryWhenPublic(server)}'),
       Text(
         'Until you choose, Frostsnap stays offline on ${network.displayName}.',
       ),
