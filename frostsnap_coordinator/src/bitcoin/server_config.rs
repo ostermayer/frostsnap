@@ -3,7 +3,7 @@
 //! [`ElectrumConfig::servers`] is the only answer to "where may we connect now". Own-node mode
 //! holds a single [`OwnNode`], which [`PublicServers`] makes only from an address that is not a
 //! known public server, so that mode has no public url to fall back to.
-use super::server_address::ServerAddress;
+use super::server_address::{Reach, ServerAddress};
 use crate::settings::{ElectrumEnabled, ServerMode};
 use anyhow::{anyhow, Result};
 
@@ -64,6 +64,17 @@ impl PublicServers {
         }
         Ok(OwnNode(url.to_string()))
     }
+
+    /// Take what the user typed as the address of their node. `tls` says whether to encrypt if
+    /// they typed no scheme.
+    pub fn read_own_node(&self, typed: &str, tls: bool) -> Result<OwnNode> {
+        let typed = typed.trim();
+        if typed.contains("://") {
+            return self.own_node(typed);
+        }
+        let scheme = if tls { "ssl" } else { "tcp" };
+        self.own_node(&format!("{scheme}://{typed}"))
+    }
 }
 
 /// The address of the user's own node. Made only by [`PublicServers::own_node`].
@@ -75,11 +86,26 @@ impl OwnNode {
         &self.0
     }
 
+    fn address(&self) -> ServerAddress {
+        ServerAddress::parse(&self.0).expect("checked when made")
+    }
+
+    pub fn tls(&self) -> bool {
+        self.address().tls
+    }
+
+    pub fn reach(&self) -> Reach {
+        self.address().reach()
+    }
+
     fn is_at(&self, url: &str) -> bool {
-        match (ServerAddress::parse(&self.0), ServerAddress::parse(url)) {
-            (Ok(node), Ok(other)) => node == other,
-            _ => false,
-        }
+        ServerAddress::parse(url).is_ok_and(|other| self.address() == other)
+    }
+
+    /// Whether both are the same port, reached the same way, whatever the host.
+    pub(super) fn is_same_service_as(&self, other: &Self) -> bool {
+        let (node, other) = (self.address(), other.address());
+        (node.tls, node.port) == (other.tls, other.port)
     }
 }
 
@@ -281,5 +307,27 @@ mod tests {
             assert_eq!(public.own_node(url).unwrap().url(), url);
         }
         assert!(public.own_node("not a url").is_err());
+    }
+
+    #[test]
+    fn a_typed_scheme_wins_over_the_choice_of_encryption() {
+        let public = PublicServers::default();
+        for (typed, tls, url) in [
+            (" 192.168.1.50:50001 ", false, "tcp://192.168.1.50:50001"),
+            ("umbrel.local:50002", true, "ssl://umbrel.local:50002"),
+            (
+                "ssl://umbrel.local:50002",
+                false,
+                "ssl://umbrel.local:50002",
+            ),
+            ("tcp://umbrel.local:50001", true, "tcp://umbrel.local:50001"),
+        ] {
+            let node = public.read_own_node(typed, tls).unwrap();
+            assert_eq!(node.url(), url);
+            assert_eq!(node.tls(), url.starts_with("ssl"), "{typed}");
+        }
+        for typed in ["", "192.168.1.50", "mempool.space:60601"] {
+            assert!(public.read_own_node(typed, false).is_err(), "{typed}");
+        }
     }
 }

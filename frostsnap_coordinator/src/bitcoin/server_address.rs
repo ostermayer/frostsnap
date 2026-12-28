@@ -1,7 +1,18 @@
 //! Reading an Electrum server url. What is dialed, what a certificate is kept under and what is
 //! compared with the known public servers all come from this one reading, so they can't disagree.
+//! So does what we say about the way to the server.
 use anyhow::{anyhow, Context, Result};
 use std::net::IpAddr;
+
+/// How far away a server is, going by its address. It decides who could read or change what is sent
+/// to it without encryption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    ThisComputer,
+    LocalNetwork,
+    /// Everything that is not known to be nearer.
+    Internet,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerAddress {
@@ -48,13 +59,51 @@ impl ServerAddress {
 
     /// Whether both name the same host, however the name is written.
     pub fn same_host(&self, other: &Self) -> bool {
-        // A final dot only marks a name as complete.
-        let name = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
-        name(&self.host) == name(&other.host)
+        self.name() == other.name()
+    }
+
+    /// A final dot only marks a name as complete.
+    fn name(&self) -> String {
+        self.host.trim_end_matches('.').to_ascii_lowercase()
     }
 
     pub fn is_ip(&self) -> bool {
         self.host.parse::<IpAddr>().is_ok()
+    }
+
+    pub fn reach(&self) -> Reach {
+        match self.host.parse::<IpAddr>() {
+            Ok(ip) => reach_of_ip(ip.to_canonical()),
+            Err(_) => reach_of_name(&self.name()),
+        }
+    }
+}
+
+fn reach_of_ip(ip: IpAddr) -> Reach {
+    let is_local = match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    match (ip.is_loopback(), is_local) {
+        (true, _) => Reach::ThisComputer,
+        (false, true) => Reach::LocalNetwork,
+        (false, false) => Reach::Internet,
+    }
+}
+
+/// Goes by the name alone: looking it up would tell a name server about it.
+fn reach_of_name(name: &str) -> Reach {
+    /// Endings that the public name system doesn't have.
+    const LOCAL_ENDINGS: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
+    // A name without dots is one the router knows. If it starts with a digit it may be an IP
+    // address in an old spelling, like 134744072 for 8.8.8.8.
+    let from_the_router = !name.contains('.') && name.starts_with(|c: char| c.is_alphabetic());
+    if name == "localhost" {
+        Reach::ThisComputer
+    } else if from_the_router || LOCAL_ENDINGS.iter().any(|end| name.ends_with(end)) {
+        Reach::LocalNetwork
+    } else {
+        Reach::Internet
     }
 }
 
@@ -111,6 +160,64 @@ mod tests {
         ] {
             let other = ServerAddress::parse(url).unwrap();
             assert_eq!(server.same_host(&other), same, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_is_not_known_to_be_near_is_on_the_internet() {
+        for (reach, hosts) in [
+            (
+                Reach::ThisComputer,
+                &[
+                    "127.0.0.1",
+                    "127.8.9.1",
+                    "[::1]",
+                    "[::ffff:127.0.0.1]",
+                    "localhost",
+                    "LocalHost.",
+                ][..],
+            ),
+            (
+                Reach::LocalNetwork,
+                &[
+                    "192.168.1.50",
+                    "10.0.0.2",
+                    "172.31.0.1",
+                    "169.254.7.7",
+                    "[::ffff:192.168.1.50]",
+                    "[fd00::1]",
+                    "[fe80::1]",
+                    "umbrel.local",
+                    "UMBREL.local.",
+                    "node.lan",
+                    "node.home.arpa",
+                    "umbrel",
+                ],
+            ),
+            (
+                Reach::Internet,
+                &[
+                    "8.8.8.8",
+                    "172.32.0.1",
+                    // Shared between the customers of a provider.
+                    "100.64.0.1",
+                    "0.0.0.0",
+                    "[2001:db8::1]",
+                    "[::ffff:8.8.8.8]",
+                    "node.example.com",
+                    "umbrel.local.example.com",
+                    "localhost.example.com",
+                    // Other spellings of 8.8.8.8 and 127.0.0.1.
+                    "134744072",
+                    "0x08080808",
+                    "127.1",
+                ],
+            ),
+        ] {
+            for host in hosts {
+                let address = ServerAddress::parse(&format!("tcp://{host}:50001")).unwrap();
+                assert_eq!(address.reach(), reach, "{host}");
+            }
         }
     }
 }

@@ -10,7 +10,12 @@ use bdk_electrum_streaming::{
     electrum_streaming_client::request, AsyncState, Cache, DerivedSpkTracker, ReqCoord, Update,
 };
 use frostsnap_core::MasterAppkey;
-use futures::{channel::mpsc, executor::block_on_stream, future::try_join_all, TryFutureExt};
+use futures::{
+    channel::mpsc,
+    executor::block_on_stream,
+    future::{join_all, try_join_all},
+    TryFutureExt,
+};
 use std::{collections::BTreeMap, fmt::Debug, future::Future, ops::Deref, sync};
 use tokio::sync::watch;
 use tracing::{event, Level};
@@ -24,7 +29,8 @@ use super::{
     conn_loop::{self, ConnLoop},
     descriptor_for_account_keychain,
     node_check::{self, NodeCheck},
-    server_config::{HeldReason, OwnNode, Server},
+    node_finder::{self, FoundNode, FIND_TIMEOUT},
+    server_config::{HeldReason, OwnNode, PublicServers, Server},
     server_gate::{Gate, Lease},
     status_tracker::SharedStatus,
     tofu::{
@@ -194,6 +200,47 @@ impl ChainClient {
             node_check::check_node(connection, self.genesis_hash).await
         })?;
         Ok(check.unwrap_or_else(|| NodeCheck::Failed(SETTINGS_CHANGED.into())))
+    }
+
+    /// Look for nodes on this computer, at the ports they usually use on `network`, which must be
+    /// this client's network. Each is checked as by [`test_own_node`](Self::test_own_node). Only
+    /// for when the user asks for it.
+    pub fn find_own_nodes(
+        &self,
+        network: bitcoin::Network,
+        public_servers: &PublicServers,
+    ) -> Result<Vec<FoundNode>> {
+        let urls = node_finder::usual_urls(network);
+        let nodes = urls
+            .iter()
+            .filter_map(|url| public_servers.own_node(url).ok());
+        self.check_nodes(nodes.collect())
+    }
+
+    /// Check `nodes` all at once, and leave out what doesn't answer within [`FIND_TIMEOUT`].
+    pub(super) fn check_nodes(&self, nodes: Vec<OwnNode>) -> Result<Vec<FoundNode>> {
+        let certificates = self.trust.snapshot();
+        let checks = nodes.into_iter().map(|node| {
+            let lease = self.gate.to_test(node.url(), |_| true);
+            let lease = lease.expect("always allowed");
+            let certificates = &certificates;
+            async move {
+                let check = async {
+                    let connection = lease.connect(self.genesis_hash, certificates).await;
+                    node_check::check_node(connection, self.genesis_hash).await
+                };
+                let in_time = tokio::time::timeout(FIND_TIMEOUT, check);
+                let check = lease.unless_withdrawn(in_time).await?;
+                Some(check.ok().map(|check| (node, check)))
+            }
+        });
+        let rt = one_off_runtime()?;
+        let checked: Option<Vec<_>> = rt.block_on(join_all(checks)).into_iter().collect();
+        rt.shutdown_background();
+        let checked = checked.ok_or_else(|| anyhow!(SETTINGS_CHANGED))?;
+        Ok(node_finder::worth_showing(
+            checked.into_iter().flatten().collect(),
+        ))
     }
 
     /// Track `keychain` through `next_index` plus lookahead. Re-calling with a larger

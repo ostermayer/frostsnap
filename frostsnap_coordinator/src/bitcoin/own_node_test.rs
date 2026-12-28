@@ -708,3 +708,63 @@ fn switching_stops_the_test_of_another_node() {
     assert!(matches!(check, NodeCheck::Failed(_)), "{check:?}");
     other.wait_until("closed", |other| other.open() == 0);
 }
+
+/// Finds the nodes that answer without waiting for the one that doesn't, whatever the settings
+/// say, and asks them nothing about a wallet.
+#[test]
+fn finding_nodes_is_quick_and_tells_them_nothing() {
+    let ((ready, no_index, stalled, down), _servers) = start_servers(|| async {
+        let ready = node_answering(Duration::ZERO, || Answer::Result("[]".into()));
+        let no_index = node_answering(Duration::ZERO, || {
+            Answer::Error("scripthash index disabled")
+        });
+        (
+            ready.await,
+            no_index.await,
+            Server::stalled().await,
+            Server::down().await,
+        )
+    });
+    let damaged: Rows = &[("server_mode_signet", "damaged")];
+    for rows in [&[], damaged] {
+        let app = App::start(rows, &[]);
+        let nodes = [&stalled, &ready, &down, &no_index]
+            .map(|server| app.public.own_node(&server.url).unwrap());
+        let start = Instant::now();
+        let found = app.live.client.check_nodes(nodes.into()).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(1400));
+        let found: Vec<_> = found.iter().map(|f| (f.url.as_str(), &f.check)).collect();
+        assert!(
+            matches!(
+                found[..],
+                [
+                    (first, NodeCheck::Ready { height: 321, .. }),
+                    (second, NodeCheck::MissingAddressIndex),
+                ] if first == ready.url && second == no_index.url
+            ),
+            "{found:?}"
+        );
+        assert_eq!(
+            app.config_after_restart().mode().is_none(),
+            !rows.is_empty()
+        );
+    }
+    stalled.wait_until("closed", |server| server.open() == 0);
+    let asked = ready.requests.lock().unwrap();
+    assert_eq!(asked.len(), 2 * 4, "{asked:?}");
+}
+
+#[test]
+fn switching_stops_the_search_for_nodes() {
+    let ((node, other), _servers) =
+        start_servers(|| async { (Server::quiet().await, Server::stalled().await) });
+    let app = App::start(&[], &[]);
+    let search = in_background({
+        let (client, other) = (app.live.client.clone(), app.public.own_node(&other.url));
+        move || client.check_nodes(vec![other.unwrap()])
+    });
+    other.wait_until("asked", |other| other.open() == 1);
+    app.use_own_node(&node);
+    search.recv_timeout(PROMPTLY).unwrap().unwrap_err();
+    other.wait_until("closed", |other| other.open() == 0);
+}

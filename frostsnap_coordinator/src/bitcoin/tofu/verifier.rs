@@ -21,7 +21,7 @@ impl CertificateExt for CertificateDer<'_> {
 }
 
 /// An untrusted certificate that needs user approval
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedCertificate {
     pub fingerprint: String,
     pub server_url: String,

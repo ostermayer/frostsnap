@@ -18,7 +18,7 @@ const NOBODYS_SCRIPT_HASH: &str =
 const SHOWN_TEXT_LIMIT: usize = 200;
 
 /// What a test of the user's own node found.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeCheck {
     Ready {
         software: String,

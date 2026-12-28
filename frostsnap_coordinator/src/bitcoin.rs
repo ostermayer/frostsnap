@@ -4,6 +4,7 @@ pub mod chain_sync;
 pub mod coin_select;
 mod conn_loop;
 pub mod node_check;
+pub mod node_finder;
 pub mod outgoing;
 #[cfg(test)]
 mod own_node_test;
