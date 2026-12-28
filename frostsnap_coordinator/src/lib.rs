@@ -1,4 +1,5 @@
 pub mod backup_run;
+pub mod block_explorer;
 pub mod check_backup;
 pub mod display_backup;
 pub mod enter_physical_backup;

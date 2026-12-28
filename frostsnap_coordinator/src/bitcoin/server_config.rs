@@ -98,7 +98,7 @@ impl OwnNode {
         self.address().reach()
     }
 
-    fn is_at(&self, url: &str) -> bool {
+    pub(crate) fn is_at(&self, url: &str) -> bool {
         ServerAddress::parse(url).is_ok_and(|other| self.address() == other)
     }
 
