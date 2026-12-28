@@ -92,6 +92,9 @@ impl WireSignTask {
                 if !matches!(purpose, KeyPurpose::Nostr) {
                     return Err(SignTaskError::WrongPurpose);
                 }
+                if !event.has_valid_digest() {
+                    return Err(SignTaskError::NostrEventMismatch);
+                }
                 SignTask::Nostr { event }
             }
             WireSignTask::BitcoinTransaction(tx_template) => {
@@ -220,6 +223,7 @@ pub enum SignTaskError {
     UnwatchedAccount { account: BitcoinAccount },
     OutputIndexOutOfRange { index: NormalIndex },
     WrongPurpose,
+    NostrEventMismatch,
     InvalidBitcoinTransaction,
     NothingToSign,
 }
@@ -235,6 +239,9 @@ impl core::fmt::Display for SignTaskError {
                 f,
                 "sign task has an output at index {index}, past the limit of {OUTPUT_INDEX_LIMIT}",
             ),
+            SignTaskError::NostrEventMismatch => {
+                write!(f, "Nostr event's id or hash doesn't match its contents")
+            }
             SignTaskError::InvalidBitcoinTransaction => {
                 write!(f, "Bitcoin transaction input value was less than outputs")
             }
@@ -505,6 +512,44 @@ mod test {
             matches!(result, Err(SignTaskError::NothingToSign)),
             "their input is not ours to sign, so there is nothing here for us; got {result:?}"
         );
+    }
+
+    #[cfg(feature = "serde_json")]
+    #[test]
+    fn a_nostr_event_must_carry_its_own_digest() {
+        let signing = signing_key();
+        let event = |content: &str| {
+            Box::new(crate::nostr::UnsignedEvent::new(
+                AppTweak::Nostr.derive_xonly_key(&signing.to_xpub()),
+                1,
+                vec![],
+                content.into(),
+                1_700_000_000,
+            ))
+        };
+        let check = |event| WireSignTask::Nostr { event }.check(signing, KeyPurpose::Nostr);
+        let shown = event("shown");
+        let other = event("other");
+
+        check(shown.clone()).expect("an honest event is accepted");
+
+        let mut wrong_hash = shown.clone();
+        wrong_hash.hash_bytes = other.hash_bytes.clone();
+        let mut wrong_id = shown.clone();
+        wrong_id.id = other.id.clone();
+        let mut wrong_both = shown.clone();
+        wrong_both.hash_bytes = other.hash_bytes.clone();
+        wrong_both.id = other.id.clone();
+        let mut empty_hash = shown;
+        empty_hash.hash_bytes.clear();
+
+        for event in [wrong_hash, wrong_id, wrong_both, empty_hash] {
+            let result = check(event);
+            assert!(
+                matches!(result, Err(SignTaskError::NostrEventMismatch)),
+                "got {result:?}"
+            );
+        }
     }
 
     /// A send to an external recipient is accepted: the owner check only applies to outputs
