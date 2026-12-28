@@ -8,29 +8,28 @@ use crate::Sink;
 /// The connection's observable lifecycle phase — the single source of truth for status.
 /// `ChainStatus` is a pure projection of this plus the config; `state` and `on_backup` are
 /// never maintained independently, so they cannot disagree.
+///
+/// A phase names its server, since the config may move past it at any time.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum ConnPhase {
+    /// Not busy with any server.
     Idle,
-    Connecting {
-        on_backup: bool,
-    },
-    /// The server the session is live on, which the config may have moved past.
+    Connecting(Server),
     Connected(Server),
     Disconnected {
-        on_backup: bool,
+        server: Server,
         /// Why there is no connection, for the user to read.
         problem: Option<String>,
     },
 }
 
 impl ConnPhase {
-    fn on_backup(&self) -> bool {
+    fn server(&self) -> Option<&Server> {
         match self {
-            ConnPhase::Idle => false,
-            ConnPhase::Connecting { on_backup } | ConnPhase::Disconnected { on_backup, .. } => {
-                *on_backup
-            }
-            ConnPhase::Connected(server) => server.on_backup,
+            ConnPhase::Idle => None,
+            ConnPhase::Connecting(server)
+            | ConnPhase::Connected(server)
+            | ConnPhase::Disconnected { server, .. } => Some(server),
         }
     }
 
@@ -41,12 +40,15 @@ impl ConnPhase {
         }
     }
 
-    fn state(&self) -> ChainStatusState {
+    /// What this phase means under `desired`. What happened to a server that is no longer wanted
+    /// says nothing about the present ones: the loop is about to turn to those.
+    fn state(&self, desired: &Desired) -> ChainStatusState {
         match self {
-            ConnPhase::Idle => ChainStatusState::Idle,
-            ConnPhase::Connecting { .. } => ChainStatusState::Connecting,
+            ConnPhase::Connecting(_) => ChainStatusState::Connecting,
             ConnPhase::Connected(_) => ChainStatusState::Connected,
             ConnPhase::Disconnected { .. } => ChainStatusState::Disconnected,
+            ConnPhase::Idle if desired.should_connect() => ChainStatusState::Connecting,
+            ConnPhase::Idle => ChainStatusState::Idle,
         }
     }
 }
@@ -84,14 +86,18 @@ impl StatusTracker {
         let desired = self.config_rx.borrow();
         let config = &desired.config;
         let (primary, backup) = config.slots();
+        let phase = match self.phase.server() {
+            Some(server) if !desired.wants(server) => &ConnPhase::Idle,
+            _ => &self.phase,
+        };
         ChainStatus {
             mode: config.mode(),
             held: config.held(),
             primary_url: primary.to_string(),
             backup_url: backup.to_string(),
-            on_backup: self.phase.on_backup(),
-            state: self.phase.state(),
-            problem: self.phase.problem(),
+            on_backup: phase.server().is_some_and(|server| server.on_backup),
+            state: phase.state(&desired),
+            problem: phase.problem(),
         }
     }
 
@@ -111,12 +117,11 @@ impl StatusTracker {
         self.emit();
     }
 
-    /// Move the current server into Disconnected without forgetting whether it was the backup.
+    /// Move the current server, if there is one, into Disconnected.
     pub(super) fn set_disconnected(&mut self, problem: Option<String>) {
-        self.set_phase(ConnPhase::Disconnected {
-            on_backup: self.phase.on_backup(),
-            problem,
-        });
+        if let Some(server) = self.phase.server().cloned() {
+            self.set_phase(ConnPhase::Disconnected { server, problem });
+        }
     }
 
     fn connected_server(&self) -> Option<Server> {
@@ -126,7 +131,7 @@ impl StatusTracker {
         }
     }
 
-    /// Re-project and emit after a config-url change (phase unchanged); deduped, so a config
+    /// Re-project and emit after a config change (phase unchanged); deduped, so a config
     /// change that doesn't alter the displayed status is silent.
     pub(super) fn refresh(&mut self) {
         self.emit();
@@ -188,17 +193,23 @@ mod tests {
     }
 
     fn tracker(log: Arc<Mutex<Vec<ChainStatus>>>) -> (StatusTracker, watch::Sender<Desired>) {
-        let (tx, rx) = watch::channel(Desired::new(public("tcp://p:1")));
+        let mut desired = Desired::new(public("tcp://p:1"));
+        desired.started = true;
+        let (tx, rx) = watch::channel(desired);
         let mut tracker = StatusTracker::new(rx);
-        tracker.set_sink(Box::new(Recorder(log))); // emits the initial Idle
+        tracker.set_sink(Box::new(Recorder(log))); // emits the initial status
         (tracker, tx)
     }
 
-    fn connected(on_backup: bool) -> ConnPhase {
-        ConnPhase::Connected(Server {
+    fn server(on_backup: bool) -> Server {
+        Server {
             on_backup,
             url: if on_backup { "tcp://b:1" } else { "tcp://p:1" }.into(),
-        })
+        }
+    }
+
+    fn connected(on_backup: bool) -> ConnPhase {
+        ConnPhase::Connected(server(on_backup))
     }
 
     /// `ChainStatus` is a total projection of the phase (+ config urls): every phase maps to
@@ -206,25 +217,28 @@ mod tests {
     #[test]
     fn projects_phase_to_status() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let (mut t, _tx) = tracker(log.clone());
+        let (mut t, tx) = tracker(log.clone());
 
-        t.set_phase(ConnPhase::Connecting { on_backup: true });
+        t.set_phase(ConnPhase::Connecting(server(true)));
         t.set_phase(connected(false));
         t.set_phase(ConnPhase::Disconnected {
-            on_backup: true,
+            server: server(true),
             problem: None,
         });
         t.set_phase(ConnPhase::Idle);
+        tx.send_modify(|desired| desired.started = false);
+        t.refresh();
 
         let log = log.lock().unwrap();
         let observed: Vec<_> = log.iter().map(|s| (s.state, s.on_backup)).collect();
         assert_eq!(
             observed,
             vec![
-                (ChainStatusState::Idle, false), // initial, from set_sink
+                (ChainStatusState::Connecting, false), // initial, from set_sink
                 (ChainStatusState::Connecting, true),
                 (ChainStatusState::Connected, false),
                 (ChainStatusState::Disconnected, true),
+                (ChainStatusState::Connecting, false),
                 (ChainStatusState::Idle, false),
             ]
         );
@@ -252,7 +266,7 @@ mod tests {
     fn dedupes_identical_status() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (mut t, tx) = tracker(log.clone());
-        let base = log.lock().unwrap().len(); // 1: the initial Idle
+        let base = log.lock().unwrap().len(); // 1: the initial status
 
         t.set_phase(connected(false));
         t.set_phase(connected(false)); // identical → no emit

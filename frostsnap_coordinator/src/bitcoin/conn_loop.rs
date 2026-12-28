@@ -94,8 +94,13 @@ impl ConnLoop {
     pub(super) async fn run(mut self) {
         let mut prefer_backup = false;
         let mut generation = ReconnectRequest::default().generation;
+        let mut servers = vec![];
         loop {
             let desired = self.desired.borrow_and_update().clone();
+            if desired.config.servers() != servers {
+                servers = desired.config.servers();
+                prefer_backup = false;
+            }
             if desired.reconnect.generation != generation {
                 generation = desired.reconnect.generation;
                 if let Some(backup) = desired.reconnect.prefer_backup {
@@ -136,7 +141,7 @@ impl ConnLoop {
                 SessionEnd::Closed => return,
                 SessionEnd::NoLongerWanted => {}
                 SessionEnd::Failed(err) => {
-                    prefer_backup = !on_backup;
+                    prefer_backup = !on_backup && servers.len() > 1;
                     if self.back_off(&desired.config, err).await.is_err() {
                         return;
                     }
@@ -213,11 +218,7 @@ impl ConnLoop {
         // and nothing may stand between the loop and the watch.
         drop(conn);
         if matches!(end, SessionEnd::NoLongerWanted) {
-            if desired.borrow().should_connect() {
-                status.set_disconnected(None);
-            } else {
-                status.set_phase(ConnPhase::Idle);
-            }
+            status.set_phase(ConnPhase::Idle);
         }
         // Only now may whoever withdrew the lease go on: the status has left the server too.
         drop(lease);
@@ -246,10 +247,8 @@ async fn try_connect(
         let Some(lease) = gate.to_use(&server) else {
             continue;
         };
-        let Server { on_backup, url } = &server;
-        status.set_phase(ConnPhase::Connecting {
-            on_backup: *on_backup,
-        });
+        let url = &server.url;
+        status.set_phase(ConnPhase::Connecting(server.clone()));
         tracing::info!("Connecting to {}.", url);
 
         match lease.connect(genesis_hash, &certificates).await {

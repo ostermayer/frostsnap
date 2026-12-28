@@ -401,12 +401,11 @@ impl ChainClient {
     }
 
     fn set_config(&self, config: ElectrumConfig) {
-        self.desired.send_if_modified(|desired| {
-            let changed = desired.config != config;
+        // Also when nothing changed: that ends the test of another node, and a wait before the
+        // next attempt.
+        self.desired.send_modify(|desired| {
             desired.config = config;
-            // Also when nothing changed, since that ends the test of another node.
             self.gate.withdraw_disallowed(desired);
-            changed
         });
         self.status.refresh();
     }
@@ -615,7 +614,7 @@ pub struct ChainStatus {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChainStatusState {
-    /// No connection has been attempted yet
+    /// No connection is wanted now
     Idle,
     Connecting,
     Connected,
@@ -831,6 +830,20 @@ pub(super) mod test {
                     Err(_) => panic!("status never became {what} within {within:?}"),
                 }
             }
+        }
+
+        /// Every status up to the first that `pred` accepts, that one included.
+        pub(in crate::bitcoin) fn statuses_until(
+            &self,
+            within: Duration,
+            pred: impl Fn(&ChainStatus) -> bool,
+        ) -> Vec<ChainStatus> {
+            let seen = std::cell::RefCell::new(vec![]);
+            self.wait_for(within, "the last one", |status| {
+                seen.borrow_mut().push(status.clone());
+                pred(status)
+            });
+            seen.into_inner()
         }
 
         pub(in crate::bitcoin) fn broadcast_within(
@@ -1064,8 +1077,8 @@ pub(super) mod test {
         let sessions = accepted.load(Ordering::SeqCst);
 
         live.client.reconnect();
-        live.wait_for(Duration::from_secs(2), "Disconnected", |s| {
-            s.state == ChainStatusState::Disconnected
+        live.wait_for(Duration::from_secs(2), "Connecting", |s| {
+            s.state == ChainStatusState::Connecting
         });
         live.wait_for(
             Duration::from_secs(2),

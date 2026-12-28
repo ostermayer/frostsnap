@@ -402,6 +402,92 @@ fn switching_leaves_a_live_session_and_a_stalled_connect() {
     }
 }
 
+/// What the user reads right after a switch is about the server they chose: never that the new
+/// one is connected before it was dialed, or that it failed the way the old one did.
+#[test]
+fn a_switch_never_shows_the_old_servers_state_as_the_new_ones() {
+    use ChainStatusState::{Connected, Connecting, Disconnected};
+    let ((node, public, down), _servers) = start_servers(|| async {
+        (
+            Server::quiet().await,
+            Server::quiet().await,
+            Server::down().await,
+        )
+    });
+    for (backup, before) in [(&public, Connected), (&down, Disconnected)] {
+        let app = App::start(&servers(&down, backup), &[&public, &down]);
+        app.open_a_wallet();
+        app.live
+            .wait_for(Duration::from_secs(2), "as before", |s| s.state == before);
+        app.use_own_node(&node);
+        let seen = app
+            .live
+            .statuses_until(Duration::from_secs(2), |s| s.state == Connected);
+        let of_the_node = seen
+            .iter()
+            .filter(|status| status.mode == Some(ServerMode::OwnNode));
+        let states: Vec<_> = of_the_node
+            .map(|s| (s.state, s.on_backup, s.problem.is_some()))
+            .collect();
+        assert_eq!(
+            states,
+            [(Connecting, false, false), (Connected, false, false)],
+            "{before:?}"
+        );
+
+        app.live.client.reconnect();
+        let seen = app
+            .live
+            .statuses_until(Duration::from_secs(2), |s| s.state == Connected);
+        assert!(seen.iter().all(|s| s.state != Disconnected), "{seen:?}");
+    }
+}
+
+/// The wish for the other server after a failed session is about the servers of that time.
+#[test]
+fn a_failed_node_does_not_send_the_user_to_the_backup_first() {
+    let ((node, public, backup), _servers) = start_servers(|| async {
+        let node = Server::spawn(|_, request| genesis_or(request, Answer::HangUp)).await;
+        (node, Server::quiet().await, Server::quiet().await)
+    });
+    let app = App::start(&[], &[&public, &backup]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    app.live
+        .wait_for(Duration::from_secs(2), "Disconnected", |status| {
+            status.state == ChainStatusState::Disconnected
+        });
+    app.change(|settings, update| {
+        settings.use_public_servers(NETWORK, public.url.clone(), backup.url.clone(), update);
+        Ok(())
+    })
+    .unwrap();
+    app.live
+        .wait_for(Duration::from_secs(2), "Connected", |status| {
+            status.mode == Some(ServerMode::Public) && status.state == ChainStatusState::Connected
+        });
+    assert_eq!((public.accepted(), backup.accepted()), (1, 0));
+}
+
+/// The user has just started the node with its index, and would otherwise wait for half a minute.
+#[test]
+fn choosing_a_node_without_an_index_again_tries_it_at_once() {
+    let (node, _servers) = start_servers(|| {
+        node_answering(Duration::ZERO, || {
+            Answer::Error("scripthash index disabled")
+        })
+    });
+    let app = App::start(&[], &[]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    app.live
+        .wait_for(Duration::from_secs(2), "Disconnected", |status| {
+            status.state == ChainStatusState::Disconnected
+        });
+    app.use_own_node(&node);
+    node.wait_until("tried again", |node| node.accepted() == 2);
+}
+
 /// The broadcast is stopped while it connects and while it waits for the answer. It is not sent
 /// again to the new server either: the user has been told that it failed.
 #[test]
