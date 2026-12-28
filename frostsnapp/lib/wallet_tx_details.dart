@@ -9,6 +9,7 @@ import 'package:frostsnap/animated_check.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action.dart';
+import 'package:frostsnap/explorer_link.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
@@ -25,7 +26,6 @@ import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:glowy_borders/glowy_borders.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 /// What a signing screen needs, in the two shapes it comes in.
 ///
@@ -961,7 +961,13 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     }
   }
 
-  Widget buildActionsRow(BuildContext context) {
+  Widget buildActionsRow(BuildContext context) => ExplorerLinks(
+    network: WalletContext.of(context)!.network,
+    builder: (context, explorerShown) =>
+        _actionsRow(context, explorerShown: explorerShown),
+  );
+
+  Widget _actionsRow(BuildContext context, {required bool explorerShown}) {
     final psbt = this.psbt;
     return Padding(
       padding: const EdgeInsets.all(16.0),
@@ -985,12 +991,13 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                 onPressed: () async =>
                     await rebroadcastAction(context, txid: txDetails.tx.txid),
               ),
-            ActionChip(
-              avatar: Icon(Icons.open_in_new),
-              label: Text('View in Explorer'),
-              onPressed: () async =>
-                  await explorerAction(context, txid: txDetails.tx.txid),
-            ),
+            if (explorerShown)
+              ActionChip(
+                avatar: Icon(Icons.open_in_new),
+                label: Text('View in Explorer'),
+                onPressed: () async =>
+                    await explorerAction(context, txid: txDetails.tx.txid),
+              ),
           ],
         ),
       ),
@@ -1140,8 +1147,11 @@ Future<void> explorerAction(
   required String txid,
 }) async {
   final walletCtx = WalletContext.of(context)!;
-  final explorer = getBlockExplorer(walletCtx.superWallet.network);
-  await launchUrl(explorer.replace(path: '${explorer.path}tx/$txid'));
+  await openInExplorer(
+    context,
+    network: walletCtx.superWallet.network,
+    txid: txid,
+  );
 }
 
 void showExportPsbtDialog(BuildContext context, Psbt psbt) async {

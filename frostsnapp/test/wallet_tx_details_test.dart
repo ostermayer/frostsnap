@@ -125,6 +125,9 @@ class _FakeSettings implements Settings {
 
 class _FakeSuperWallet implements SuperWallet {
   @override
+  BitcoinNetwork get network => BitcoinNetwork.bitcoin;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -187,6 +190,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Sent'), findsOneWidget);
+      expect(find.text('View in Explorer'), findsNothing, reason: 'none known');
       expect(find.text('Cancel').hitTestable(), findsNothing);
       expect(find.text('Broadcast').hitTestable(), findsNothing);
     },

@@ -13,7 +13,6 @@ import 'package:frostsnap/restoration/wallet_recovery_page.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
 import 'package:frostsnap/bitcoin_network_ext.dart';
-import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -1244,20 +1243,6 @@ class SatoshiText extends StatelessWidget {
         );
       },
     );
-  }
-}
-
-Uri getBlockExplorer(BitcoinNetwork network) {
-  if (network.isMainnet()) {
-    return Uri.parse("https://mempool.space/");
-  } else {
-    // TODO: handle testnet properly
-    return switch (network.name()) {
-      "signet" => Uri.parse("https://mempool.space/signet/"),
-      "testnet4" => Uri.parse("https://mempool.space/testnet4/"),
-      "testnet" => Uri.parse("https://mempool.space/testnet/"),
-      _ => Uri.parse("https://mempool.space/signet/"),
-    };
   }
 }
 
