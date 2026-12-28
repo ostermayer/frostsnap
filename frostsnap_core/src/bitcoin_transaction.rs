@@ -509,17 +509,28 @@ impl TransactionTemplate<ScopedTo> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PromptDestination {
     Address(bitcoin::Address),
-    /// A script with no address rendering: an OP_RETURN data carrier, a bare multisig, a
-    /// future segwit version. Says nothing about whether it can be spent — only that we
-    /// cannot show it as an address, and a signing screen must not claim more than it knows.
+    /// A script with no address form, such as an OP_RETURN data carrier or a bare multisig, or a
+    /// witness program that no soft fork has given spending rules yet. Says nothing about whether
+    /// it can be spent — only that we cannot vouch for it as an address, and a signing screen
+    /// must not claim more than it knows.
     UnrecognizedScript(ScriptBuf),
 }
 
 impl PromptDestination {
-    fn of(spk: &Script, network: bitcoin::Network) -> Self {
+    pub(crate) fn of(spk: &Script, network: bitcoin::Network) -> Self {
+        use bitcoin::AddressType::*;
+        // Any witness program has an address form, but anyone can take a payment to one that
+        // has no spending rules, or to an anchor. Only the types with rules are listed.
         match bitcoin::Address::from_script(spk, network) {
-            Ok(address) => PromptDestination::Address(address),
-            Err(_) => PromptDestination::UnrecognizedScript(spk.into()),
+            Ok(address)
+                if matches!(
+                    address.address_type(),
+                    Some(P2pkh | P2sh | P2wpkh | P2wsh | P2tr)
+                ) =>
+            {
+                PromptDestination::Address(address)
+            }
+            _ => PromptDestination::UnrecognizedScript(spk.into()),
         }
     }
 }

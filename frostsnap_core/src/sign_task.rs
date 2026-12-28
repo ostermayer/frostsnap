@@ -438,6 +438,44 @@ mod test {
         );
     }
 
+    /// `Address::from_script` renders every witness program, but where no soft fork has given one
+    /// any rules, whoever sees the payment first can take it. Such an output must not look like
+    /// an ordinary payment.
+    #[test]
+    fn only_a_witness_program_with_spending_rules_is_shown_as_an_address() {
+        let destination = |version: u8, program: &[u8]| {
+            let mut spk = alloc::vec![version, program.len() as u8];
+            spk.extend_from_slice(program);
+            PromptDestination::of(&ScriptBuf::from_bytes(spk), Network::Bitcoin)
+        };
+        const V0: u8 = 0x00;
+        const V1: u8 = 0x51;
+        const V2: u8 = 0x52;
+        const V16: u8 = 0x60;
+        const PAY_TO_ANCHOR: &[u8] = &[0x4e, 0x73];
+
+        for (version, program) in [(V0, &[1; 20][..]), (V0, &[1; 32]), (V1, &[1; 32])] {
+            let shown = destination(version, program);
+            assert!(
+                matches!(shown, PromptDestination::Address(_)),
+                "got {shown:?}"
+            );
+        }
+        for (version, program) in [
+            (V1, PAY_TO_ANCHOR),
+            (V1, &[1; 20]),
+            (V1, &[1; 33]),
+            (V2, &[1; 32]),
+            (V16, &[1; 32]),
+        ] {
+            let shown = destination(version, program);
+            assert!(
+                matches!(shown, PromptDestination::UnrecognizedScript(_)),
+                "got {shown:?}"
+            );
+        }
+    }
+
     /// An input under another key is one we cannot sign, so it must not be counted as ours —
     /// leaving nothing here to sign at all.
     #[test]
