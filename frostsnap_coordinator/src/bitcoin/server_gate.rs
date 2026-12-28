@@ -7,7 +7,7 @@
 use super::{
     chain_sync::Desired,
     conn_loop::CONNECT_TIMEOUT,
-    server_config::{ElectrumConfig, Server},
+    server_config::{ElectrumConfig, OwnNode, Server},
     tofu::{connection::Conn, trusted_certs::TrustedCertificates, verifier::TofuError},
 };
 use bdk_chain::bitcoin::BlockHash;
@@ -78,6 +78,20 @@ impl Gate {
     ) -> Option<Lease> {
         let desired = self.desired.borrow();
         allowed(&desired.config).then(|| self.lease(url.to_string(), Purpose::Test))
+    }
+
+    /// Leases to test each of `nodes`, all under the same settings: a change waits until they are
+    /// given, and then withdraws them all.
+    pub(super) fn to_test_all(
+        &self,
+        nodes: impl IntoIterator<Item = OwnNode>,
+    ) -> Vec<(OwnNode, Lease)> {
+        let _unchanged = self.desired.borrow();
+        let with_lease = |node: OwnNode| {
+            let lease = self.lease(node.url().to_string(), Purpose::Test);
+            (node, lease)
+        };
+        nodes.into_iter().map(with_lease).collect()
     }
 
     fn lease(&self, url: String, purpose: Purpose) -> Lease {
@@ -159,7 +173,9 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitcoin::server_config::PublicServers;
     use crate::settings::ElectrumEnabled;
+    use std::time::Duration;
 
     fn desired(primary: &str) -> Desired {
         let mut desired = Desired::new(ElectrumConfig::Public {
@@ -191,6 +207,29 @@ mod tests {
 
         tx.send_modify(|desired| desired.started = false);
         assert!(gate.to_use(&server(false, "tcp://p:2")).is_none());
+    }
+
+    /// A change of settings that comes while the nodes are gone through waits, and then withdraws
+    /// all the leases. None is given after it.
+    #[test]
+    fn a_change_never_comes_between_the_leases_of_one_search() {
+        let (tx, rx) = watch::channel(desired("tcp://p:1"));
+        let gate = Gate::new(rx);
+        let node = |url| PublicServers::for_test(&[]).own_node(url).unwrap();
+        std::thread::scope(|scope| {
+            let change = || tx.send_modify(|desired| gate.withdraw_disallowed(desired));
+            let nodes = ["tcp://a:1", "tcp://b:1"].into_iter().map(|url| {
+                if url == "tcp://b:1" {
+                    scope.spawn(change);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                node(url)
+            });
+            let leases = gate.to_test_all(nodes);
+            std::thread::sleep(Duration::from_millis(100));
+            let withdrawn = leases.iter().map(|(_, l)| l.withdrawn.is_cancelled());
+            assert_eq!(withdrawn.collect::<Vec<_>>(), [true, true]);
+        });
     }
 
     #[test]

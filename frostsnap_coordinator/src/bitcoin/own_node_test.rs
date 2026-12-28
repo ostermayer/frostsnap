@@ -15,6 +15,7 @@ use crate::settings::{ElectrumEnabled, Mutation, ServerMode, Settings};
 use anyhow::Result;
 use bdk_chain::bitcoin::{consensus::encode::serialize_hex, constants::genesis_block, Network};
 use frostsnap_core::{schnorr_fun::fun::Point, tweak::BitcoinAccountKeychain, MasterAppkey};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,6 +41,8 @@ struct Server {
     url: String,
     accepted: Arc<AtomicUsize>,
     open: Arc<AtomicUsize>,
+    /// Who connected, in the order in which they did.
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -50,12 +53,14 @@ impl Server {
             url: format!("tcp://{}", listener.local_addr().unwrap()),
             accepted: Arc::default(),
             open: Arc::default(),
+            peers: Arc::default(),
             requests: Arc::default(),
         };
         let answer = Arc::new(answer);
         let shared = server.clone();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                shared.peers.lock().unwrap().push(peer);
                 let number = shared.accepted.fetch_add(1, Ordering::SeqCst);
                 shared.open.fetch_add(1, Ordering::SeqCst);
                 let (shared, answer) = (shared.clone(), answer.clone());
@@ -102,6 +107,7 @@ impl Server {
             url: super::conn_loop::tests::refused_url().await,
             accepted: Arc::default(),
             open: Arc::default(),
+            peers: Arc::default(),
             requests: Arc::default(),
         }
     }
@@ -112,6 +118,22 @@ impl Server {
 
     fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)
+    }
+
+    /// Connect, and return how many connected before. Connections are accepted in the order in
+    /// which they were made, so this tells what came before this moment from what came after,
+    /// however late the server is.
+    fn mark(&self) -> usize {
+        let address = self.url.strip_prefix("tcp://").unwrap();
+        let mark = std::net::TcpStream::connect(address).unwrap();
+        let me = mark.local_addr().unwrap();
+        let place = |server: &Self| {
+            let peers = server.peers.lock().unwrap();
+            // The system may give a port out again, so the last one is this one.
+            peers.iter().rposition(|peer| *peer == me)
+        };
+        self.wait_until("accepted the mark", |server| place(server).is_some());
+        place(self).unwrap()
     }
 
     fn wait_until(&self, what: &str, pred: impl Fn(&Self) -> bool) {
@@ -205,6 +227,9 @@ impl App {
             assert!(matches!(result, ConnectionResult::Failed(_)), "{result:?}");
         }
         let _ = self.live.broadcast_within(Duration::from_secs(2));
+        // Not waited for: it may take the whole fee timeout.
+        let client = client.clone();
+        let _ = in_background(move || client.estimate_fee([1]));
     }
 
     fn open_a_wallet(&self) {
@@ -658,46 +683,64 @@ fn a_switch_returns_only_when_the_old_connections_are_closed() {
 }
 
 /// Races every kind of request against many switches. After each switch to the own node the
-/// public server must have no connection left and get no new one.
+/// public server must have no connection left and get no new one, however short.
 #[test]
 fn no_request_slips_past_a_switch() {
-    let ((node, public), _servers) =
-        start_servers(|| async { (Server::quiet().await, Server::quiet().await) });
+    let ((node, public, other), _servers) = start_servers(|| async {
+        let other = node_answering(Duration::ZERO, || Answer::Result("[]".into()));
+        (Server::quiet().await, Server::quiet().await, other.await)
+    });
     let app = App::start(&servers(&public, &public), &[&public]);
     app.open_a_wallet();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let candidate = app.public.own_node(&other.url).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for worker in 0..6 {
-            let (client, stop, url) = (app.live.client.clone(), stop.clone(), public.url.clone());
+        for worker in 0..14 {
+            let (client, stop) = (app.live.client.clone(), &stop);
+            let (url, candidate) = (&public.url, &candidate);
             scope.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    match worker % 3 {
-                        0 => drop(client.probe_electrum_server(&url)),
+                    match worker % 7 {
+                        0 => drop(client.probe_electrum_server(url)),
                         1 => drop(client.connect_to(true)),
-                        _ => client.reconnect(),
+                        2 => client.reconnect(),
+                        3 => drop(client.broadcast(empty_transaction())),
+                        4 => drop(client.estimate_fee([1])),
+                        5 => drop(client.test_own_node(candidate)),
+                        _ => drop(client.check_nodes([candidate.clone()])),
                     }
-                    std::thread::sleep(Duration::from_micros(300));
+                    // A broadcast needs a session that is left alone for a moment.
+                    let replaces_the_session = matches!(worker % 7, 1 | 2);
+                    let pause = if replaces_the_session { 20_000 } else { 300 };
+                    std::thread::sleep(Duration::from_micros(pause));
                 }
             });
         }
-        let failure = (0..25).find_map(|_| {
+        let slipped = (0..25).find_map(|_| {
             app.use_own_node(&node);
-            // The listener may still have to accept what was dialed before the switch.
+            let switched = public.mark();
             std::thread::sleep(Duration::from_millis(20));
-            let before = public.accepted();
-            std::thread::sleep(Duration::from_millis(20));
-            let after = (public.accepted(), public.open());
+            let later = public.mark() - switched - 1;
             app.change(|s, update| {
                 s.use_public_servers(NETWORK, public.url.clone(), public.url.clone(), update)
             })
             .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            (after != (before, 0)).then_some((before, after))
+            std::thread::sleep(Duration::from_millis(15));
+            (later != 0).then_some(later)
         });
+        app.use_own_node(&node);
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(failure, None, "(accepted, (accepted later, still open))");
+        // Ends the fee requests, which nobody answers.
+        app.change(|s, update| s.set_electrum_enabled(NETWORK, ElectrumEnabled::None, update))
+            .unwrap();
+        assert_eq!(slipped, None, "connections after a switch");
     });
-    assert!(public.accepted() > 25, "the public server was hardly used");
+    public.wait_until("closed", |public| public.open() == 0);
+    assert!(public.accepted() > 75, "the public server was hardly used");
+    for method in ["transaction.broadcast", "estimatefee"] {
+        assert!(public.requests(method) > 0, "{method} never raced a switch");
+    }
+    assert!(other.accepted() > 25, "no other node was tested");
 }
 
 #[test]
@@ -903,7 +946,7 @@ fn finding_nodes_is_quick_and_tells_them_nothing() {
         let nodes = [&stalled, &ready, &down, &no_index]
             .map(|server| app.public.own_node(&server.url).unwrap());
         let start = Instant::now();
-        let found = app.live.client.check_nodes(nodes.into()).unwrap();
+        let found = app.live.client.check_nodes(nodes).unwrap();
         assert!(start.elapsed() < Duration::from_millis(1400));
         let found: Vec<_> = found.iter().map(|f| (f.url.as_str(), &f.check)).collect();
         assert!(

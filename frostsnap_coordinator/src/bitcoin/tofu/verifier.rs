@@ -5,6 +5,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::trusted_certs::TrustedCertificates;
+use crate::bitcoin::node_check::shown;
+
+/// More names than this don't help anyone to recognise a server.
+const SHOWN_NAMES: usize = 10;
 
 /// Extension trait for certificate fingerprinting
 pub trait CertificateExt {
@@ -127,6 +131,15 @@ impl TofuCertVerifier {
     }
 }
 
+/// The names in a certificate, which are whatever its maker wrote.
+fn names_to_show(names: &[String]) -> Vec<String> {
+    let mut to_show: Vec<String> = names.iter().take(SHOWN_NAMES).map(|n| shown(n)).collect();
+    if names.len() > SHOWN_NAMES {
+        to_show.push(format!("and {} more", names.len() - SHOWN_NAMES));
+    }
+    to_show
+}
+
 impl ServerCertVerifier for TofuCertVerifier {
     fn verify_server_cert(
         &self,
@@ -225,7 +238,7 @@ impl ServerCertVerifier for TofuCertVerifier {
                                 expected: _,
                                 presented,
                             },
-                        ) => Some(presented.clone()),
+                        ) => Some(names_to_show(presented)),
                         _ => None,
                     };
 
@@ -411,6 +424,16 @@ mod tests {
             }
             _ => panic!("Expected NotTrusted error"),
         }
+    }
+
+    #[test]
+    fn names_in_a_certificate_are_made_safe_to_show() {
+        let hostile = format!("bank\u{202e}.com\n{}", "x".repeat(5000));
+        let shown = names_to_show(&vec![hostile; 1000]);
+        assert_eq!(shown.len(), SHOWN_NAMES + 1);
+        assert_eq!(shown[SHOWN_NAMES], "and 990 more");
+        assert!(shown[0].starts_with("bank.comxxx") && shown[0].len() < 300);
+        assert_eq!(names_to_show(&["a.example".into()]), ["a.example"]);
     }
 
     #[test]

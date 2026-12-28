@@ -103,10 +103,13 @@ fn was_refused(err: &anyhow::Error) -> bool {
 }
 
 /// Text that may come from a server, made safe to show: short, on one line, and without the
-/// characters that reorder what surrounds them.
+/// characters that are invisible or reorder what surrounds them.
 pub(super) fn shown(text: &str) -> String {
-    let reorders = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let mut chars = text.chars().filter(|c| !c.is_control() && !reorders(*c));
+    let is_hidden = |c| {
+        matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    };
+    let mut chars = text.chars().filter(|c| !c.is_control() && !is_hidden(*c));
     let mut shown: String = chars.by_ref().take(SHOWN_TEXT_LIMIT).collect();
     if chars.next().is_some() {
         shown.push('…');
@@ -174,4 +177,18 @@ async fn ask_node(mut conn: Conn, genesis_hash: BlockHash) -> Result<NodeCheck> 
             height: tip.height,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_from_a_server_is_shown_without_what_the_eye_misses() {
+        let invisible = "\u{61c}\u{200b}\u{200f}\u{2028}\u{2029}\u{202e}\u{2060}\u{2064}\u{2066}\u{feff}\n\u{7f}";
+        for c in invisible.chars() {
+            assert_eq!(shown(&format!("no{c}de")), "node", "{c:?}");
+        }
+        assert_eq!(shown(&"é".repeat(300)).chars().count(), 201);
+    }
 }

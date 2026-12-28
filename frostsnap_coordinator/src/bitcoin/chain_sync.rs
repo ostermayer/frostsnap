@@ -218,15 +218,17 @@ impl ChainClient {
         let nodes = urls
             .iter()
             .filter_map(|url| public_servers.own_node(url).ok());
-        self.check_nodes(nodes.collect())
+        self.check_nodes(nodes)
     }
 
     /// Check `nodes` all at once, and leave out what doesn't answer within [`FIND_TIMEOUT`].
-    pub(super) fn check_nodes(&self, nodes: Vec<OwnNode>) -> Result<Vec<FoundNode>> {
+    pub(super) fn check_nodes(
+        &self,
+        nodes: impl IntoIterator<Item = OwnNode>,
+    ) -> Result<Vec<FoundNode>> {
         let certificates = self.trust.snapshot();
-        let checks = nodes.into_iter().map(|node| {
-            let lease = self.gate.to_test(node.url(), |_| true);
-            let lease = lease.expect("always allowed");
+        let leases = self.gate.to_test_all(nodes);
+        let checks = leases.into_iter().map(|(node, lease)| {
             let certificates = &certificates;
             async move {
                 let check = async {
@@ -345,8 +347,10 @@ impl ChainClient {
                     Err(anyhow!(SETTINGS_CHANGED))
                 }
                 answers = tokio::time::timeout(FEE_TIMEOUT, answers) => {
-                    let answers = answers.map_err(|_| anyhow!("no fee rates within {FEE_TIMEOUT:?}"))?;
-                    Ok(answers?.into_iter().flatten().collect())
+                    let answers = answers.map_err(|_| anyhow!("The server did not answer in time"))?;
+                    let answers =
+                        answers.map_err(|err| anyhow!(node_check::shown(&format!("{err:#}"))))?;
+                    Ok(answers.into_iter().flatten().collect())
                 }
             }
         })
