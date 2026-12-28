@@ -463,6 +463,7 @@ class _TopBarState extends State<TopBar> {
             IconButton(
               onPressed: () => Navigator.pop(context),
               icon: Icon(Icons.close),
+              tooltip: 'Close',
               style: IconButton.styleFrom(
                 backgroundColor: theme.colorScheme.surfaceContainerHighest,
               ),

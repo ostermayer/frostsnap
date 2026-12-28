@@ -240,11 +240,13 @@ class TofuCertificateDialog extends StatelessWidget {
         // Action buttons
         Padding(
           padding: const EdgeInsets.all(24),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          child: OverflowBar(
+            alignment: MainAxisAlignment.end,
+            overflowAlignment: OverflowBarAlignment.end,
+            spacing: 8,
+            overflowSpacing: 8,
             children: [
               TextButton(onPressed: onReject, child: const Text('Reject')),
-              const SizedBox(width: 8),
               FilledButton(
                 onPressed: onAccept,
                 style: isChanged
