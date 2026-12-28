@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 use super::chain_sync::{ChainStatus, ChainStatusState, Desired};
-use super::conn_loop;
+use super::server_config::Server;
 use crate::Sink;
 
 /// The connection's observable lifecycle phase — the single source of truth for status.
@@ -14,34 +14,38 @@ pub(super) enum ConnPhase {
     Connecting {
         on_backup: bool,
     },
-    /// `url` is the server the session is live on, which the config may have moved past.
-    Connected {
-        on_backup: bool,
-        url: String,
-    },
+    /// The server the session is live on, which the config may have moved past.
+    Connected(Server),
     Disconnected {
         on_backup: bool,
+        /// Why there is no connection, for the user to read.
+        problem: Option<String>,
     },
 }
 
 impl ConnPhase {
     fn on_backup(&self) -> bool {
-        matches!(
-            self,
-            ConnPhase::Connecting { on_backup: true }
-                | ConnPhase::Connected {
-                    on_backup: true,
-                    ..
-                }
-                | ConnPhase::Disconnected { on_backup: true }
-        )
+        match self {
+            ConnPhase::Idle => false,
+            ConnPhase::Connecting { on_backup } | ConnPhase::Disconnected { on_backup, .. } => {
+                *on_backup
+            }
+            ConnPhase::Connected(server) => server.on_backup,
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        match self {
+            ConnPhase::Disconnected { problem, .. } => problem.clone(),
+            _ => None,
+        }
     }
 
     fn state(&self) -> ChainStatusState {
         match self {
             ConnPhase::Idle => ChainStatusState::Idle,
             ConnPhase::Connecting { .. } => ChainStatusState::Connecting,
-            ConnPhase::Connected { .. } => ChainStatusState::Connected,
+            ConnPhase::Connected(_) => ChainStatusState::Connected,
             ConnPhase::Disconnected { .. } => ChainStatusState::Disconnected,
         }
     }
@@ -79,11 +83,15 @@ impl StatusTracker {
     fn project(&self) -> ChainStatus {
         let desired = self.config_rx.borrow();
         let config = &desired.config;
+        let (primary, backup) = config.slots();
         ChainStatus {
-            primary_url: config.primary.clone(),
-            backup_url: config.backup.clone(),
+            mode: config.mode(),
+            held: config.held(),
+            primary_url: primary.to_string(),
+            backup_url: backup.to_string(),
             on_backup: self.phase.on_backup(),
             state: self.phase.state(),
+            problem: self.phase.problem(),
         }
     }
 
@@ -104,20 +112,18 @@ impl StatusTracker {
     }
 
     /// Move the current server into Disconnected without forgetting whether it was the backup.
-    pub(super) fn set_disconnected(&mut self) {
+    pub(super) fn set_disconnected(&mut self, problem: Option<String>) {
         self.set_phase(ConnPhase::Disconnected {
             on_backup: self.phase.on_backup(),
+            problem,
         });
     }
 
-    fn connected_url(&self) -> Option<String> {
-        let ConnPhase::Connected { on_backup, url } = &self.phase else {
-            return None;
-        };
-        let desired = self.config_rx.borrow();
-        let still_wanted = desired.should_connect()
-            && !conn_loop::reconnect_needed(*on_backup, url, &desired.config);
-        still_wanted.then(|| url.clone())
+    fn connected_server(&self) -> Option<Server> {
+        match &self.phase {
+            ConnPhase::Connected(server) => Some(server.clone()),
+            _ => None,
+        }
     }
 
     /// Re-project and emit after a config-url change (phase unchanged); deduped, so a config
@@ -145,17 +151,18 @@ impl SharedStatus {
         self.0.lock().unwrap().set_phase(phase);
     }
 
-    pub(super) fn set_disconnected(&self) {
-        self.0.lock().unwrap().set_disconnected();
+    pub(super) fn set_disconnected(&self, problem: Option<String>) {
+        self.0.lock().unwrap().set_disconnected(problem);
     }
 
     pub(super) fn refresh(&self) {
         self.0.lock().unwrap().refresh();
     }
 
-    /// The url of the server a session is live on, unless the settings no longer want it.
-    pub(super) fn connected_url(&self) -> Option<String> {
-        self.0.lock().unwrap().connected_url()
+    /// The server a session is live on. The settings may no longer want it: the
+    /// [gate](super::server_gate) decides whether it may still be used.
+    pub(super) fn connected_server(&self) -> Option<Server> {
+        self.0.lock().unwrap().connected_server()
     }
 }
 
@@ -172,51 +179,26 @@ mod tests {
         }
     }
 
-    fn tracker(log: Arc<Mutex<Vec<ChainStatus>>>) -> (StatusTracker, watch::Sender<Desired>) {
-        let (tx, rx) = watch::channel(Desired::new(ElectrumConfig {
+    fn public(primary: &str) -> ElectrumConfig {
+        ElectrumConfig::Public {
             enabled: ElectrumEnabled::All,
-            primary: "tcp://p:1".into(),
+            primary: primary.into(),
             backup: "tcp://b:1".into(),
-        }));
+        }
+    }
+
+    fn tracker(log: Arc<Mutex<Vec<ChainStatus>>>) -> (StatusTracker, watch::Sender<Desired>) {
+        let (tx, rx) = watch::channel(Desired::new(public("tcp://p:1")));
         let mut tracker = StatusTracker::new(rx);
         tracker.set_sink(Box::new(Recorder(log))); // emits the initial Idle
         (tracker, tx)
     }
 
     fn connected(on_backup: bool) -> ConnPhase {
-        ConnPhase::Connected {
+        ConnPhase::Connected(Server {
             on_backup,
             url: if on_backup { "tcp://b:1" } else { "tcp://p:1" }.into(),
-        }
-    }
-
-    #[test]
-    fn the_live_server_is_offered_only_while_the_settings_still_want_it() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let (mut t, tx) = tracker(log);
-        tx.send_modify(|d| d.started = true);
-        assert_eq!(t.connected_url(), None);
-
-        t.set_phase(connected(false));
-        assert_eq!(t.connected_url().as_deref(), Some("tcp://p:1"));
-
-        tx.send_modify(|d| d.config.backup = "tcp://b:2".into());
-        assert_eq!(t.connected_url().as_deref(), Some("tcp://p:1"));
-
-        tx.send_modify(|d| d.config.primary = "tcp://p:2".into());
-        assert_eq!(
-            t.connected_url(),
-            None,
-            "offered a server the settings moved past"
-        );
-
-        tx.send_modify(|d| d.config.primary = "tcp://p:1".into());
-        tx.send_modify(|d| d.config.enabled = ElectrumEnabled::None);
-        assert_eq!(t.connected_url(), None, "offered a server after disabling");
-
-        tx.send_modify(|d| d.config.enabled = ElectrumEnabled::All);
-        t.set_disconnected();
-        assert_eq!(t.connected_url(), None);
+        })
     }
 
     /// `ChainStatus` is a total projection of the phase (+ config urls): every phase maps to
@@ -228,7 +210,10 @@ mod tests {
 
         t.set_phase(ConnPhase::Connecting { on_backup: true });
         t.set_phase(connected(false));
-        t.set_phase(ConnPhase::Disconnected { on_backup: true });
+        t.set_phase(ConnPhase::Disconnected {
+            on_backup: true,
+            problem: None,
+        });
         t.set_phase(ConnPhase::Idle);
 
         let log = log.lock().unwrap();
@@ -254,10 +239,11 @@ mod tests {
 
         for on_backup in [false, true] {
             t.set_phase(connected(on_backup));
-            t.set_disconnected();
+            t.set_disconnected(Some("refused".into()));
             let status = log.lock().unwrap().last().unwrap().clone();
             assert_eq!(status.state, ChainStatusState::Disconnected);
             assert_eq!(status.on_backup, on_backup);
+            assert_eq!(status.problem.as_deref(), Some("refused"));
         }
     }
 
@@ -275,7 +261,7 @@ mod tests {
         t.refresh(); // no url change → no emit
         assert_eq!(log.lock().unwrap().len(), base + 1);
 
-        tx.send_modify(|d| d.config.primary = "tcp://p:2".into());
+        tx.send_modify(|d| d.config = public("tcp://p:2"));
         t.refresh(); // urls changed → emit
         assert_eq!(log.lock().unwrap().len(), base + 2);
         assert_eq!(log.lock().unwrap().last().unwrap().primary_url, "tcp://p:2");

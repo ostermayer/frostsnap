@@ -3,11 +3,15 @@ pub mod address_search;
 pub mod chain_sync;
 pub mod coin_select;
 mod conn_loop;
+pub mod node_check;
 pub mod outgoing;
+#[cfg(test)]
+mod own_node_test;
 pub mod psbt;
 pub mod send;
 pub mod server_address;
 pub mod server_config;
+mod server_gate;
 pub mod status_tracker;
 pub mod tofu;
 pub mod wallet;

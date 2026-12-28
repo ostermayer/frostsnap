@@ -1,0 +1,710 @@
+//! With "my own node" chosen, nothing may connect to another server.
+//!
+//! Local listeners stand in for the public servers, which count every connection they accept.
+//! The tests go through the same calls as the app: a database, the settings loaded from it, and a
+//! client with a running connection loop.
+use super::chain_sync::test::{
+    empty_transaction, live_loop_after, start_servers, LiveLoop, Servers,
+};
+use super::chain_sync::{ChainStatusState, ConnectionResult};
+use super::conn_loop::tests::{read_request, signet_genesis_header_hex};
+use super::node_check::NodeCheck;
+use super::server_config::{ElectrumConfig, HeldReason, PublicServers};
+use crate::persist::{Persist, Persisted};
+use crate::settings::{ElectrumEnabled, Mutation, ServerMode, Settings};
+use anyhow::Result;
+use bdk_chain::bitcoin::{consensus::encode::serialize_hex, constants::genesis_block, Network};
+use frostsnap_core::{schnorr_fun::fun::Point, tweak::BitcoinAccountKeychain, MasterAppkey};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+const NETWORK: Network = Network::Signet;
+/// Far below every timeout, so work that ends within it was cancelled.
+const PROMPTLY: Duration = Duration::from_millis(700);
+/// For a connection that should not be there to show up.
+const A_MOMENT: Duration = Duration::from_millis(100);
+
+enum Answer {
+    Result(String),
+    Error(&'static str),
+    Silence,
+    HangUp,
+}
+
+/// A local server. `answer` gets the number of the connection, from 0, and the request.
+#[derive(Clone)]
+struct Server {
+    url: String,
+    accepted: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    async fn spawn(answer: impl Fn(usize, &str) -> Answer + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Self {
+            url: format!("tcp://{}", listener.local_addr().unwrap()),
+            accepted: Arc::default(),
+            open: Arc::default(),
+            requests: Arc::default(),
+        };
+        let answer = Arc::new(answer);
+        let shared = server.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let number = shared.accepted.fetch_add(1, Ordering::SeqCst);
+                shared.open.fetch_add(1, Ordering::SeqCst);
+                let (shared, answer) = (shared.clone(), answer.clone());
+                tokio::spawn(async move {
+                    while let Some((request, id)) = read_request(&mut sock).await {
+                        let body = match answer(number, &request) {
+                            Answer::Result(result) => format!("\"result\":{result}"),
+                            Answer::Error(message) => {
+                                format!("\"error\":{{\"code\":1,\"message\":\"{message}\"}}")
+                            }
+                            Answer::Silence => String::new(),
+                            Answer::HangUp => break,
+                        };
+                        shared.requests.lock().unwrap().push(request);
+                        if !body.is_empty() {
+                            let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{body}}}\n");
+                            let _ = sock.write_all(line.as_bytes()).await;
+                        }
+                    }
+                    shared.open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        server
+    }
+
+    /// Answers the network check, refuses broadcasts and says nothing else.
+    async fn quiet() -> Self {
+        Self::spawn(|_, request| match request {
+            _ if request.contains("transaction.broadcast") => Answer::Error("refused"),
+            _ => genesis_or(request, Answer::Silence),
+        })
+        .await
+    }
+
+    /// Accepts connections and never says anything.
+    async fn stalled() -> Self {
+        Self::spawn(|_, _| Answer::Silence).await
+    }
+
+    /// Nothing listens at its url.
+    async fn down() -> Self {
+        Self {
+            url: super::conn_loop::tests::refused_url().await,
+            accepted: Arc::default(),
+            open: Arc::default(),
+            requests: Arc::default(),
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn wait_until(&self, what: &str, pred: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !pred(self) {
+            assert!(Instant::now() < deadline, "never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn requests(&self, method: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|r| r.contains(method)).count()
+    }
+}
+
+fn genesis_or(request: &str, otherwise: Answer) -> Answer {
+    if request.contains("blockchain.block.header") {
+        Answer::Result(format!("\"{}\"", signet_genesis_header_hex()))
+    } else {
+        otherwise
+    }
+}
+
+type Rows<'a> = &'a [(&'a str, &'a str)];
+
+struct App {
+    live: LiveLoop,
+    settings: Mutex<Persisted<Settings>>,
+    db: Mutex<rusqlite::Connection>,
+    public: PublicServers,
+}
+
+impl App {
+    /// Start the app on a database with `rows`. `public` are the known public servers.
+    fn start(rows: Rows, public: &[&Server]) -> Self {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        Settings::migrate(&mut db).unwrap();
+        for (key, value) in rows {
+            db.execute(
+                "INSERT INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .unwrap();
+        }
+        let urls: Vec<&str> = public.iter().map(|server| server.url.as_str()).collect();
+        let public = PublicServers::for_test(&urls);
+        let settings = Persisted::<Settings>::new(&mut db, public.clone()).unwrap();
+        Self {
+            live: live_loop_after(settings.electrum_config(NETWORK), |_| {}),
+            settings: Mutex::new(settings),
+            db: Mutex::new(db),
+            public,
+        }
+    }
+
+    fn change(
+        &self,
+        change: impl FnOnce(&mut Settings, &mut Vec<Mutation>) -> Result<()>,
+    ) -> Result<()> {
+        self.live
+            .client
+            .change_servers(NETWORK, &self.settings, &self.db, change)
+    }
+
+    /// Switch to the user's own node, which must be quick whatever is going on.
+    fn use_own_node(&self, node: &Server) {
+        let start = Instant::now();
+        self.change(|settings, update| settings.use_own_node(NETWORK, &node.url, update))
+            .unwrap();
+        assert!(start.elapsed() < PROMPTLY, "took {:?}", start.elapsed());
+    }
+
+    /// What the next start of the app would load.
+    fn config_after_restart(&self) -> ElectrumConfig {
+        let mut db = self.db.lock().unwrap();
+        Persisted::<Settings>::new(&mut *db, self.public.clone())
+            .unwrap()
+            .electrum_config(NETWORK)
+    }
+
+    /// Do everything in the app that wants a server, starting with opening a wallet.
+    fn use_the_wallet(&self, probe: &[&Server]) {
+        let client = &self.live.client;
+        self.open_a_wallet();
+        client.reconnect();
+        let _ = client.connect_to(true);
+        let _ = client.connect_to(false);
+        for server in probe {
+            let result = client.probe_electrum_server(&server.url).unwrap();
+            assert!(matches!(result, ConnectionResult::Failed(_)), "{result:?}");
+        }
+        let _ = self.live.broadcast_within(Duration::from_secs(2));
+    }
+
+    fn open_a_wallet(&self) {
+        let key = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let keychain = (key, BitcoinAccountKeychain::external());
+        self.live.client.monitor_keychain(keychain, 0, vec![]);
+    }
+
+    fn wait_connected(&self, server: &Server) {
+        self.live
+            .wait_for(Duration::from_secs(2), "Connected", |status| {
+                status.state == ChainStatusState::Connected
+                    && [&status.primary_url, &status.backup_url][status.on_backup as usize]
+                        == &server.url
+            });
+    }
+}
+
+/// Rows of the settings table for `NETWORK`.
+fn servers<'a>(primary: &'a Server, backup: &'a Server) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("electrum_server_signet", primary.url.as_str()),
+        ("backup_electrum_server_signet", backup.url.as_str()),
+    ]
+}
+
+fn quiet_trio() -> ((Server, Server, Server), Servers) {
+    start_servers(|| async {
+        (
+            Server::quiet().await,
+            Server::quiet().await,
+            Server::quiet().await,
+        )
+    })
+}
+
+fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    rx
+}
+
+#[test]
+fn a_node_that_is_down_is_never_replaced() {
+    let ((node, public, backup), _servers) = start_servers(|| async {
+        (
+            Server::down().await,
+            Server::quiet().await,
+            Server::quiet().await,
+        )
+    });
+    let app = App::start(&servers(&public, &backup), &[&public, &backup]);
+    app.use_own_node(&node);
+
+    app.use_the_wallet(&[&public, &backup]);
+    app.live
+        .wait_for(Duration::from_secs(2), "Disconnected with a reason", |s| {
+            s.state == ChainStatusState::Disconnected
+                && s.mode == Some(ServerMode::OwnNode)
+                && (s.primary_url.as_str(), s.backup_url.as_str()) == (node.url.as_str(), "")
+                && s.problem
+                    .as_ref()
+                    .is_some_and(|p| p.contains("may be stopped or still doing its first sync"))
+        });
+    // Past the first retry.
+    std::thread::sleep(super::conn_loop::RECONNECT_DELAY + A_MOMENT);
+    assert_eq!((public.accepted(), backup.accepted()), (0, 0));
+    assert!(app.live.client.connect_to(true).is_err());
+}
+
+#[test]
+fn a_node_that_ends_the_session_is_tried_again_and_nothing_else_is() {
+    let ((node, public), _servers) = start_servers(|| async {
+        let node = Server::spawn(|_, request| genesis_or(request, Answer::HangUp)).await;
+        (node, Server::quiet().await)
+    });
+    let app = App::start(&servers(&public, &public), &[&public]);
+    app.use_own_node(&node);
+    app.open_a_wallet();
+    node.wait_until("tried the node twice more", |node| node.accepted() >= 2);
+    assert_eq!(public.accepted(), 0);
+}
+
+#[test]
+fn the_app_starts_on_the_own_node_alone() {
+    let ((node, public, _), _servers) = quiet_trio();
+    let mut rows = servers(&node, &public);
+    // As an older app version may leave it: it doesn't know the mode and lets the backup be
+    // turned on.
+    rows.extend([
+        ("server_mode_signet", "own_node"),
+        ("electrum_enabled_signet", "all"),
+    ]);
+    let app = App::start(&rows, &[&public]);
+    app.live.client.reconnect();
+    app.open_a_wallet();
+    app.wait_connected(&node);
+    app.use_the_wallet(&[&public]);
+    std::thread::sleep(A_MOMENT);
+    assert_eq!(public.accepted(), 0);
+}
+
+#[test]
+fn an_unanswered_upgrade_question_keeps_everything_offline() {
+    let ((node, public, _), _servers) = quiet_trio();
+    let app = App::start(&servers(&node, &public), &[&public]);
+    let held = ElectrumConfig::Held(HeldReason::UpgradeQuestion);
+
+    app.use_the_wallet(&[&node, &public]);
+    let fees = app.live.client.estimate_fee([1]).unwrap_err().to_string();
+    assert!(fees.contains("until you choose"), "{fees}");
+    for enabled in [ElectrumEnabled::None, ElectrumEnabled::PrimaryOnly] {
+        app.change(|s, update| s.set_electrum_enabled(NETWORK, enabled, update))
+            .unwrap_err();
+    }
+    std::thread::sleep(A_MOMENT);
+    assert_eq!((node.accepted(), public.accepted()), (0, 0));
+    app.live.wait_for(Duration::from_secs(1), "Held", |status| {
+        status.held == Some(HeldReason::UpgradeQuestion) && status.mode.is_none()
+    });
+    assert_eq!(app.config_after_restart(), held, "the question was dropped");
+
+    app.use_own_node(&node);
+    app.wait_connected(&node);
+    assert_eq!(public.accepted(), 0);
+    assert_ne!(app.config_after_restart(), held, "the question comes back");
+}
+
+#[test]
+fn keeping_the_public_backup_answers_the_question_once() {
+    let ((node, public), _servers) =
+        start_servers(|| async { (Server::down().await, Server::quiet().await) });
+    let app = App::start(&servers(&node, &public), &[&public]);
+    app.open_a_wallet();
+    app.change(|s, update| s.keep_public_backup(NETWORK, update))
+        .unwrap();
+    app.wait_connected(&public);
+    assert_eq!(app.config_after_restart().mode(), Some(ServerMode::Public));
+}
+
+#[test]
+fn damaged_rows_keep_the_network_offline() {
+    let ((node, public, backup), _servers) = quiet_trio();
+    let cases: &[(&Server, Rows)] = &[
+        (&public, &[("electrum_enabled_signet", "ALL")]),
+        (&public, &[("server_mode_signet", "")]),
+        (&public, &[("server_mode_signet", "own_node_v2")]),
+        // An own node that is missing, unreadable or in truth a public server.
+        (&public, &[("server_mode_signet", "own_node")]),
+    ];
+    for (primary, damage) in cases {
+        let mut rows = servers(primary, &backup);
+        rows.extend_from_slice(damage);
+        let app = App::start(&rows, &[&public, &backup]);
+        app.use_the_wallet(&[&public, &backup]);
+        std::thread::sleep(A_MOMENT);
+        assert_eq!(
+            (public.accepted(), backup.accepted()),
+            (0, 0),
+            "{damage:?} was ignored"
+        );
+        let held = ElectrumConfig::Held(HeldReason::UnreadableSettings);
+        assert_eq!(app.config_after_restart(), held);
+
+        app.use_own_node(&node);
+        app.wait_connected(&node);
+        assert_eq!(
+            app.config_after_restart().mode(),
+            Some(ServerMode::OwnNode),
+            "{damage:?} was not repaired"
+        );
+    }
+}
+
+#[test]
+fn switching_leaves_a_live_session_and_a_stalled_connect() {
+    let ((node, public, stalled), _servers) = start_servers(|| async {
+        (
+            Server::quiet().await,
+            Server::quiet().await,
+            Server::stalled().await,
+        )
+    });
+    for old in [&public, &stalled] {
+        let app = App::start(&servers(old, old), &[old]);
+        app.open_a_wallet();
+        old.wait_until("connected to the old server", |s| s.open() == 1);
+        app.use_own_node(&node);
+        app.wait_connected(&node);
+        old.wait_until("closed", |s| s.open() == 0);
+        std::thread::sleep(A_MOMENT);
+        assert_eq!(old.accepted(), 1, "went back to the old server");
+    }
+}
+
+/// The broadcast is stopped while it connects and while it waits for the answer. It is not sent
+/// again to the new server either: the user has been told that it failed.
+#[test]
+fn switching_stops_a_broadcast() {
+    for stall_at_connect in [true, false] {
+        let ((node, public), _servers) = start_servers(move || async move {
+            let public = Server::spawn(move |connection, request| {
+                if connection > 0 && stall_at_connect {
+                    return Answer::Silence;
+                }
+                genesis_or(request, Answer::Silence)
+            });
+            (Server::quiet().await, public.await)
+        });
+        let app = App::start(&servers(&public, &public), &[&public]);
+        app.open_a_wallet();
+        app.wait_connected(&public);
+
+        let broadcast = in_background({
+            let client = app.live.client.clone();
+            move || client.broadcast(empty_transaction())
+        });
+        public.wait_until("started the broadcast", |public| {
+            public.accepted() == 2
+                && (stall_at_connect || public.requests("transaction.broadcast") == 1)
+        });
+        app.use_own_node(&node);
+        let result = broadcast.recv_timeout(PROMPTLY).unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("settings changed"), "{err}");
+        public.wait_until("closed", |public| public.open() == 0);
+        app.wait_connected(&node);
+        std::thread::sleep(A_MOMENT);
+        assert_eq!(public.accepted(), 2);
+        assert_eq!(node.requests("transaction.broadcast"), 0);
+    }
+}
+
+#[test]
+fn switching_stops_a_probe() {
+    let ((node, public), _servers) =
+        start_servers(|| async { (Server::quiet().await, Server::stalled().await) });
+    let app = App::start(&[("electrum_enabled_signet", "none")], &[&public]);
+    let probe = in_background({
+        let (client, url) = (app.live.client.clone(), public.url.clone());
+        move || client.probe_electrum_server(&url).unwrap()
+    });
+    public.wait_until("probed", |public| public.open() == 1);
+    app.use_own_node(&node);
+    let result = probe.recv_timeout(PROMPTLY).unwrap();
+    assert!(matches!(result, ConnectionResult::Failed(_)), "{result:?}");
+    public.wait_until("closed", |public| public.open() == 0);
+    assert_eq!(public.accepted(), 1);
+}
+
+/// A caller waiting for fee rates is told, both when its server is left for one that is down and
+/// when connections are turned off. Asking with no server allowed fails at once.
+#[test]
+fn a_fee_request_never_waits_for_a_server_that_is_gone() {
+    let ((node, public), _servers) =
+        start_servers(|| async { (Server::down().await, Server::quiet().await) });
+    let app = App::start(&servers(&public, &public), &[&public]);
+    let ask = || {
+        let client = app.live.client.clone();
+        in_background(move || client.estimate_fee([1, 2, 3]))
+    };
+
+    let waiting = ask();
+    public.wait_until("asked", |public| public.requests("estimatefee") > 0);
+    app.use_own_node(&node);
+    waiting.recv_timeout(PROMPTLY).unwrap().unwrap_err();
+
+    let waiting = ask();
+    std::thread::sleep(A_MOMENT);
+    let off = |app: &App| {
+        app.change(|s, update| s.set_electrum_enabled(NETWORK, ElectrumEnabled::None, update))
+    };
+    off(&app).unwrap();
+    waiting.recv_timeout(PROMPTLY).unwrap().unwrap_err();
+    ask().recv_timeout(PROMPTLY).unwrap().unwrap_err();
+}
+
+#[test]
+fn a_switch_returns_only_when_the_old_connections_are_closed() {
+    let ((node, public, _), _servers) = quiet_trio();
+    let app = App::start(&[], &[&public]);
+    let old_connection = app.live.client.gate.to_test(&public.url, |_| true);
+    let (returned, on_return) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (client, settings, db) = (&app.live.client, &app.settings, &app.db);
+        scope.spawn(move || {
+            let change =
+                |s: &mut Settings, update: &mut _| s.use_own_node(NETWORK, &node.url, update);
+            client
+                .change_servers(NETWORK, settings, db, change)
+                .unwrap();
+            returned.send(()).unwrap();
+        });
+        let early = on_return.recv_timeout(A_MOMENT);
+        drop(old_connection);
+        assert!(early.is_err(), "returned with a connection still open");
+        on_return.recv_timeout(PROMPTLY).unwrap();
+    });
+}
+
+/// Races every kind of request against many switches. After each switch to the own node the
+/// public server must have no connection left and get no new one.
+#[test]
+fn no_request_slips_past_a_switch() {
+    let ((node, public), _servers) =
+        start_servers(|| async { (Server::quiet().await, Server::quiet().await) });
+    let app = App::start(&servers(&public, &public), &[&public]);
+    app.open_a_wallet();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        for worker in 0..6 {
+            let (client, stop, url) = (app.live.client.clone(), stop.clone(), public.url.clone());
+            scope.spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match worker % 3 {
+                        0 => drop(client.probe_electrum_server(&url)),
+                        1 => drop(client.connect_to(true)),
+                        _ => client.reconnect(),
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            });
+        }
+        let failure = (0..25).find_map(|_| {
+            app.use_own_node(&node);
+            // The listener may still have to accept what was dialed before the switch.
+            std::thread::sleep(Duration::from_millis(20));
+            let before = public.accepted();
+            std::thread::sleep(Duration::from_millis(20));
+            let after = (public.accepted(), public.open());
+            app.change(|s, update| {
+                s.use_public_servers(NETWORK, public.url.clone(), public.url.clone(), update);
+                Ok(())
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            (after != (before, 0)).then_some((before, after))
+        });
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(failure, None, "(accepted, (accepted later, still open))");
+    });
+    assert!(public.accepted() > 25, "the public server was hardly used");
+}
+
+#[test]
+fn a_failed_write_keeps_the_connection_and_the_settings() {
+    let ((node, public, _), _servers) = quiet_trio();
+    let app = App::start(&servers(&public, &public), &[&public]);
+    app.open_a_wallet();
+    app.wait_connected(&public);
+    let before = app.config_after_restart();
+    let trigger = "CREATE TRIGGER full BEFORE INSERT ON fs_app_global_settings \
+         WHEN NEW.key = 'electrum_enabled_signet' BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+    app.db.lock().unwrap().execute_batch(trigger).unwrap();
+
+    app.change(|settings, update| settings.use_own_node(NETWORK, &node.url, update))
+        .unwrap_err();
+    assert_eq!(app.config_after_restart(), before, "half was saved");
+    let in_memory = app.settings.lock().unwrap().electrum_config(NETWORK);
+    assert_eq!(in_memory, before, "memory moved on without the database");
+    assert_eq!((public.open(), node.accepted()), (1, 0));
+}
+
+/// `bdk_electrum_streaming` ends the session on any error answer. Without the longer wait, the
+/// app would send all the wallet's script hashes again every two seconds.
+#[test]
+fn a_node_without_an_address_index_is_explained_and_left_alone() {
+    for (message, expected) in [
+        ("scripthash index disabled", "--sh-index"),
+        ("scripthash index rebuilding", "building its address index"),
+        ("scripthash index updating", "building its address index"),
+    ] {
+        let ((node, public), _servers) = start_servers(move || async move {
+            let node = Server::spawn(move |_, request| {
+                let scripthash = request.contains("blockchain.scripthash");
+                let otherwise = match scripthash {
+                    true => Answer::Error(message),
+                    false => Answer::Silence,
+                };
+                genesis_or(request, otherwise)
+            });
+            (node.await, Server::quiet().await)
+        });
+        let app = App::start(&[], &[&public]);
+        app.use_own_node(&node);
+        app.open_a_wallet();
+        app.live
+            .wait_for(Duration::from_secs(2), "explained", |status| {
+                status.state == ChainStatusState::Disconnected
+                    && status
+                        .problem
+                        .as_ref()
+                        .is_some_and(|p| p.contains(expected))
+            });
+        if expected == "--sh-index" {
+            std::thread::sleep(super::conn_loop::RECONNECT_DELAY + A_MOMENT);
+        }
+        assert_eq!(node.accepted(), 1, "tried again at once");
+    }
+}
+
+fn tip(age: Duration) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut header = genesis_block(NETWORK).header;
+    header.time = (now - age).as_secs() as u32;
+    let hex = serialize_hex(&header);
+    format!("{{\"height\":321,\"hex\":\"{hex}\"}}")
+}
+
+/// A node that answers everything, with a tip of `tip_age` and `history` for the script hash.
+async fn node_answering(tip_age: Duration, history: fn() -> Answer) -> Server {
+    Server::spawn(move |_, request| {
+        genesis_or(
+            request,
+            if request.contains("server.version") {
+                let name = "x".repeat(5000);
+                Answer::Result(format!("[\"rbitcoin\\n\\u202e {name}\",\"1.4\"]"))
+            } else if request.contains("headers.subscribe") {
+                Answer::Result(tip(tip_age))
+            } else {
+                history()
+            },
+        )
+    })
+    .await
+}
+
+fn test_node(app: &App, node: &Server) -> NodeCheck {
+    let node = app.public.own_node(&node.url).unwrap();
+    app.live.client.test_own_node(&node).unwrap()
+}
+
+#[test]
+fn testing_a_node_says_what_is_wrong_with_it() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let no_history = || Answer::Result("[]".into());
+    let ((ready, syncing, no_index, busy, other, down), _servers) =
+        start_servers(move || async move {
+            (
+                node_answering(100 * MINUTE, no_history).await,
+                node_answering(130 * MINUTE, no_history).await,
+                node_answering(MINUTE, || Answer::Error("scripthash index disabled")).await,
+                node_answering(MINUTE, || Answer::Error("scripthash index updating")).await,
+                Server::spawn(|_, _| {
+                    let header = serialize_hex(&genesis_block(Network::Bitcoin).header);
+                    Answer::Result(format!("\"{header}\""))
+                })
+                .await,
+                Server::down().await,
+            )
+        });
+    // Held, so this also shows that a candidate can be tested before the question is answered.
+    let app = App::start(&servers(&down, &other), &[&other]);
+
+    match test_node(&app, &ready) {
+        NodeCheck::Ready { software, height } => {
+            assert_eq!(height, 321);
+            assert!(software.starts_with("rbitcoin x"), "{software}");
+            assert!(software.chars().count() <= 201, "{}", software.len());
+        }
+        check => panic!("{check:?}"),
+    }
+    let check = test_node(&app, &syncing);
+    assert!(
+        matches!(check, NodeCheck::Syncing { height: 321, .. }),
+        "{check:?}"
+    );
+    let check = test_node(&app, &no_index);
+    assert!(matches!(check, NodeCheck::MissingAddressIndex), "{check:?}");
+    let check = test_node(&app, &busy);
+    assert!(matches!(check, NodeCheck::IndexBusy), "{check:?}");
+    match test_node(&app, &down) {
+        NodeCheck::Failed(why) => assert!(why.contains("first sync"), "{why}"),
+        check => panic!("{check:?}"),
+    }
+    assert_eq!(ready.accepted(), 1, "the check needs one connection");
+
+    assert!(app.public.own_node(&other.url).is_err());
+    let app = App::start(&[], &[]);
+    let check = test_node(&app, &other);
+    assert!(matches!(check, NodeCheck::WrongNetwork), "{check:?}");
+}
+
+/// The setup screen's test of another node is stopped too: once a node is chosen, no other
+/// server is connected to.
+#[test]
+fn switching_stops_the_test_of_another_node() {
+    let ((node, other), _servers) =
+        start_servers(|| async { (Server::quiet().await, Server::stalled().await) });
+    let app = App::start(&[], &[&other]);
+    let candidate = PublicServers::for_test(&[]).own_node(&other.url).unwrap();
+    let test = in_background({
+        let client = app.live.client.clone();
+        move || client.test_own_node(&candidate).unwrap()
+    });
+    other.wait_until("tested", |other| other.open() == 1);
+    app.use_own_node(&node);
+    let check = test.recv_timeout(PROMPTLY).unwrap();
+    assert!(matches!(check, NodeCheck::Failed(_)), "{check:?}");
+    other.wait_until("closed", |other| other.open() == 0);
+}

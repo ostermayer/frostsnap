@@ -812,7 +812,7 @@ pub(crate) mod test {
         };
         ChainClient::new(
             bitcoin::constants::genesis_block(NETWORK).block_hash(),
-            ElectrumConfig {
+            ElectrumConfig::Public {
                 enabled: ElectrumEnabled::None,
                 primary: String::new(),
                 backup: String::new(),

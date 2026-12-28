@@ -14,10 +14,13 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::settings::ElectrumEnabled;
+use crate::settings::ServerMode;
 
 use super::{
-    chain_sync::{Desired, ElectrumConfig, KeychainClient, ReconnectRequest},
+    chain_sync::{Desired, KeychainClient, ReconnectRequest},
+    node_check,
+    server_config::{ElectrumConfig, Server},
+    server_gate::{Gate, Lease},
     status_tracker::{ConnPhase, SharedStatus},
     tofu::{connection::Conn, trusted_certs::TrustStore, verifier::TofuError},
     wallet::KeychainId,
@@ -25,40 +28,24 @@ use super::{
 
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// Before trying again when our only server has no usable address index. Only the user, or some
+/// minutes of work by the node, can change that.
+const INDEX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const PING_DELAY: Duration = Duration::from_secs(21);
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Debug)]
-pub(super) struct ConnectedTo {
-    pub(super) url: String,
-    pub(super) on_backup: bool,
+/// A connection the loop is using or about to use.
+struct Session {
+    conn: Conn,
+    server: Server,
+    /// Last, so that it is dropped after the connection.
+    lease: Lease,
 }
 
-/// Whether `config` means the session on `connected_url` must end. A session survives changes to
-/// the other slot (e.g. toggling the backup while on the primary).
-pub(super) fn reconnect_needed(
-    on_backup: bool,
-    connected_url: &str,
-    config: &ElectrumConfig,
-) -> bool {
-    match config.enabled {
-        ElectrumEnabled::None => true,
-        ElectrumEnabled::PrimaryOnly if on_backup => true,
-        _ => {
-            let current_url = if on_backup {
-                &config.backup
-            } else {
-                &config.primary
-            };
-            connected_url != current_url
-        }
-    }
-}
-
-pub(super) fn connection_error_message(err: &TofuError) -> String {
+pub(super) fn connection_error(err: TofuError) -> anyhow::Error {
     match err {
-        TofuError::Other(err) => format!("{err:#}"),
-        TofuError::NotTrusted(_) => err.to_string(),
+        TofuError::Other(err) => err,
+        TofuError::NotTrusted(_) => anyhow!(err.to_string()),
     }
 }
 
@@ -85,7 +72,7 @@ async fn unless_desired_changes<T>(
 
 enum SessionEnd {
     /// The server stopped serving us after a good connect; prefer the other one next.
-    Failed,
+    Failed(anyhow::Error),
     NoLongerWanted,
     Closed,
 }
@@ -93,6 +80,7 @@ enum SessionEnd {
 pub(super) struct ConnLoop {
     pub(super) genesis_hash: BlockHash,
     pub(super) desired: watch::Receiver<Desired>,
+    pub(super) gate: Gate,
     pub(super) status: SharedStatus,
     pub(super) trust: TrustStore,
     pub(super) client: KeychainClient,
@@ -127,13 +115,14 @@ impl ConnLoop {
                 self.genesis_hash,
                 &desired.config,
                 std::mem::take(&mut prefer_backup),
+                &self.gate,
                 &self.trust,
                 &self.status,
             );
-            let (conn, server) = match unless_desired_changes(&mut self.desired, attempt).await {
-                Raced::Done(Some(connected)) => connected,
-                Raced::Done(None) => {
-                    if self.back_off().await.is_err() {
+            let session = match unless_desired_changes(&mut self.desired, attempt).await {
+                Raced::Done(Ok(session)) => session,
+                Raced::Done(Err(err)) => {
+                    if self.back_off(&desired.config, err).await.is_err() {
                         return;
                     }
                     continue;
@@ -142,12 +131,13 @@ impl ConnLoop {
                 Raced::Closed => return,
             };
 
-            match self.serve(conn, &server, generation).await {
+            let on_backup = session.server.on_backup;
+            match self.serve(session, generation).await {
                 SessionEnd::Closed => return,
                 SessionEnd::NoLongerWanted => {}
-                SessionEnd::Failed => {
-                    prefer_backup = !server.on_backup;
-                    if self.back_off().await.is_err() {
+                SessionEnd::Failed(err) => {
+                    prefer_backup = !on_backup;
+                    if self.back_off(&desired.config, err).await.is_err() {
                         return;
                     }
                 }
@@ -155,15 +145,28 @@ impl ConnLoop {
         }
     }
 
-    async fn back_off(&mut self) -> Result<(), ()> {
-        self.status.set_disconnected();
-        match unless_desired_changes(&mut self.desired, tokio::time::sleep(RECONNECT_DELAY)).await {
+    async fn back_off(&mut self, config: &ElectrumConfig, err: anyhow::Error) -> Result<(), ()> {
+        let own_node = config.mode() == Some(ServerMode::OwnNode);
+        self.status
+            .set_disconnected(Some(node_check::explain(&err, own_node)));
+        let no_index = node_check::index_problem(&err).is_some();
+        let delay = if no_index && config.servers().len() == 1 {
+            INDEX_RETRY_DELAY
+        } else {
+            RECONNECT_DELAY
+        };
+        match unless_desired_changes(&mut self.desired, tokio::time::sleep(delay)).await {
             Raced::Closed => Err(()),
             Raced::Done(()) | Raced::Changed => Ok(()),
         }
     }
 
-    async fn serve(&mut self, mut conn: Conn, server: &ConnectedTo, generation: u64) -> SessionEnd {
+    async fn serve(&mut self, session: Session, generation: u64) -> SessionEnd {
+        let Session {
+            mut conn,
+            server,
+            lease,
+        } = session;
         let Self {
             desired,
             status,
@@ -178,29 +181,30 @@ impl ConnLoop {
             let session =
                 run_connection(&mut conn, electrum_state, client_recv, update_sender).fuse();
             let keepalive = keepalive(client).fuse();
-            let unwanted = desired
-                .wait_for(|d| {
-                    !d.should_connect()
-                        || d.reconnect.generation != generation
-                        || reconnect_needed(server.on_backup, &server.url, &d.config)
-                })
+            let reconnect = desired
+                .wait_for(|d| d.reconnect.generation != generation)
                 .map(|res| res.is_ok())
                 .fuse();
-            pin_mut!(session, keepalive, unwanted);
+            let withdrawn = lease.withdrawn().fuse();
+            pin_mut!(session, keepalive, reconnect, withdrawn);
             select_biased! {
-                still_open = unwanted => if still_open {
-                    tracing::info!(url = server.url, "Leaving the server: no longer wanted");
+                _ = withdrawn => {
+                    tracing::info!(url = server.url, "Leaving the server: no longer allowed");
+                    SessionEnd::NoLongerWanted
+                },
+                still_open = reconnect => if still_open {
+                    tracing::info!(url = server.url, "Leaving the server to reconnect");
                     SessionEnd::NoLongerWanted
                 } else {
                     SessionEnd::Closed
                 },
                 err = keepalive => {
                     tracing::error!(error = format!("{err:#}"), "Failed to keep connection alive");
-                    SessionEnd::Failed
+                    SessionEnd::Failed(err)
                 },
                 err = session => {
                     tracing::warn!(error = format!("{err:#}"), "Connection service failed");
-                    SessionEnd::Failed
+                    SessionEnd::Failed(err)
                 },
             }
         };
@@ -208,71 +212,65 @@ impl ConnLoop {
         // Dropped rather than shut down: a TLS close can stall on a peer that stops reading,
         // and nothing may stand between the loop and the watch.
         drop(conn);
-        if matches!(end, SessionEnd::Closed) {
-            return end;
+        if matches!(end, SessionEnd::NoLongerWanted) {
+            if desired.borrow().should_connect() {
+                status.set_disconnected(None);
+            } else {
+                status.set_phase(ConnPhase::Idle);
+            }
         }
-        if desired.borrow().should_connect() {
-            status.set_disconnected();
-        } else {
-            status.set_phase(ConnPhase::Idle);
-        }
+        // Only now may whoever withdrew the lease go on: the status has left the server too.
+        drop(lease);
         end
     }
 }
 
-pub(super) async fn try_connect(
+/// Connect to the first allowed server that answers, or fail with what the last one tried said.
+async fn try_connect(
     genesis_hash: BlockHash,
     config: &ElectrumConfig,
     prefer_backup: bool,
+    gate: &Gate,
     trust: &TrustStore,
     status: &SharedStatus,
-) -> Option<(Conn, ConnectedTo)> {
-    let urls_to_try: Vec<(bool, &String)> = match config.enabled {
-        ElectrumEnabled::All if prefer_backup => {
-            vec![(true, &config.backup), (false, &config.primary)]
-        }
-        ElectrumEnabled::All => vec![(false, &config.primary), (true, &config.backup)],
-        ElectrumEnabled::PrimaryOnly => vec![(false, &config.primary)],
-        ElectrumEnabled::None => return None,
-    };
+) -> anyhow::Result<Session> {
+    let mut servers = config.servers();
+    if prefer_backup {
+        servers.sort_by_key(|server| !server.on_backup);
+    }
     let certificates = trust.snapshot();
+    let mut last_err = anyhow!("no server may be used");
 
-    for (is_backup, url) in urls_to_try {
+    for server in servers {
+        // `config` may be out of date by now. The gate knows the settings of this moment.
+        let Some(lease) = gate.to_use(&server) else {
+            continue;
+        };
+        let Server { on_backup, url } = &server;
         status.set_phase(ConnPhase::Connecting {
-            on_backup: is_backup,
+            on_backup: *on_backup,
         });
         tracing::info!("Connecting to {}.", url);
 
-        match Conn::new(genesis_hash, url, CONNECT_TIMEOUT, &certificates).await {
+        match lease.connect(genesis_hash, &certificates).await {
             Ok(conn) => {
-                status.set_phase(ConnPhase::Connected {
-                    on_backup: is_backup,
-                    url: url.clone(),
-                });
+                status.set_phase(ConnPhase::Connected(server.clone()));
                 tracing::info!("Connection established with {}.", url);
-                return Some((
+                return Ok(Session {
                     conn,
-                    ConnectedTo {
-                        url: url.clone(),
-                        on_backup: is_backup,
-                    },
-                ));
+                    server,
+                    lease,
+                });
             }
             Err(err) => {
-                tracing::error!(
-                    err = connection_error_message(&err),
-                    url,
-                    "failed to connect",
-                );
+                last_err = connection_error(err);
+                tracing::error!(err = format!("{last_err:#}"), url, "failed to connect");
             }
         }
     }
 
-    tracing::error!(
-        reconnecting_in_secs = RECONNECT_DELAY.as_secs_f32(),
-        "Failed to connect to all Electrum servers"
-    );
-    None
+    tracing::error!("Failed to connect to all Electrum servers");
+    Err(last_err)
 }
 
 async fn keepalive(client: &KeychainClient) -> anyhow::Error {
@@ -339,6 +337,7 @@ pub(crate) mod tests {
     use crate::bitcoin::tofu::trusted_certs::TrustedCertificates;
     use crate::bitcoin::tofu::verifier::UntrustedCertificate;
     use crate::persist::Persisted;
+    use crate::settings::ElectrumEnabled;
     use bdk_chain::bitcoin::{consensus, constants, params::Params, Network};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -355,7 +354,7 @@ pub(crate) mod tests {
         let err = TofuError::Other(err);
 
         assert_eq!(
-            connection_error_message(&err),
+            format!("{:#}", connection_error(err)),
             "connecting to tcp://127.0.0.1:1: Connection refused"
         );
     }
@@ -372,7 +371,7 @@ pub(crate) mod tests {
         }));
 
         assert_eq!(
-            connection_error_message(&err),
+            format!("{:#}", connection_error(err)),
             "Untrusted certificate for ssl://electrum.example:50002"
         );
     }
@@ -559,35 +558,26 @@ pub(crate) mod tests {
     }
 
     fn cfg(enabled: ElectrumEnabled, primary: &str, backup: &str) -> ElectrumConfig {
-        ElectrumConfig {
+        ElectrumConfig::Public {
             enabled,
             primary: primary.into(),
             backup: backup.into(),
         }
     }
 
-    fn status_for(config: &ElectrumConfig) -> SharedStatus {
-        SharedStatus::new(watch::channel(Desired::new(config.clone())).1)
-    }
-
-    #[test]
-    fn reconnect_needed_only_when_current_server_is_affected() {
-        use ElectrumEnabled::{All, None, PrimaryOnly};
-        let (p, b) = ("tcp://p:1", "tcp://b:1");
-
-        // On the primary: changes to the backup slot leave it alone.
-        assert!(!reconnect_needed(false, p, &cfg(All, p, b)));
-        assert!(!reconnect_needed(false, p, &cfg(PrimaryOnly, p, b)));
-        assert!(!reconnect_needed(false, p, &cfg(All, p, "tcp://b:2")));
-        assert!(reconnect_needed(false, p, &cfg(None, p, b)));
-        assert!(reconnect_needed(false, p, &cfg(All, "tcp://p:2", b)));
-
-        // On the backup (only reachable with All): symmetric.
-        assert!(!reconnect_needed(true, b, &cfg(All, p, b)));
-        assert!(!reconnect_needed(true, b, &cfg(All, "tcp://p:2", b)));
-        assert!(reconnect_needed(true, b, &cfg(PrimaryOnly, p, b)));
-        assert!(reconnect_needed(true, b, &cfg(All, p, "tcp://b:2")));
-        assert!(reconnect_needed(true, b, &cfg(None, p, b)));
+    async fn connect(config: &ElectrumConfig, prefer_backup: bool) -> anyhow::Result<Session> {
+        let mut desired = Desired::new(config.clone());
+        desired.started = true;
+        let (_desired, desired_rx) = watch::channel(desired);
+        try_connect(
+            signet_genesis(),
+            config,
+            prefer_backup,
+            &Gate::new(desired_rx.clone()),
+            &signet_trust_store(),
+            &SharedStatus::new(desired_rx),
+        )
+        .await
     }
 
     /// musdom's bug: a broken primary must not stop the failover to a working backup.
@@ -598,16 +588,10 @@ pub(crate) mod tests {
             &refused_url().await,
             &spawn_fake_signet_server().await,
         );
-        let (_conn, server) = try_connect(
-            signet_genesis(),
-            &config,
-            false,
-            &signet_trust_store(),
-            &status_for(&config),
-        )
-        .await
-        .expect("should fail over to the working backup");
-        assert!(server.on_backup);
+        let session = connect(&config, false)
+            .await
+            .expect("should fail over to the working backup");
+        assert!(session.server.on_backup);
     }
 
     /// adam's bug: after a session failure the loop prefers the other server, and the attempt
@@ -620,16 +604,8 @@ pub(crate) mod tests {
             &spawn_fake_signet_server().await,
             &backup,
         );
-        let (_conn, server) = try_connect(
-            signet_genesis(),
-            &config,
-            true,
-            &signet_trust_store(),
-            &status_for(&config),
-        )
-        .await
-        .expect("should connect");
-        assert_eq!(server.url, backup);
+        let session = connect(&config, true).await.expect("should connect");
+        assert_eq!(session.server.url, backup);
     }
 
     #[tokio::test]
@@ -639,14 +615,6 @@ pub(crate) mod tests {
             &refused_url().await,
             &spawn_fake_signet_server().await,
         );
-        assert!(try_connect(
-            signet_genesis(),
-            &config,
-            true,
-            &signet_trust_store(),
-            &status_for(&config),
-        )
-        .await
-        .is_none());
+        assert!(connect(&config, true).await.is_err());
     }
 }
