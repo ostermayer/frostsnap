@@ -53,7 +53,7 @@ Future<bool> confirmPublicServers(BuildContext context, ElectrumServer server) {
         'in your wallet.',
       ),
       Text('${server.publicUrl}\n${server.backupUrl}'),
-      Text(explorerSummary(server.explorer)),
+      Text(explorerSummaryWhenPublic(server)),
     ],
     answers: [
       const ServerAnswer('Cancel'),

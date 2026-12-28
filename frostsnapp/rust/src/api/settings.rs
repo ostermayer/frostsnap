@@ -395,6 +395,8 @@ pub struct ElectrumServer {
     /// The primary server to offer when the user turns to public servers.
     pub public_url: String,
     pub explorer: BlockExplorer,
+    /// What `explorer` would be if the user turned to public servers now.
+    pub public_explorer: BlockExplorer,
     /// What a transaction id goes on the end of to open it in the explorer, or `None` when there
     /// are no links.
     pub tx_url_base: Option<String>,
@@ -422,6 +424,7 @@ impl ElectrumSettings {
                     backup_url,
                     enabled,
                     public_url: settings.public_electrum_server(network),
+                    public_explorer: settings.block_explorer_when_public(network),
                     tx_url_base: explorer.tx_url_base(network),
                     explorer,
                 }

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/servers/server_sheet.dart';
 import 'package:frostsnap/settings.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/theme.dart';
@@ -20,6 +21,24 @@ String explorerSummary(BlockExplorer explorer) => switch (explorer) {
         'transaction you look at.',
 };
 
+/// The same for right after [server] turned to public servers.
+String explorerSummaryWhenPublic(ElectrumServer server) =>
+    server.explorer == server.publicExplorer
+    ? explorerSummary(server.explorer)
+    : 'Links to a block explorer will be on. They open '
+          '${_name(server.publicExplorer)}, which then sees the transaction you '
+          'look at.';
+
+String _summaryNow(ElectrumServer server) {
+  final waits =
+      server.held != null &&
+      server.explorer is BlockExplorer_None &&
+      server.publicExplorer is! BlockExplorer_None;
+  return waits
+      ? 'Links to a block explorer are off until you choose a server.'
+      : explorerSummary(server.explorer);
+}
+
 /// The server page's setting for where [server]'s transaction links go.
 class ExplorerPreference extends StatelessWidget {
   final ElectrumServer server;
@@ -30,7 +49,7 @@ class ExplorerPreference extends StatelessWidget {
   Widget build(BuildContext context) => ListTile(
     leading: const Icon(Icons.travel_explore),
     title: const Text('Block explorer'),
-    subtitle: Text(explorerSummary(server.explorer)),
+    subtitle: Text(_summaryNow(server)),
     trailing: const Icon(Icons.chevron_right),
     onTap: () => showBottomSheetOrDialog(
       context,
@@ -103,6 +122,7 @@ class _ExplorerChoiceState extends State<ExplorerChoice> {
       _saving = true;
       _error = null;
     });
+    final sheet = context;
     try {
       await settings.setBlockExplorer(
         network: widget.network,
@@ -110,10 +130,12 @@ class _ExplorerChoiceState extends State<ExplorerChoice> {
       );
       if (mounted && route.isCurrent) Navigator.pop(context);
     } catch (e) {
-      if (!mounted) return;
+      final error = displayExceptionMessage(e);
+      // A sheet can still be dragged away.
+      if (!mounted || !route.isCurrent) return showErrorSnackbar(sheet, error);
       setState(() {
         _saving = false;
-        _error = displayExceptionMessage(e);
+        _error = error;
       });
     }
   }
@@ -126,49 +148,52 @@ class _ExplorerChoiceState extends State<ExplorerChoice> {
   @override
   Widget build(BuildContext context) {
     final error = _error;
-    return RadioGroup<_Kind>(
-      groupValue: _kind,
-      onChanged: _choose,
-      child: ServerSheetBody(
-        scrollController: widget.scrollController,
-        actions: [
-          FilledButton(
-            onPressed: _saving ? null : _save,
-            child: const Text('Save'),
-          ),
-        ],
-        children: [
-          const Text(
-            'A transaction can link to a website that shows it. That website '
-            'then knows that you are interested in the transaction.',
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const _Option(_Kind.none, 'None', 'No links. Most private.'),
-              const _Option(
-                _Kind.custom,
-                'My own explorer',
-                'For example mempool on your own node.',
-              ),
-              if (_kind == _Kind.custom) _addressField(),
-              for (final explorer in _public)
-                _Option(
-                  _kindOf(explorer),
-                  _name(explorer),
-                  'Public website. It sees the transactions you look at.',
-                ),
-            ],
-          ),
-          if (error != null && _kind != _Kind.custom)
-            Semantics(
-              liveRegion: true,
-              child: Text(
-                error,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
+    return PopScope(
+      canPop: !_saving,
+      child: RadioGroup<_Kind>(
+        groupValue: _kind,
+        onChanged: _choose,
+        child: ServerSheetBody(
+          scrollController: widget.scrollController,
+          actions: [
+            FilledButton(
+              onPressed: _saving ? null : _save,
+              child: const Text('Save'),
             ),
-        ],
+          ],
+          children: [
+            const Text(
+              'A transaction can link to a website that shows it. That website '
+              'then knows that you are interested in the transaction.',
+            ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _Option(_Kind.none, 'None', 'No links. Most private.'),
+                const _Option(
+                  _Kind.custom,
+                  'My own explorer',
+                  'For example mempool on your own node.',
+                ),
+                if (_kind == _Kind.custom) _addressField(),
+                for (final explorer in _public)
+                  _Option(
+                    _kindOf(explorer),
+                    _name(explorer),
+                    'Public website. It sees the transactions you look at.',
+                  ),
+              ],
+            ),
+            if (error != null && _kind != _Kind.custom)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  error,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

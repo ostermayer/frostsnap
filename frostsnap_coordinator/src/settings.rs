@@ -272,14 +272,26 @@ impl Settings {
     /// their choice of an explorer was damaged, and when they never chose one but are not in
     /// public mode either.
     pub fn block_explorer(&self, network: bitcoin::Network) -> BlockExplorer {
+        let is_public = matches!(self.electrum_config(network), ElectrumConfig::Public { .. });
+        self.block_explorer_if(network, is_public)
+    }
+
+    /// Where the links would go if the user turned to public servers now.
+    pub fn block_explorer_when_public(&self, network: bitcoin::Network) -> BlockExplorer {
+        self.block_explorer_if(network, true)
+    }
+
+    fn block_explorer_if(&self, network: bitcoin::Network, is_public: bool) -> BlockExplorer {
         if self.unreadable.contains(&(network, ServerRow::Explorer)) {
             return BlockExplorer::None;
         }
         let chosen = self.block_explorers.get(&network).cloned();
-        let explorer = chosen.unwrap_or_else(|| match self.electrum_config(network) {
-            ElectrumConfig::Public { .. } => BlockExplorer::default(),
-            ElectrumConfig::OwnNode { .. } | ElectrumConfig::Held(_) => BlockExplorer::None,
-        });
+        let unchosen = if is_public {
+            BlockExplorer::default()
+        } else {
+            BlockExplorer::None
+        };
+        let explorer = chosen.unwrap_or(unchosen);
         match explorer.tx_url_base(network) {
             Some(_) => explorer,
             None => BlockExplorer::None,
@@ -1021,6 +1033,15 @@ mod test {
             (&[own], BlockExplorer::None),
         ] {
             assert_eq!(explorer(&mut database(rows)), expected, "{rows:?}");
+
+            // What the app says about going public is what then happens.
+            let mut db = database(rows);
+            let announced = load(&mut db).block_explorer_when_public(Signet);
+            change(&mut db, |s, u| {
+                s.use_public_servers(Signet, "tcp://p:1".into(), "tcp://b:1".into(), u)
+                    .unwrap()
+            });
+            assert_eq!(announced, explorer(&mut db), "{rows:?}");
         }
         let mut db = database(&[damaged]);
         db.execute("UPDATE fs_app_global_settings SET value = x'ff'", [])

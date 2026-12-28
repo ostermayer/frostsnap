@@ -114,7 +114,13 @@ void main() {
     expect(find.textContaining('can see the addresses'), findsWidgets);
     expect(find.textContaining(primary), findsOneWidget);
     expect(find.textContaining(backup), findsOneWidget);
-    expect(find.text('Links to a block explorer are off.'), findsNWidgets(2));
+    expect(
+      find.text(
+        'Links to a block explorer will be on. They open mempool.space, which '
+        'then sees the transaction you look at.',
+      ),
+      findsOneWidget,
+    );
     await tester.tapText('Cancel');
     expect(settings.calls, isEmpty);
     expect(shownMode(tester), ServerMode.ownNode);
@@ -155,6 +161,27 @@ void main() {
       await tester.tapText(answer);
       await tester.answer(settings.answers.last, null);
       expect(find.text(answer), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('the explorer text says what holds now and after the answer', (
+    tester,
+  ) async {
+    const untilChosen =
+        'Links to a block explorer are off until you choose a server.';
+    const off = 'Links to a block explorer are off.';
+    for (final held in HeldReason.values) {
+      await openPage(tester, serverWith(held: held));
+      expect(find.text(untilChosen), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await openPage(
+        tester,
+        serverWith(held: held, publicExplorer: const BlockExplorer.none()),
+      );
+      expect(find.text(off), findsOneWidget);
+      await tester.tapText('Public servers');
+      expect(find.text(off), findsNWidgets(2), reason: 'page and dialog');
       await tester.pumpWidget(const SizedBox());
     }
   });

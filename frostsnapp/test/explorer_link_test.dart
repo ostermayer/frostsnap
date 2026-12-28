@@ -111,6 +111,21 @@ void main() {
       expect(find.byType(ExplorerChoice), findsNothing);
     });
 
+    testWidgets('stays open while it saves', (tester) async {
+      final settings = await open(tester, ownNode);
+      await tester.tapText('mempool.space');
+      await tester.tapText('Save');
+      await tester.tapAt(const Offset(200, 5));
+      await settle(tester);
+      expect(find.byType(ExplorerChoice), findsOneWidget);
+      settings.answers.last.completeError('disk full');
+      await settle(tester);
+      expect(find.text('disk full'), findsOneWidget);
+      await tester.tapAt(const Offset(200, 5));
+      await settle(tester);
+      expect(find.byType(ExplorerChoice), findsNothing);
+    });
+
     testWidgets('a bad address of my own is explained', (tester) async {
       final settings = await open(tester, ownNode);
       await tester.tapText('My own explorer');

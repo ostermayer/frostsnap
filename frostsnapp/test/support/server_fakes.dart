@@ -21,6 +21,7 @@ ElectrumServer serverWith({
   String? url,
   ElectrumEnabled enabled = ElectrumEnabled.all,
   BlockExplorer explorer = const BlockExplorer.none(),
+  BlockExplorer publicExplorer = const BlockExplorer.mempoolSpace(),
   String? txUrlBase,
 }) => ElectrumServer(
   network: network,
@@ -31,6 +32,7 @@ ElectrumServer serverWith({
   enabled: enabled,
   publicUrl: primary,
   explorer: explorer,
+  publicExplorer: publicExplorer,
   txUrlBase: txUrlBase,
 );
 
@@ -68,9 +70,10 @@ const refused =
     'The node refused the connection. It may be stopped or still doing its '
     'first sync.';
 
+/// Like the one from Rust, which names only the host.
 UntrustedCertificate certificateFor(String url) => UntrustedCertificate(
   fingerprint: 'ab' * 32,
-  serverUrl: url,
+  serverUrl: Uri.parse(url).host,
   isChanged: false,
   certificateDer: Uint8List.fromList([1, 2, 3]),
 );
