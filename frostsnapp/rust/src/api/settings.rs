@@ -7,9 +7,12 @@ pub use frostsnap_coordinator::bitcoin::chain_sync::{
     ChainStatus, ChainStatusState, ConnectionResult,
 };
 pub use frostsnap_coordinator::bitcoin::node_check::NodeCheck;
+pub use frostsnap_coordinator::bitcoin::node_finder::FoundNode;
+pub use frostsnap_coordinator::bitcoin::server_address::Reach;
 pub use frostsnap_coordinator::bitcoin::server_config::HeldReason;
 use frostsnap_coordinator::bitcoin::server_config::PublicServers;
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
+pub use frostsnap_coordinator::block_explorer::BlockExplorer;
 use frostsnap_coordinator::persist::Persisted;
 pub use frostsnap_coordinator::settings::{ElectrumEnabled, ServerMode};
 use frostsnap_coordinator::settings::{Mutation, Settings as RSettings};
@@ -213,8 +216,16 @@ impl Settings {
         self.chain_client(network)?.test_own_node(&node)
     }
 
-    /// Use only the user's own node at `url`. When this returns, nothing is connected to any
-    /// other server.
+    /// Look for a node on this computer that serves `network`, for one second at most. Only for
+    /// when the user asks for it.
+    pub fn find_own_nodes(&self, network: BitcoinNetwork) -> Result<Vec<FoundNode>> {
+        let public_servers = self.settings.lock().unwrap().public_servers().clone();
+        self.chain_client(network)?
+            .find_own_nodes(network, &public_servers)
+    }
+
+    /// Use only the user's own node at `url`, and turn transaction links off if another choice
+    /// of servers was in use. When this returns, nothing is connected to any other server.
     pub fn use_own_node(&self, network: BitcoinNetwork, url: String) -> Result<()> {
         self.change_servers(network, |settings, update| {
             settings.use_own_node(network, &url, update)
@@ -239,6 +250,28 @@ impl Settings {
         self.change_servers(network, |settings, update| {
             settings.keep_public_backup(network, update)
         })
+    }
+
+    /// Send `network`'s transaction links to `explorer`, or hide them with
+    /// [`BlockExplorer::None`]. The address of a custom explorer is checked first.
+    pub fn set_block_explorer(
+        &self,
+        network: BitcoinNetwork,
+        explorer: BlockExplorer,
+    ) -> Result<()> {
+        let explorer = match explorer {
+            BlockExplorer::Custom(url) => BlockExplorer::custom(&url)?,
+            explorer => explorer,
+        };
+        self.settings.lock().unwrap().mutate_or_keep(
+            &mut *self.db.lock().unwrap(),
+            |settings, update| {
+                settings.set_block_explorer(network, explorer, update);
+                Ok(())
+            },
+        )?;
+        self.emit_electrum_settings();
+        Ok(())
     }
 
     fn change_servers(
@@ -360,6 +393,12 @@ pub struct ElectrumServer {
     /// The saved backup server. Not used in own-node mode.
     pub backup_url: String,
     pub enabled: ElectrumEnabled,
+    /// The primary server to offer when the user turns to public servers.
+    pub public_url: String,
+    pub explorer: BlockExplorer,
+    /// What a transaction id goes on the end of to open it in the explorer, or `None` when there
+    /// are no links.
+    pub tx_url_base: Option<String>,
 }
 
 pub struct ElectrumSettings {
@@ -375,6 +414,7 @@ impl ElectrumSettings {
                 let url = settings.get_electrum_server(network);
                 let backup_url = settings.get_backup_electrum_server(network);
                 let enabled = settings.get_electrum_enabled(network);
+                let explorer = settings.block_explorer(network);
                 ElectrumServer {
                     network,
                     mode: config.mode(),
@@ -382,11 +422,39 @@ impl ElectrumSettings {
                     url,
                     backup_url,
                     enabled,
+                    public_url: settings.public_electrum_server(network),
+                    tx_url_base: explorer.tx_url_base(network),
+                    explorer,
                 }
             })
             .collect::<Vec<_>>();
         ElectrumSettings { electrum_servers }
     }
+}
+
+/// The explorers the app knows for `network`, other than none or a custom one.
+#[frb(sync)]
+pub fn known_block_explorers(network: BitcoinNetwork) -> Vec<BlockExplorer> {
+    BlockExplorer::known(network)
+}
+
+/// The address of the user's own node, as they typed it.
+pub struct OwnNodeAddress {
+    pub url: String,
+    pub tls: bool,
+    pub reach: Reach,
+}
+
+/// Read what the user typed as the address of their node, without contacting anything. `tls` says
+/// whether to encrypt if they typed no scheme. Fails with what is wrong with the address.
+#[frb(sync)]
+pub fn read_own_node_address(typed: String, tls: bool) -> Result<OwnNodeAddress> {
+    let node = PublicServers::default().read_own_node(&typed, tls)?;
+    Ok(OwnNodeAddress {
+        url: node.url().to_string(),
+        tls: node.tls(),
+        reach: node.reach(),
+    })
 }
 
 #[frb(mirror(ChainStatus))]
@@ -453,4 +521,25 @@ pub enum _NodeCheck {
     WrongNetwork,
     CertificatePromptNeeded(UntrustedCertificate),
     Failed(String),
+}
+
+#[frb(mirror(FoundNode))]
+pub struct _FoundNode {
+    pub url: String,
+    pub check: NodeCheck,
+}
+
+#[frb(mirror(Reach))]
+pub enum _Reach {
+    ThisComputer,
+    LocalNetwork,
+    Internet,
+}
+
+#[frb(mirror(BlockExplorer))]
+pub enum _BlockExplorer {
+    MempoolSpace,
+    Blockstream,
+    None,
+    Custom(String),
 }
