@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/fee_rates.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 
 enum Eta {
@@ -18,21 +18,16 @@ enum Eta {
 }
 
 class FeeRatePickerDialog extends StatefulWidget {
-  final BuildTxState state;
-  final WalletContext walletContext;
+  final FeeRates rates;
 
-  const FeeRatePickerDialog({
-    super.key,
-    required this.walletContext,
-    required this.state,
-  });
+  const FeeRatePickerDialog({super.key, required this.rates});
 
   @override
   State<FeeRatePickerDialog> createState() => _FeeRatePickerDialogState();
 }
 
 class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
-  BuildTxState get state => widget.state;
+  BuildTxState get state => widget.rates.state;
   late final StreamSubscription<void> _changesSub;
   // Current selection.
   Eta? currentSelection;
@@ -72,10 +67,6 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
     customFeerateFocusNode.dispose();
     _changesSub.cancel();
     super.dispose();
-  }
-
-  _onRefresh(BuildContext context) async {
-    final _ = await state.refreshConfirmationEstimates();
   }
 
   void _onTapTile(BuildContext context, Eta? eta) {
@@ -257,7 +248,7 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
       customBorder: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(4.0),
       ),
-      onTap: () => _onRefresh(context),
+      onTap: widget.rates.refresh,
       child: SizedBox(
         height: 32.0,
         width: 192.0,
@@ -280,6 +271,24 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
       ),
     );
 
+    final problem = ListenableBuilder(
+      listenable: widget.rates,
+      builder: (context, _) => switch (widget.rates.problem) {
+        null => const SizedBox.shrink(),
+        final problem => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Semantics(
+            liveRegion: true,
+            child: Text(
+              problem,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: theme.colorScheme.error),
+            ),
+          ),
+        ),
+      },
+    );
+
     final etaListCard = Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Column(
@@ -297,13 +306,13 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: 580),
         child: RefreshIndicator(
-          onRefresh: () async => _onRefresh(context),
+          onRefresh: widget.rates.refresh,
           child: SingleChildScrollView(
             physics: AlwaysScrollableScrollPhysics(),
             child: Column(
               spacing: 12.0,
               mainAxisSize: MainAxisSize.min,
-              children: [feerateTitle, pullDownToRefresh, etaListCard],
+              children: [feerateTitle, pullDownToRefresh, problem, etaListCard],
             ),
           ),
         ),

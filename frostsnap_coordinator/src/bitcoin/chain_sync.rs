@@ -347,7 +347,7 @@ impl ChainClient {
                     Err(anyhow!(SETTINGS_CHANGED))
                 }
                 answers = tokio::time::timeout(FEE_TIMEOUT, answers) => {
-                    let answers = answers.map_err(|_| anyhow!("The server did not answer in time"))?;
+                    let answers = answers.map_err(|_| anyhow!("the server did not answer in time"))?;
                     let answers =
                         answers.map_err(|err| anyhow!(node_check::shown(&format!("{err:#}"))))?;
                     Ok(answers.into_iter().flatten().collect())

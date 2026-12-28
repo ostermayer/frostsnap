@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:frostsnap/device_selector.dart';
+import 'package:frostsnap/fee_rates.dart';
 import 'package:frostsnap/camera/camera.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:flutter/services.dart';
@@ -54,6 +55,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   late final ScrollController scrollController;
   late final BuildTxState state;
+  late final FeeRates feeRates;
   late final SignerSelection selection;
 
   /// The coin selection confirming the amount produced. Reserves nothing; committing it (the
@@ -66,7 +68,6 @@ class _WalletSendPageState extends State<WalletSendPage> {
   late final AmountInputController amountController;
 
   var pageIndex = SendPageIndex.recipient;
-  bool estimateRunning = false;
 
   @override
   void initState() {
@@ -80,8 +81,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     final accessStructure = state.accessStructures().first;
     state.setAccessId(accessId: accessStructure.accessStructureId());
     selection = coord.signerSelection(accessStructure: accessStructure);
-    if (state.confirmationEstimates() == null)
-      state.refreshConfirmationEstimates();
+    feeRates = FeeRates(state);
 
     _changesSub = state.changes().watch().listen(
       (_) => mounted ? setState(() {}) : null,
@@ -136,6 +136,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     amountController.dispose();
     addrController.dispose();
     _changesSub.cancel();
+    feeRates.dispose();
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
@@ -147,17 +148,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!mounted) return;
-    if (state.confirmationEstimates() == null) {
-      try {
-        state.refreshConfirmationEstimates();
-      } catch (e, _) {
-        // Ignore in production, log in debug.
-        assert(() {
-          print('Ignored exception: $e');
-          return true;
-        }());
-      }
-    }
+    if (state.confirmationEstimates() == null) feeRates.refresh();
   }
 
   Widget _buildCompletedAmountAndFee(BuildContext context) {
@@ -269,14 +260,6 @@ class _WalletSendPageState extends State<WalletSendPage> {
     );
   }
 
-  void refreshConfirmationEstimates() async {
-    if (!mounted) return;
-    if (estimateRunning) return;
-    setState(() => estimateRunning = true);
-    await state.refreshConfirmationEstimates();
-    if (mounted) setState(() => estimateRunning = false);
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -287,18 +270,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
       onPressed: pageIndex.index < SendPageIndex.signers.index
           ? () => showFeeRateDialog(context)
           : null,
-      icon: Stack(
-        alignment: AlignmentDirectional.bottomCenter,
-        children: [
-          Icon(Icons.speed_rounded),
-          if (estimateRunning)
-            SizedBox(
-              height: 2.0,
-              width: 12.0,
-              child: LinearProgressIndicator(),
-            ),
-        ],
-      ),
+      icon: Icon(Icons.speed_rounded),
       label: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
@@ -596,14 +568,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
       summaryRowLabel(context, text);
 
   Future<ConfirmationTarget?> showFeeRateDialog(BuildContext context) async {
-    final walletCtx = WalletContext.of(context)!;
-
     final target = await showDialog<ConfirmationTarget>(
       context: context,
       builder: (context) {
         return BackdropFilter(
           filter: blurFilter,
-          child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
+          child: FeeRatePickerDialog(rates: feeRates),
         );
       },
     );

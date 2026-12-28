@@ -2,6 +2,7 @@ import 'package:frostsnap/device_selector.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/fee_rates.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -184,13 +185,13 @@ class ConsolidatePage extends StatefulWidget {
 class _ConsolidatePageState extends State<ConsolidatePage> {
   /// Borrowed to hold the feerate the send flow's picker sets.
   BuildTxState? state;
+  FeeRates? feeRates;
   StreamSubscription<void>? stateSub;
   SendPlan? plan;
 
   /// What the plan would be with plentiful nonces: what a capped [plan] falls short of.
   SendPlan? uncappedPlan;
   ConsolidatePlanError? planError;
-  bool estimateRunning = false;
   late final ScrollController scrollController;
   late final SignerSelection selection;
 
@@ -212,9 +213,8 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     final accessStructure = built.accessStructures().first;
     built.setAccessId(accessId: accessStructure.accessStructureId());
     selection = coord.signerSelection(accessStructure: accessStructure);
-    if (built.confirmationEstimates() == null) {
-      built.refreshConfirmationEstimates();
-    }
+    final rates = feeRates = FeeRates(built);
+    if (built.confirmationEstimates() == null) rates.refresh();
     setState(() => state = built);
     stateSub = built.changes().watch().listen(
       (_) => mounted ? setState(() {}) : null,
@@ -225,13 +225,13 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   @override
   void dispose() {
     stateSub?.cancel();
+    feeRates?.dispose();
     state?.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
   }
 
   Future<void> _plan({bool repick = false}) async {
-    final walletCtx = WalletContext.of(context)!;
     final state = this.state!;
     // Nothing can be signed at a cap of 0, at any feerate, so there is nothing to plan.
     if (selection.maxSignableInputs() == 0) {
@@ -247,7 +247,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
         context: context,
         builder: (context) => BackdropFilter(
           filter: blurFilter,
-          child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
+          child: FeeRatePickerDialog(rates: feeRates!),
         ),
       );
     }
@@ -328,13 +328,6 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     );
   }
 
-  Future<void> refreshConfirmationEstimates() async {
-    if (!mounted || estimateRunning) return;
-    setState(() => estimateRunning = true);
-    await state!.refreshConfirmationEstimates();
-    if (mounted) setState(() => estimateRunning = false);
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -362,18 +355,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     // step, and each change replans for free.
     final etaInputCard = TextButton.icon(
       onPressed: () => _plan(repick: true),
-      icon: Stack(
-        alignment: AlignmentDirectional.bottomCenter,
-        children: [
-          Icon(Icons.speed_rounded),
-          if (estimateRunning)
-            SizedBox(
-              height: 2.0,
-              width: 12.0,
-              child: LinearProgressIndicator(),
-            ),
-        ],
-      ),
+      icon: Icon(Icons.speed_rounded),
       label: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
