@@ -129,20 +129,20 @@ class _ServerQuestionState extends State<ServerQuestion> {
       _saving = true;
       _error = null;
     });
+    String? error;
     try {
       await change();
-      // Only this question may close, not what is under it.
-      if (mounted && route.isCurrent) Navigator.pop(question, true);
+      // Only this question may close, not what is over or under it.
+      if (mounted && route.isCurrent) return Navigator.pop(question, true);
     } catch (e) {
-      final error = displayExceptionMessage(e);
-      if (!mounted || !route.isCurrent) {
-        return showErrorSnackbar(question, error);
-      }
-      setState(() {
-        _saving = false;
-        _error = error;
-      });
+      error = displayExceptionMessage(e);
+      if (!mounted || !route.isCurrent) showErrorSnackbar(question, error);
     }
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _error = error;
+    });
   }
 
   @override

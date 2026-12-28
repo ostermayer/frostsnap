@@ -123,21 +123,23 @@ class _ExplorerChoiceState extends State<ExplorerChoice> {
       _error = null;
     });
     final sheet = context;
+    String? error;
     try {
       await settings.setBlockExplorer(
         network: widget.network,
         explorer: _chosen,
       );
-      if (mounted && route.isCurrent) Navigator.pop(context);
+      if (mounted && route.isCurrent) return Navigator.pop(sheet);
     } catch (e) {
-      final error = displayExceptionMessage(e);
-      // A sheet can still be dragged away.
-      if (!mounted || !route.isCurrent) return showErrorSnackbar(sheet, error);
-      setState(() {
-        _saving = false;
-        _error = error;
-      });
+      error = displayExceptionMessage(e);
+      // A sheet can still be dragged away, or be under another page.
+      if (!mounted || !route.isCurrent) showErrorSnackbar(sheet, error);
     }
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _error = error;
+    });
   }
 
   void _choose(_Kind? kind) => setState(() {
