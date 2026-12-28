@@ -82,6 +82,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     state.setAccessId(accessId: accessStructure.accessStructureId());
     selection = coord.signerSelection(accessStructure: accessStructure);
     feeRates = FeeRates(state);
+    if (state.confirmationEstimates() == null) feeRates.refresh();
 
     _changesSub = state.changes().watch().listen(
       (_) => mounted ? setState(() {}) : null,
@@ -140,15 +141,6 @@ class _WalletSendPageState extends State<WalletSendPage> {
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
-  }
-
-  bool alreadyRefreshed = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (!mounted) return;
-    if (state.confirmationEstimates() == null) feeRates.refresh();
   }
 
   Widget _buildCompletedAmountAndFee(BuildContext context) {
