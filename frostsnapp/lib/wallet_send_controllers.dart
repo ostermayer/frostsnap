@@ -47,6 +47,15 @@ class AddressInputController with ChangeNotifier {
     return true;
   }
 
+  void setText(String text) {
+    _errorText = null;
+    _lastSubmitted = null;
+    controller.text = text;
+    notifyListeners();
+  }
+
+  void clear() => setText('');
+
   String? get errorText => _errorText;
 }
 
@@ -57,6 +66,7 @@ final defaultTextInputBorder = OutlineInputBorder(
 
 class AddressInput extends StatelessWidget {
   final AddressInputController controller;
+  final FocusNode? focusNode;
   final InputDecoration? decoration;
   final bool autofocus;
   final Function(String)? onSubmitted;
@@ -64,6 +74,7 @@ class AddressInput extends StatelessWidget {
   const AddressInput({
     super.key,
     required this.controller,
+    this.focusNode,
     this.decoration,
     this.autofocus = false,
     this.onSubmitted,
@@ -76,6 +87,7 @@ class AddressInput extends StatelessWidget {
       builder: (context, _) {
         return TextField(
           controller: controller.controller,
+          focusNode: focusNode,
           onSubmitted: onSubmitted,
           autofocus: autofocus,
           style: TextStyle(fontFamily: monospaceTextStyle.fontFamily),
