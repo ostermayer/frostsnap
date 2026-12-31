@@ -62,8 +62,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   late final AddressInputController addrController;
   late final FocusNode addrFocusNode;
-  String? addrError;
   bool _recipientLocked = false;
+  bool _feeDialogOpen = false;
 
   late final AmountInputController amountController;
 
@@ -358,7 +358,6 @@ class _WalletSendPageState extends State<WalletSendPage> {
                         borderSide: BorderSide.none,
                       ),
                       hintText: 'Recipient',
-                      errorText: addrError,
                       errorMaxLines: 2,
                     ),
                   ),
@@ -371,28 +370,25 @@ class _WalletSendPageState extends State<WalletSendPage> {
                     spacing: 8.0,
                     children: [
                       Expanded(
-                        child: SizedBox(
-                          // Constrain height - horizontal ListView requires fixed vertical height.
-                          height: 36,
-                          child: ListView(
-                            shrinkWrap: true,
-                            scrollDirection: Axis.horizontal,
-                            children: [
-                              TextButton.icon(
-                                onPressed: () => recipientPaste(context),
-                                label: Text('Paste'),
-                                icon: Icon(Icons.paste),
-                              ),
-                              TextButton.icon(
-                                onPressed: () => recipientScan(context),
-                                label: Text('Scan'),
-                                icon: Icon(Icons.qr_code),
-                              ),
-                            ],
-                          ),
+                        child: Wrap(
+                          spacing: 8.0,
+                          runSpacing: 4.0,
+                          children: [
+                            TextButton.icon(
+                              onPressed: () => recipientPaste(context),
+                              label: Text('Paste'),
+                              icon: Icon(Icons.paste),
+                            ),
+                            TextButton.icon(
+                              onPressed: () => recipientScan(context),
+                              label: Text('Scan'),
+                              icon: Icon(Icons.qr_code),
+                            ),
+                          ],
                         ),
                       ),
                       IconButton.filled(
+                        tooltip: 'Confirm recipient',
                         onPressed: addrController.errorText != null
                             ? null
                             : () => recipientDone(context),
@@ -492,9 +488,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
                                   recipient: 0,
                                   fallbackAmount: amountController.amount,
                                 ),
-                          label: Row(
+                          label: Wrap(
                             spacing: 4.0,
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text('Send Max'),
                               SatoshiText(value: availableAmount),
@@ -609,18 +605,27 @@ class _WalletSendPageState extends State<WalletSendPage> {
       summaryRowLabel(context, text);
 
   Future<ConfirmationTarget?> showFeeRateDialog(BuildContext context) async {
+    if (_feeDialogOpen) return null;
     final walletCtx = WalletContext.of(context)!;
+    _feeDialogOpen = true;
+    final ConfirmationTarget? target;
+    try {
+      target = await showDialog<ConfirmationTarget>(
+        context: context,
+        builder: (context) {
+          return BackdropFilter(
+            filter: blurFilter,
+            child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
+          );
+        },
+      );
+    } finally {
+      _feeDialogOpen = false;
+    }
 
-    final target = await showDialog<ConfirmationTarget>(
-      context: context,
-      builder: (context) {
-        return BackdropFilter(
-          filter: blurFilter,
-          child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
-        );
-      },
-    );
-
+    if (target != null) {
+      plan = null;
+    }
     if (context.mounted && pageIndex.index > SendPageIndex.amount.index) {
       setState(() => pageIndex = SendPageIndex.amount);
     }
@@ -759,7 +764,21 @@ class _WalletSendPageState extends State<WalletSendPage> {
     );
   }
 
+  void _syncAmountControllerFromState() {
+    final currentAmount = state.recipient(recipient: 0)?.amount;
+    if (currentAmount == null) {
+      amountController.amount = null;
+    } else if (currentAmount.value() case final sats?) {
+      amountController.amount = sats;
+    }
+  }
+
   void _recipientEdit() {
+    if (pageIndex != SendPageIndex.recipient ||
+        !_recipientLocked ||
+        _feeDialogOpen) {
+      return;
+    }
     final current = state.recipient(recipient: 0)?.address?.toString();
     plan = null;
     if (current != null) {
@@ -772,7 +791,13 @@ class _WalletSendPageState extends State<WalletSendPage> {
   }
 
   void _recipientClear() {
+    if (pageIndex != SendPageIndex.recipient ||
+        !_recipientLocked ||
+        _feeDialogOpen) {
+      return;
+    }
     state.clearAddress(recipient: 0);
+    state.clearAmount(recipient: 0);
     amountController.amount = null;
     plan = null;
     addrController.clear();
@@ -783,6 +808,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
   }
 
   Future<void> _recipientContinue(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        !_recipientLocked ||
+        _feeDialogOpen) {
+      return;
+    }
     if (state.recipient(recipient: 0)?.address == null) {
       setState(() => _recipientLocked = false);
       return;
@@ -795,10 +825,19 @@ class _WalletSendPageState extends State<WalletSendPage> {
         return;
       }
     }
-    nextPageOrPop(null);
+    setState(() => pageIndex = SendPageIndex.amount);
   }
 
   void recipientDone(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _feeDialogOpen) {
+      return;
+    }
+    final previousRecipient = state.recipient(recipient: 0);
+    final previousAddress = previousRecipient?.address?.toString();
+    final previousAmount = previousRecipient?.amount;
+
     // Hardcoded recipient index for now - since only 1 recipient is supported.
     final submitOkay = addrController.submit(0);
     if (!submitOkay) {
@@ -806,6 +845,23 @@ class _WalletSendPageState extends State<WalletSendPage> {
       setState(() {});
       return;
     }
+
+    final submittedRecipient = state.recipient(recipient: 0);
+    final submittedAddress = submittedRecipient?.address?.toString();
+    if (submittedRecipient?.amount == null &&
+        previousAmount != null &&
+        previousAddress != null &&
+        previousAddress == submittedAddress) {
+      // Re-confirming the same address after Edit preserves the user's amount
+      // or Send Max choice; changing to a different plain address resets it.
+      if (previousAmount.isSendMax()) {
+        state.setSendMax(recipient: 0);
+      } else if (previousAmount.value() case final sats?) {
+        state.setAmount(recipient: 0, amount: sats);
+      }
+    }
+    _syncAmountControllerFromState();
+
     plan = null;
     setState(() => _recipientLocked = true);
     if (state.feerate() == null) {
@@ -817,16 +873,22 @@ class _WalletSendPageState extends State<WalletSendPage> {
       }
     }
 
-    nextPageOrPop(null);
+    setState(() => pageIndex = SendPageIndex.amount);
   }
 
   recipientPaste(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _feeDialogOpen) {
+      return;
+    }
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (!context.mounted ||
         data == null ||
         data.text == null ||
         pageIndex != SendPageIndex.recipient ||
-        _recipientLocked) {
+        _recipientLocked ||
+        _feeDialogOpen) {
       return;
     }
     addrController.controller.text = data.text!;
@@ -834,6 +896,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
   }
 
   recipientScan(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _feeDialogOpen) {
+      return;
+    }
     final addressResult = await MaybeFullscreenDialog.show<String>(
       context: context,
       child: AddressScanner(),
@@ -841,7 +908,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
     if (!context.mounted ||
         addressResult == null ||
         pageIndex != SendPageIndex.recipient ||
-        _recipientLocked) {
+        _recipientLocked ||
+        _feeDialogOpen) {
       return;
     }
     addrController.controller.text = addressResult;
