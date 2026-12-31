@@ -64,6 +64,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
   late final FocusNode addrFocusNode;
   bool _recipientLocked = false;
   bool _feeDialogOpen = false;
+  bool _scanDialogOpen = false;
+
+  bool get _modalOpen => _feeDialogOpen || _scanDialogOpen;
 
   late final AmountInputController amountController;
 
@@ -605,7 +608,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
       summaryRowLabel(context, text);
 
   Future<ConfirmationTarget?> showFeeRateDialog(BuildContext context) async {
-    if (_feeDialogOpen) return null;
+    if (_modalOpen) return null;
     final walletCtx = WalletContext.of(context)!;
     _feeDialogOpen = true;
     final ConfirmationTarget? target;
@@ -776,7 +779,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void _recipientEdit() {
     if (pageIndex != SendPageIndex.recipient ||
         !_recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     final current = state.recipient(recipient: 0)?.address?.toString();
@@ -793,7 +796,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void _recipientClear() {
     if (pageIndex != SendPageIndex.recipient ||
         !_recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     state.clearAddress(recipient: 0);
@@ -810,7 +813,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   Future<void> _recipientContinue(BuildContext context) async {
     if (pageIndex != SendPageIndex.recipient ||
         !_recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     if (state.recipient(recipient: 0)?.address == null) {
@@ -831,7 +834,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void recipientDone(BuildContext context) async {
     if (pageIndex != SendPageIndex.recipient ||
         _recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     final previousRecipient = state.recipient(recipient: 0);
@@ -879,7 +882,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   recipientPaste(BuildContext context) async {
     if (pageIndex != SendPageIndex.recipient ||
         _recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     final data = await Clipboard.getData(Clipboard.kTextPlain);
@@ -888,7 +891,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
         data.text == null ||
         pageIndex != SendPageIndex.recipient ||
         _recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     addrController.controller.text = data.text!;
@@ -898,18 +901,24 @@ class _WalletSendPageState extends State<WalletSendPage> {
   recipientScan(BuildContext context) async {
     if (pageIndex != SendPageIndex.recipient ||
         _recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
-    final addressResult = await MaybeFullscreenDialog.show<String>(
-      context: context,
-      child: AddressScanner(),
-    );
+    _scanDialogOpen = true;
+    final String? addressResult;
+    try {
+      addressResult = await MaybeFullscreenDialog.show<String>(
+        context: context,
+        child: AddressScanner(),
+      );
+    } finally {
+      _scanDialogOpen = false;
+    }
     if (!context.mounted ||
         addressResult == null ||
         pageIndex != SendPageIndex.recipient ||
         _recipientLocked ||
-        _feeDialogOpen) {
+        _modalOpen) {
       return;
     }
     addrController.controller.text = addressResult;
