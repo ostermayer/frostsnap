@@ -61,7 +61,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
   SendPlan? plan;
 
   late final AddressInputController addrController;
-  String? addrError;
+  late final FocusNode addrFocusNode;
+  bool _recipientLocked = false;
+  bool _feeDialogOpen = false;
+  bool _scanDialogOpen = false;
+
+  bool get _modalOpen => _feeDialogOpen || _scanDialogOpen;
 
   late final AmountInputController amountController;
 
@@ -89,6 +94,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
+    addrFocusNode = FocusNode();
     amountController = AmountInputController(state: state);
   }
 
@@ -101,10 +107,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   /// Derived, not stored, from whichever recipient is on screen: the raw field
   /// text while editing (a stale submitted recipient must not keep the pill
-  /// alive), the submitted recipient after advancing (a BIP21 paste's parsed
-  /// address rather than its URI text). Null when the recipient is not ours.
+  /// alive), the submitted recipient once locked or after advancing (a BIP21
+  /// paste's parsed address rather than its URI text). Null when the recipient
+  /// is not ours.
   String? get ownedRecipientLabel {
-    final submitted = pageIndex.index > SendPageIndex.recipient.index
+    final submitted =
+        (pageIndex.index > SendPageIndex.recipient.index || _recipientLocked)
         ? state.recipient(recipient: 0)?.address?.toString()
         : null;
     return widget.superWallet.ownedAddressLabel(
@@ -135,6 +143,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void dispose() {
     amountController.dispose();
     addrController.dispose();
+    addrFocusNode.dispose();
     _changesSub.cancel();
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
@@ -325,72 +334,75 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     final cardColor = theme.colorScheme.surfaceContainerHigh;
 
-    final recipientInputCard = Card.outlined(
-      color: cardColor,
-      shape: cardShape(context),
-      margin: EdgeInsets.all(0.0),
-      child: Padding(
-        padding: EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 12.0,
-          children: [
-            AddressInput(
-              controller: addrController,
-              onSubmitted: (_) => recipientDone(context),
-              decoration: InputDecoration(
-                filled: false,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8.0),
-                  borderSide: BorderSide.none,
-                ),
-                hintText: 'Recipient',
-                errorText: addrError,
-                errorMaxLines: 2,
-              ),
-            ),
-            if (ownedRecipientLabel case final label?)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: _toSelfPill(context, label),
-              ),
-            Row(
-              spacing: 8.0,
-              children: [
-                Expanded(
-                  child: SizedBox(
-                    // Constrain height - horizontal ListView requires fixed vertical height.
-                    height: 36,
-                    child: ListView(
-                      shrinkWrap: true,
-                      scrollDirection: Axis.horizontal,
-                      children: [
-                        TextButton.icon(
-                          onPressed: () => recipientPaste(context),
-                          label: Text('Paste'),
-                          icon: Icon(Icons.paste),
-                        ),
-                        TextButton.icon(
-                          onPressed: () => recipientScan(context),
-                          label: Text('Scan'),
-                          icon: Icon(Icons.qr_code),
-                        ),
-                      ],
+    final lockedAddress = _recipientLocked
+        ? state.recipient(recipient: 0)?.address?.toString()
+        : null;
+
+    final recipientInputCard = lockedAddress != null
+        ? _buildLockedRecipientCard(context, cardColor, lockedAddress)
+        : Card.outlined(
+            color: cardColor,
+            shape: cardShape(context),
+            margin: EdgeInsets.all(0.0),
+            child: Padding(
+              padding: EdgeInsets.all(12.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 12.0,
+                children: [
+                  AddressInput(
+                    controller: addrController,
+                    focusNode: addrFocusNode,
+                    onSubmitted: (_) => recipientDone(context),
+                    decoration: InputDecoration(
+                      filled: false,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8.0),
+                        borderSide: BorderSide.none,
+                      ),
+                      hintText: 'Recipient',
+                      errorMaxLines: 2,
                     ),
                   ),
-                ),
-                IconButton.filled(
-                  onPressed: addrController.errorText != null
-                      ? null
-                      : () => recipientDone(context),
-                  icon: Icon(Icons.done),
-                ),
-              ],
+                  if (ownedRecipientLabel case final label?)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: _toSelfPill(context, label),
+                    ),
+                  Row(
+                    spacing: 8.0,
+                    children: [
+                      Expanded(
+                        child: Wrap(
+                          spacing: 8.0,
+                          runSpacing: 4.0,
+                          children: [
+                            TextButton.icon(
+                              onPressed: () => recipientPaste(context),
+                              label: Text('Paste'),
+                              icon: Icon(Icons.paste),
+                            ),
+                            TextButton.icon(
+                              onPressed: () => recipientScan(context),
+                              label: Text('Scan'),
+                              icon: Icon(Icons.qr_code),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton.filled(
+                        tooltip: 'Confirm recipient',
+                        onPressed: addrController.errorText != null
+                            ? null
+                            : () => recipientDone(context),
+                        icon: Icon(Icons.done),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
-          ],
-        ),
-      ),
-    );
+          );
 
     final maxInputs = selection.maxSignableInputs();
     final availableAmount = state.availableAmount(
@@ -479,9 +491,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
                                   recipient: 0,
                                   fallbackAmount: amountController.amount,
                                 ),
-                          label: Row(
+                          label: Wrap(
                             spacing: 4.0,
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text('Send Max'),
                               SatoshiText(value: availableAmount),
@@ -596,18 +608,27 @@ class _WalletSendPageState extends State<WalletSendPage> {
       summaryRowLabel(context, text);
 
   Future<ConfirmationTarget?> showFeeRateDialog(BuildContext context) async {
+    if (_modalOpen) return null;
     final walletCtx = WalletContext.of(context)!;
+    _feeDialogOpen = true;
+    final ConfirmationTarget? target;
+    try {
+      target = await showDialog<ConfirmationTarget>(
+        context: context,
+        builder: (context) {
+          return BackdropFilter(
+            filter: blurFilter,
+            child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
+          );
+        },
+      );
+    } finally {
+      _feeDialogOpen = false;
+    }
 
-    final target = await showDialog<ConfirmationTarget>(
-      context: context,
-      builder: (context) {
-        return BackdropFilter(
-          filter: blurFilter,
-          child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
-        );
-      },
-    );
-
+    if (target != null) {
+      plan = null;
+    }
     if (context.mounted && pageIndex.index > SendPageIndex.amount.index) {
       setState(() => pageIndex = SendPageIndex.amount);
     }
@@ -677,7 +698,149 @@ class _WalletSendPageState extends State<WalletSendPage> {
     nextPageOrPop(null);
   }
 
+  Widget _buildLockedRecipientCard(
+    BuildContext context,
+    Color cardColor,
+    String address,
+  ) {
+    return Card.outlined(
+      color: cardColor,
+      shape: cardShape(context),
+      margin: EdgeInsets.all(0.0),
+      child: Padding(
+        padding: EdgeInsets.all(12.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 12.0,
+          children: [
+            Semantics(
+              container: true,
+              label: 'Recipient address $address',
+              excludeSemantics: true,
+              child: Text(
+                spacedHex(address, groupSize: 4),
+                style: monospaceTextStyle,
+              ),
+            ),
+            if (ownedRecipientLabel case final label?)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: _toSelfPill(context, label),
+              ),
+            Row(
+              spacing: 8.0,
+              children: [
+                Expanded(
+                  child: Wrap(
+                    spacing: 8.0,
+                    runSpacing: 4.0,
+                    children: [
+                      Tooltip(
+                        message: 'Edit recipient',
+                        child: TextButton.icon(
+                          onPressed: _recipientEdit,
+                          icon: const Icon(Icons.edit),
+                          label: const Text('Edit'),
+                        ),
+                      ),
+                      Tooltip(
+                        message: 'Clear recipient',
+                        child: TextButton.icon(
+                          onPressed: _recipientClear,
+                          icon: const Icon(Icons.clear),
+                          label: const Text('Clear'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton.filled(
+                  tooltip: 'Continue',
+                  onPressed: () => _recipientContinue(context),
+                  icon: const Icon(Icons.done),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _syncAmountControllerFromState() {
+    final currentAmount = state.recipient(recipient: 0)?.amount;
+    if (currentAmount == null) {
+      amountController.amount = null;
+    } else if (currentAmount.value() case final sats?) {
+      amountController.amount = sats;
+    }
+  }
+
+  void _recipientEdit() {
+    if (pageIndex != SendPageIndex.recipient ||
+        !_recipientLocked ||
+        _modalOpen) {
+      return;
+    }
+    final current = state.recipient(recipient: 0)?.address?.toString();
+    plan = null;
+    if (current != null) {
+      addrController.setText(current);
+    }
+    setState(() => _recipientLocked = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) addrFocusNode.requestFocus();
+    });
+  }
+
+  void _recipientClear() {
+    if (pageIndex != SendPageIndex.recipient ||
+        !_recipientLocked ||
+        _modalOpen) {
+      return;
+    }
+    state.clearAddress(recipient: 0);
+    state.clearAmount(recipient: 0);
+    amountController.amount = null;
+    plan = null;
+    addrController.clear();
+    setState(() => _recipientLocked = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) addrFocusNode.requestFocus();
+    });
+  }
+
+  Future<void> _recipientContinue(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        !_recipientLocked ||
+        _modalOpen) {
+      return;
+    }
+    if (state.recipient(recipient: 0)?.address == null) {
+      setState(() => _recipientLocked = false);
+      return;
+    }
+    if (state.feerate() == null) {
+      final feerate = await showFeeRateDialog(context);
+      if (!context.mounted ||
+          feerate == null ||
+          pageIndex != SendPageIndex.recipient) {
+        return;
+      }
+    }
+    setState(() => pageIndex = SendPageIndex.amount);
+  }
+
   void recipientDone(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _modalOpen) {
+      return;
+    }
+    final previousRecipient = state.recipient(recipient: 0);
+    final previousAddress = previousRecipient?.address?.toString();
+    final previousAmount = previousRecipient?.amount;
+
     // Hardcoded recipient index for now - since only 1 recipient is supported.
     final submitOkay = addrController.submit(0);
     if (!submitOkay) {
@@ -685,27 +848,79 @@ class _WalletSendPageState extends State<WalletSendPage> {
       setState(() {});
       return;
     }
+
+    final submittedRecipient = state.recipient(recipient: 0);
+    final submittedAddress = submittedRecipient?.address?.toString();
+    if (submittedRecipient?.amount == null &&
+        previousAmount != null &&
+        previousAddress != null &&
+        previousAddress == submittedAddress) {
+      // Re-confirming the same address after Edit preserves the user's amount
+      // or Send Max choice; changing to a different plain address resets it.
+      if (previousAmount.isSendMax()) {
+        state.setSendMax(recipient: 0);
+      } else if (previousAmount.value() case final sats?) {
+        state.setAmount(recipient: 0, amount: sats);
+      }
+    }
+    _syncAmountControllerFromState();
+
+    plan = null;
+    setState(() => _recipientLocked = true);
     if (state.feerate() == null) {
       final feerate = await showFeeRateDialog(context);
-      if (feerate == null) return;
+      if (!context.mounted ||
+          feerate == null ||
+          pageIndex != SendPageIndex.recipient) {
+        return;
+      }
     }
 
-    nextPageOrPop(null);
+    setState(() => pageIndex = SendPageIndex.amount);
   }
 
   recipientPaste(BuildContext context) async {
+    if (pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _modalOpen) {
+      return;
+    }
     final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (!context.mounted || data == null || data.text == null) return;
+    if (!context.mounted ||
+        data == null ||
+        data.text == null ||
+        pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _modalOpen) {
+      return;
+    }
     addrController.controller.text = data.text!;
     recipientDone(context);
   }
 
   recipientScan(BuildContext context) async {
-    final addressResult = await MaybeFullscreenDialog.show<String>(
-      context: context,
-      child: AddressScanner(),
-    );
-    if (!context.mounted || addressResult == null) return;
+    if (pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _modalOpen) {
+      return;
+    }
+    _scanDialogOpen = true;
+    final String? addressResult;
+    try {
+      addressResult = await MaybeFullscreenDialog.show<String>(
+        context: context,
+        child: AddressScanner(),
+      );
+    } finally {
+      _scanDialogOpen = false;
+    }
+    if (!context.mounted ||
+        addressResult == null ||
+        pageIndex != SendPageIndex.recipient ||
+        _recipientLocked ||
+        _modalOpen) {
+      return;
+    }
     addrController.controller.text = addressResult;
     recipientDone(context);
   }
