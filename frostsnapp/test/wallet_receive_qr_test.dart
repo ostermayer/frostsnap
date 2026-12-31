@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
@@ -20,13 +21,15 @@ import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_receive.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
+import 'package:zxing2/qrcode.dart';
 
 import 'support/rust_lib.dart';
 
+// Valid BIP-350 Bech32m signet Taproot addresses.
 const _addr0 = 'tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c';
 const _addr1 = 'tb1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqp3mvzv';
 const _changeAddr0 =
-    'tb1p4v5dxtlzgtkfste5tvak26498g4f54g4n5w6e2g0z7h8e9f0q3r4s5t6u7';
+    'tb1pqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqe7ea7u';
 
 class _FakeAddressInfo implements AddressInfo {
   @override
@@ -51,9 +54,16 @@ class _FakeAddressInfo implements AddressInfo {
     required this.address,
     required this.index,
     this.external = true,
-  }) : revealed = false,
-       used = false,
+    this.revealed = false,
+  }) : used = false,
        derivationPath = Uint32List.fromList([external ? 0 : 1, index]);
+
+  _FakeAddressInfo copyWith({bool? revealed}) => _FakeAddressInfo(
+    address: address,
+    index: index,
+    external: external,
+    revealed: revealed ?? this.revealed,
+  );
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -63,15 +73,18 @@ class _FakeSuperWallet implements SuperWallet {
   final List<_FakeAddressInfo> receiveAddresses;
   final List<int> sharedIndices = [];
   Completer<bool>? markSharedCompleter;
+  Object? markSharedError;
 
   _FakeSuperWallet(this.receiveAddresses);
 
   @override
   AddressInfo nextAddress({required MasterAppkey masterAppkey}) =>
-      receiveAddresses.firstWhere(
-        (a) => !a.revealed && !a.used,
-        orElse: () => receiveAddresses.last,
-      );
+      receiveAddresses
+          .firstWhere(
+            (a) => !a.revealed && !a.used,
+            orElse: () => receiveAddresses.last,
+          )
+          .copyWith();
 
   @override
   AddressInfo? getAddressInfo({
@@ -79,14 +92,14 @@ class _FakeSuperWallet implements SuperWallet {
     required int index,
   }) {
     for (final addr in receiveAddresses) {
-      if (addr.index == index) return addr;
+      if (addr.external && addr.index == index) return addr.copyWith();
     }
     return null;
   }
 
   @override
   List<AddressInfo> addressesState({required MasterAppkey masterAppkey}) =>
-      receiveAddresses;
+      receiveAddresses.map((a) => a.copyWith()).toList();
 
   @override
   Future<bool> markAddressShared({
@@ -94,12 +107,16 @@ class _FakeSuperWallet implements SuperWallet {
     required int derivationIndex,
   }) async {
     sharedIndices.add(derivationIndex);
+    final error = markSharedError;
+    if (error != null) {
+      throw error;
+    }
     final completer = markSharedCompleter;
     if (completer != null) {
       await completer.future;
     }
     for (final addr in receiveAddresses) {
-      if (addr.index == derivationIndex) {
+      if (addr.external && addr.index == derivationIndex) {
         addr.revealed = true;
       }
     }
@@ -192,6 +209,33 @@ QrImage _expectedQrFor(Address address) {
   );
 }
 
+Future<String> _decodeQrFromBoundary(
+  WidgetTester tester,
+  GlobalKey boundaryKey,
+) async {
+  late String decoded;
+  await tester.runAsync(() async {
+    final boundary =
+        boundaryKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+    final image = await boundary.toImage(pixelRatio: 2.0);
+    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final rgba = byteData!.buffer.asUint8List();
+    final argb = Int32List(image.width * image.height);
+    for (var i = 0; i < argb.length; i++) {
+      final o = i * 4;
+      argb[i] =
+          (rgba[o + 3] << 24) |
+          (rgba[o] << 16) |
+          (rgba[o + 1] << 8) |
+          rgba[o + 2];
+    }
+    final source = RGBLuminanceSource(image.width, image.height, argb);
+    final bitmap = BinaryBitmap(HybridBinarizer(source));
+    decoded = QRCodeReader().decode(bitmap).text;
+  });
+  return decoded;
+}
+
 Future<ThemeData> _loadAppTheme() async {
   GoogleFonts.config.allowRuntimeFetching = false;
   final icons = FontLoader('MaterialIcons')
@@ -221,9 +265,10 @@ void main() {
     await initRustLibForTests();
     addr0 = Address.fromString(s: _addr0, network: BitcoinNetwork.signet)!;
     addr1 = Address.fromString(s: _addr1, network: BitcoinNetwork.signet)!;
-    changeAddr =
-        Address.fromString(s: _changeAddr0, network: BitcoinNetwork.signet) ??
-        addr1;
+    changeAddr = Address.fromString(
+      s: _changeAddr0,
+      network: BitcoinNetwork.signet,
+    )!;
   });
 
   setUp(() {
@@ -244,6 +289,7 @@ void main() {
       _FakeSuperWallet superWallet,
       _FakeCoordinator coordinator,
       StreamController<TxState> txStream,
+      GlobalKey rootBoundary,
     })
   >
   pumpReceive(
@@ -251,6 +297,7 @@ void main() {
     AddressInfo? initialAddress,
     Size size = const Size(390, 844),
     double textScale = 1.0,
+    bool inModalSheet = false,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
@@ -268,29 +315,59 @@ void main() {
 
     final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
     final wallet = Wallet(superWallet: superWallet, masterAppkey: masterAppkey);
+    final rootBoundary = GlobalKey();
 
     await tester.pumpWidget(
-      MediaQuery(
-        data: MediaQueryData(
-          size: size,
-          textScaler: TextScaler.linear(textScale),
-        ),
-        child: MaterialApp(
-          theme: appTheme,
-          home: FrostsnapContext(
+      RepaintBoundary(
+        key: rootBoundary,
+        child: MediaQuery(
+          data: MediaQueryData(
+            size: size,
+            textScaler: TextScaler.linear(textScale),
+          ),
+          child: FrostsnapContext(
             logStream: const Stream.empty(),
             appCtx: _FakeAppCtx(),
-            child: WalletContext(
-              wallet: wallet,
-              txStream: txStream.stream,
-              backupStream: const Stream.empty(),
-              signingSessionSignals: const Stream.empty(),
-              child: Scaffold(
-                body: ReceivePage(
-                  wallet: wallet,
-                  txStream: txStream.stream,
-                  address: initialAddress,
-                ),
+            child: MaterialApp(
+              theme: appTheme,
+              home: WalletContext(
+                wallet: wallet,
+                txStream: txStream.stream,
+                backupStream: const Stream.empty(),
+                signingSessionSignals: const Stream.empty(),
+                child: inModalSheet
+                    ? Scaffold(
+                        body: Builder(
+                          builder: (context) => Center(
+                            child: ElevatedButton(
+                              onPressed: () {
+                                final walletCtx = WalletContext.of(context)!;
+                                showBottomSheetOrDialog(
+                                  context,
+                                  title: const Text('Receive'),
+                                  builder: (context, scrollController) =>
+                                      walletCtx.wrap(
+                                        ReceivePage(
+                                          wallet: wallet,
+                                          txStream: txStream.stream,
+                                          scrollController: scrollController,
+                                          address: initialAddress,
+                                        ),
+                                      ),
+                                );
+                              },
+                              child: const Text('Open Receive'),
+                            ),
+                          ),
+                        ),
+                      )
+                    : Scaffold(
+                        body: ReceivePage(
+                          wallet: wallet,
+                          txStream: txStream.stream,
+                          address: initialAddress,
+                        ),
+                      ),
               ),
             ),
           ),
@@ -298,21 +375,29 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    if (inModalSheet) {
+      await tester.tap(find.text('Open Receive'));
+      await tester.pumpAndSettle();
+    }
     return (
       superWallet: superWallet,
       coordinator: coordinator,
       txStream: txStream,
+      rootBoundary: rootBoundary,
     );
   }
 
   testWidgets(
-    'shows the QR code inline in the Share card immediately without a QR button',
+    'shows a decodable QR inline in the Share card immediately without a QR button',
     (tester) async {
       final env = await pumpReceive(tester);
 
-      expect(find.byKey(const Key('receive-inline-qr')), findsOneWidget);
+      expect(
+        find.byKey(const Key('receive-inline-qr')).hitTestable(),
+        findsOneWidget,
+      );
       expect(find.text('QR Code'), findsNothing);
-      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('Copy').hitTestable(), findsOneWidget);
       expect(find.text('Tap to enlarge'), findsOneWidget);
       expect(env.superWallet.sharedIndices, isEmpty);
 
@@ -330,11 +415,15 @@ void main() {
         _qrDecorationOf(qrWidget)?.quietZone,
         const PrettyQrQuietZone.modules(4),
       );
+
+      // End-to-end visual check: painted dark-theme pixels decode back to bip21Uri().
+      final decoded = await _decodeQrFromBoundary(tester, env.rootBoundary);
+      expect(decoded, addr0.bip21Uri());
     },
   );
 
   testWidgets(
-    'tapping the inline QR opens an enlarged dialog with matching QR; Done marks shared and verifies',
+    'tapping the inline QR opens a larger decodable dialog; Close dismisses cleanly and Verify on device marks shared and verifies',
     (tester) async {
       final env = await pumpReceive(tester);
 
@@ -343,6 +432,8 @@ void main() {
 
       final enlargedFinder = find.byKey(const Key('receive-enlarged-qr'));
       expect(enlargedFinder, findsOneWidget);
+      expect(find.text('Close'), findsOneWidget);
+      expect(find.text('Verify on device'), findsOneWidget);
 
       final inlineSize = tester.getSize(
         find.descendant(
@@ -353,13 +444,25 @@ void main() {
       final enlargedSize = tester.getSize(enlargedFinder);
       expect(enlargedSize.width, greaterThan(inlineSize.width));
 
-      final enlargedQr = tester.widget<PrettyQrView>(enlargedFinder);
+      final decoded = await _decodeQrFromBoundary(tester, env.rootBoundary);
+      expect(decoded, addr0.bip21Uri());
+
+      // Tapping Close dismisses without burning the address or starting Verify.
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      expect(enlargedFinder, findsNothing);
+      expect(env.superWallet.sharedIndices, isEmpty);
+      expect(env.coordinator.verifyCalls, 0);
       expect(
-        _qrMatricesEqual(_qrImageOf(enlargedQr), _expectedQrFor(addr0)),
-        isTrue,
+        find.byKey(const Key('receive-inline-qr')).hitTestable(),
+        findsOneWidget,
       );
 
-      await tester.tap(find.text('Done'));
+      // Reopen and tap Verify on device: marks shared and starts hardware verify.
+      await tester.tap(find.byKey(const Key('receive-inline-qr')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Verify on device'));
       // Verify card uses an infinite AnimatedGradientBorder, so pump instead of pumpAndSettle.
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
@@ -372,7 +475,7 @@ void main() {
   );
 
   testWidgets(
-    'dismissing the enlarged QR dialog via barrier or back leaves Share open and does not mark shared',
+    'dismissing the enlarged QR dialog via back leaves Share open and does not mark shared',
     (tester) async {
       final env = await pumpReceive(tester);
 
@@ -380,14 +483,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('receive-enlarged-qr')), findsOneWidget);
 
-      // Dismiss with Navigator pop (system back / Esc).
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('receive-enlarged-qr')), findsNothing);
       expect(env.superWallet.sharedIndices, isEmpty);
       expect(env.coordinator.verifyCalls, 0);
-      expect(find.byKey(const Key('receive-inline-qr')), findsOneWidget);
+      expect(
+        find.byKey(const Key('receive-inline-qr')).hitTestable(),
+        findsOneWidget,
+      );
     },
   );
 
@@ -427,6 +532,42 @@ void main() {
   );
 
   testWidgets(
+    'switching addresses while Verify is active cancels the previous verify protocol',
+    (tester) async {
+      final env = await pumpReceive(tester);
+
+      // Start Verify on address #0.
+      await tester.tap(find.text('Verify Address'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(env.coordinator.verifyCalls, 1);
+      expect(env.coordinator.verifiedIndices, [0]);
+      expect(env.coordinator.cancelCalls, 0);
+
+      // Switch to address #1 via the Share header picker while Verify is active.
+      await tester.tap(find.text('Address #0').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('#1').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(env.coordinator.cancelCalls, 1);
+      expect(
+        find.byKey(const Key('receive-inline-qr')).hitTestable(),
+        findsOneWidget,
+      );
+
+      // Starting Verify again verifies address #1, not #0.
+      await tester.tap(find.text('Verify Address'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(env.coordinator.verifyCalls, 2);
+      expect(env.coordinator.verifiedIndices, [0, 1]);
+    },
+  );
+
+  testWidgets(
     'tapping the inline QR during Copy delay cancels the stale jump to Verify',
     (tester) async {
       final env = await pumpReceive(tester);
@@ -438,39 +579,142 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('receive-enlarged-qr')), findsOneWidget);
 
-      // Wait past Copy's 300ms beforeVerify and 800ms copyRevert timers.
       await tester.pump(const Duration(milliseconds: 900));
       expect(env.coordinator.verifyCalls, 0);
       expect(find.byKey(const Key('receive-enlarged-qr')), findsOneWidget);
 
-      // Dismiss without Done: should stay on Share, not jump to Verify.
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(env.coordinator.verifyCalls, 0);
     },
   );
 
-  testWidgets('change address shows inline QR and does not verify on Done', (
-    tester,
-  ) async {
-    final changeInfo = _FakeAddressInfo(
-      address: changeAddr,
-      index: 0,
-      external: false,
-    );
-    final env = await pumpReceive(tester, initialAddress: changeInfo);
+  testWidgets(
+    'opening AddressPicker during Copy delay cancels the stale jump to Verify',
+    (tester) async {
+      final env = await pumpReceive(tester);
 
-    expect(find.byKey(const Key('receive-inline-qr')), findsOneWidget);
-    expect(find.text('Verify Address'), findsNothing);
+      await tester.tap(find.text('Copy'));
+      await tester.pump(const Duration(milliseconds: 50));
 
-    await tester.tap(find.byKey(const Key('receive-inline-qr')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Address #0').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Receive Addresses'), findsOneWidget);
 
-    expect(env.superWallet.sharedIndices, isEmpty);
-    expect(env.coordinator.verifyCalls, 0);
-  });
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(env.coordinator.verifyCalls, 0);
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(env.coordinator.verifyCalls, 0);
+    },
+  );
+
+  testWidgets(
+    'switching focus while markAddressShared is pending after Verify on device does not hijack focus',
+    (tester) async {
+      final env = await pumpReceive(tester);
+      final completer = Completer<bool>();
+      env.superWallet.markSharedCompleter = completer;
+
+      await tester.tap(find.byKey(const Key('receive-inline-qr')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Verify on device'));
+      await tester.pumpAndSettle();
+
+      // User opens Activity before markAddressShared completes.
+      await tester.tap(find.text('Activity').hitTestable());
+      await tester.pumpAndSettle();
+
+      completer.complete(true);
+      await tester.pumpAndSettle();
+
+      expect(env.coordinator.verifyCalls, 0);
+      expect(find.text('Waiting for transactions...'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'markAddressShared failure does not suppress on-device verification',
+    (tester) async {
+      final env = await pumpReceive(tester);
+      env.superWallet.markSharedError = StateError('db locked');
+
+      await tester.tap(find.text('Copy'));
+      await tester.pump(const Duration(milliseconds: 900));
+
+      expect(env.coordinator.verifyCalls, 1);
+      expect(env.coordinator.verifiedIndices, [0]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'clipboard failure does not show Copied, mark shared, or start Verify',
+    (tester) async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              throw PlatformException(code: 'clipboard_unavailable');
+            }
+            return null;
+          });
+
+      final env = await pumpReceive(tester);
+
+      await tester.tap(find.text('Copy'));
+      await tester.pump(const Duration(milliseconds: 900));
+
+      expect(find.text('Copied'), findsNothing);
+      expect(find.text('Copy').hitTestable(), findsOneWidget);
+      expect(env.superWallet.sharedIndices, isEmpty);
+      expect(env.coordinator.verifyCalls, 0);
+    },
+  );
+
+  testWidgets(
+    'change address shows its own QR, offers only Close, and keeps Share focused',
+    (tester) async {
+      final changeInfo = _FakeAddressInfo(
+        address: changeAddr,
+        index: 0,
+        external: false,
+      );
+      final env = await pumpReceive(tester, initialAddress: changeInfo);
+
+      expect(
+        find.byKey(const Key('receive-inline-qr')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(find.text('Verify Address'), findsNothing);
+
+      final inlineQr = tester.widget<PrettyQrView>(
+        find.descendant(
+          of: find.byKey(const Key('receive-inline-qr')),
+          matching: find.byType(PrettyQrView),
+        ),
+      );
+      expect(
+        _qrMatricesEqual(_qrImageOf(inlineQr), _expectedQrFor(changeAddr)),
+        isTrue,
+      );
+
+      await tester.tap(find.byKey(const Key('receive-inline-qr')));
+      await tester.pumpAndSettle();
+      expect(find.text('Verify on device'), findsNothing);
+      expect(find.text('Close'), findsOneWidget);
+
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      expect(env.superWallet.sharedIndices, isEmpty);
+      expect(env.coordinator.verifyCalls, 0);
+      expect(
+        find.byKey(const Key('receive-inline-qr')).hitTestable(),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('double-tapping the inline QR opens only one enlarged dialog', (
     tester,
@@ -488,7 +732,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('receive-enlarged-qr')), findsNothing);
-    expect(find.byKey(const Key('receive-inline-qr')), findsOneWidget);
+    expect(inlineQr.hitTestable(), findsOneWidget);
   });
 
   testWidgets(
@@ -516,24 +760,70 @@ void main() {
     },
   );
 
-  testWidgets('inline QR exposes accessible button semantics', (tester) async {
+  testWidgets('inline QR exposes accessible button semantics without Tooltip', (
+    tester,
+  ) async {
     final handle = tester.ensureSemantics();
     try {
       await pumpReceive(tester);
 
+      expect(
+        find.ancestor(
+          of: find.byKey(const Key('receive-inline-qr')),
+          matching: find.byType(Tooltip),
+        ),
+        findsNothing,
+      );
+
       final semantics = tester.getSemantics(
         find.byKey(const Key('receive-inline-qr')),
       );
+      final data = semantics.getSemanticsData();
       expect(semantics.label, contains('Address QR code'));
       expect(semantics.hint, contains('Tap to enlarge'));
-      expect(
-        semantics.getSemanticsData().hasAction(SemanticsAction.tap),
-        isTrue,
-      );
+      expect(data.hasAction(SemanticsAction.tap), isTrue);
+      expect(data.flagsCollection.isButton, isTrue);
     } finally {
       handle.dispose();
     }
   });
+
+  testWidgets(
+    'enlarged QR stays fully within viewport in landscape and larger than inline at 320px portrait',
+    (tester) async {
+      // Narrow portrait inside showBottomSheetOrDialog.
+      await pumpReceive(tester, size: const Size(320, 640), inModalSheet: true);
+      final inlineSize = tester.getSize(
+        find.descendant(
+          of: find.byKey(const Key('receive-inline-qr')),
+          matching: find.byType(PrettyQrView),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('receive-inline-qr')));
+      await tester.pumpAndSettle();
+      final enlargedRect = tester.getRect(
+        find.byKey(const Key('receive-enlarged-qr')),
+      );
+      expect(enlargedRect.width, greaterThan(inlineSize.width));
+      expect(enlargedRect.top, greaterThanOrEqualTo(0));
+      expect(enlargedRect.bottom, lessThanOrEqualTo(640));
+      expect(tester.takeException(), isNull);
+
+      // Landscape phone inside showBottomSheetOrDialog: entire QR and buttons fit with zero clipping.
+      await pumpReceive(tester, size: const Size(800, 360), inModalSheet: true);
+      await tester.tap(find.byKey(const Key('receive-inline-qr')));
+      await tester.pumpAndSettle();
+      final landscapeRect = tester.getRect(
+        find.byKey(const Key('receive-enlarged-qr')),
+      );
+      expect(landscapeRect.width, closeTo(landscapeRect.height, 0.5));
+      expect(landscapeRect.top, greaterThanOrEqualTo(0));
+      expect(landscapeRect.bottom, lessThanOrEqualTo(360));
+      expect(find.text('Close').hitTestable(), findsOneWidget);
+      expect(find.text('Verify on device').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   for (final width in [360.0, 390.0, 1280.0]) {
     for (final scale in [1.0, 1.3, 2.0]) {

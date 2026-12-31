@@ -217,31 +217,46 @@ class _ReceiverPageState extends State<ReceivePage> {
   Timer? _copyRevertTimer;
   int _copyGeneration = 0;
   bool _qrDialogOpen = false;
+  bool _pickerOpen = false;
   String? _cachedQrUri;
   QrImage? _cachedQrImage;
   ReceivePageFocus get focus => _focus;
+
+  void _stopVerification() {
+    _fullscreenDialogController?.dispose();
+    _fullscreenDialogController = null;
+    if (_verifyStreamSub != null) coord.cancelProtocol();
+    _verifyStreamSub?.cancel();
+    _verifyStreamSub = null;
+  }
+
   set focus(ReceivePageFocus v) {
     // The device only ever derives the receive keychain from the index we send.
     if (v == ReceivePageFocus.verify && isChange) v = ReceivePageFocus.awaitTx;
     if (v == _focus || _address == null) return;
+    _copyGeneration++;
+    _stopVerification();
     if (v == ReceivePageFocus.verify) {
-      _verifyStreamSub?.cancel();
+      final verifiedAddress = _address!;
       final targetDevices = widget.wallet
           .frostKey()!
           .accessStructures()
           .expand((as) => as.devices())
           .toSet();
-      _fullscreenDialogController = _buildVerifyDialogController(targetDevices);
+      _fullscreenDialogController = _buildVerifyDialogController(
+        targetDevices,
+        verifiedAddress,
+      );
       // The protocol runs on the coordinator's background thread the moment
       // `verifyAddress` is called — the subscription isn't needed to keep it
-      // alive, and cancellation goes through `coord.cancelProtocol()` below.
+      // alive, and cancellation goes through `coord.cancelProtocol()` above.
       // We still `.listen` so the stream is drained for logging/debug; the
       // emitted state (`targetDevices`, `connectedDevices`) duplicates info
       // we already derive synchronously, so we discard it.
       _verifyStreamSub = coord
           .verifyAddress(
             keyId: widget.wallet.keyId(),
-            addressIndex: _address!.index,
+            addressIndex: verifiedAddress.index,
           )
           .listen((_) {});
 
@@ -250,11 +265,6 @@ class _ReceiverPageState extends State<ReceivePage> {
       });
       return;
     }
-    _fullscreenDialogController?.dispose();
-    _fullscreenDialogController = null;
-    if (_verifyStreamSub != null) coord.cancelProtocol();
-    _verifyStreamSub?.cancel();
-    _verifyStreamSub = null;
     setState(() {
       _focus = v;
     });
@@ -262,29 +272,32 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   FullscreenActionDialogController _buildVerifyDialogController(
     Iterable<DeviceId> devices,
+    AddressInfo verifiedAddress,
   ) {
-    return FullscreenActionDialogController(
+    late final FullscreenActionDialogController controller;
+    controller = FullscreenActionDialogController(
       context: context,
       devices: devices,
       title: 'Verify address on device',
-      body: _dialogBodyBuilder,
+      body: (context) => _dialogBodyBuilder(context, verifiedAddress),
       actionButtons: [
         OutlinedButton(
           child: Text('Cancel'),
           onPressed: () {
             verificationSuccess = false;
-            _fullscreenDialogController?.enabled = false;
+            controller.enabled = false;
           },
         ),
         OutlinedButton(
           onPressed: () {
             verificationSuccess = true;
-            _fullscreenDialogController?.enabled = false;
+            controller.enabled = false;
           },
           child: Text('Sender has correct address'),
         ),
       ],
       onDismissed: () {
+        if (_fullscreenDialogController != controller) return;
         if (verificationSuccess) {
           focus = ReceivePageFocus.awaitTx;
         } else {
@@ -293,6 +306,7 @@ class _ReceiverPageState extends State<ReceivePage> {
         verificationSuccess = false;
       },
     );
+    return controller;
   }
 
   bool get isChange => _address?.external == false;
@@ -357,27 +371,33 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   @override
   void dispose() {
-    if (_focus == ReceivePageFocus.verify) {
-      coord.cancelProtocol();
-    }
-    _verifyStreamSub?.cancel();
+    _stopVerification();
     txStreamSub.cancel();
-    _fullscreenDialogController?.dispose();
     _copyRevertTimer?.cancel();
     super.dispose();
   }
 
   void updateToIndex(int index, {ReceivePageFocus? next}) {
     final addr = wallet.getAddressInfo(index);
-    if (mounted) {
-      if (_address?.index != addr?.index ||
-          _address?.external != addr?.external) {
-        _copyGeneration++;
+    if (!mounted) return;
+    final addressChanged =
+        _address?.index != addr?.index || _address?.external != addr?.external;
+    if (addressChanged) {
+      _copyGeneration++;
+    }
+    // Switching away from the address being verified must cancel the active
+    // hardware protocol so the device screen cannot diverge from the app UI.
+    if (addressChanged && _verifyStreamSub != null) {
+      _stopVerification();
+      if (_focus == ReceivePageFocus.verify && next == null) {
+        next = ReceivePageFocus.share;
       }
-      setState(() {
-        _address = addr;
-        if (next != null) _focus = next;
-      });
+    }
+    setState(() {
+      _address = addr;
+    });
+    if (next != null) {
+      focus = next;
     }
   }
 
@@ -452,66 +472,64 @@ class _ReceiverPageState extends State<ReceivePage> {
             padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
             child: Center(
               child: Semantics(
+                button: true,
                 label: 'Address QR code',
                 hint: 'Tap to enlarge',
-                child: Tooltip(
-                  message: 'Tap to enlarge',
-                  child: InkWell(
-                    key: const Key('receive-inline-qr'),
-                    borderRadius: BorderRadius.circular(16),
-                    onTap: () {
-                      final address = _address;
-                      if (address != null) {
-                        showAddressQr(context, address);
-                      }
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        spacing: 8,
-                        children: [
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 220),
-                            child: AspectRatio(
-                              aspectRatio: 1,
-                              child: Ink(
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: PrettyQrView(
-                                  qrImage: _qrImageFor(_address!),
-                                  decoration: _qrDecoration,
-                                ),
+                child: InkWell(
+                  key: const Key('receive-inline-qr'),
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    final address = _address;
+                    if (address != null) {
+                      showAddressQr(context, address);
+                    }
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 8,
+                      children: [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 220),
+                          child: AspectRatio(
+                            aspectRatio: 1,
+                            child: Ink(
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: PrettyQrView(
+                                qrImage: _qrImageFor(_address!),
+                                decoration: _qrDecoration,
                               ),
                             ),
                           ),
-                          ExcludeSemantics(
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              mainAxisSize: MainAxisSize.min,
-                              spacing: 4,
-                              children: [
-                                Icon(
-                                  Icons.zoom_in_rounded,
-                                  size: 16,
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                                Flexible(
-                                  child: Text(
-                                    'Tap to enlarge',
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: theme.colorScheme.onSurfaceVariant,
-                                    ),
-                                    textAlign: TextAlign.center,
+                        ),
+                        ExcludeSemantics(
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 4,
+                            children: [
+                              Icon(
+                                Icons.zoom_in_rounded,
+                                size: 16,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                              Flexible(
+                                child: Text(
+                                  'Tap to enlarge',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
                                   ),
+                                  textAlign: TextAlign.center,
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -536,13 +554,28 @@ class _ReceiverPageState extends State<ReceivePage> {
                   ? null
                   : () async {
                       final address = _address;
-                      if (address == null || _qrDialogOpen) return;
+                      if (address == null || _qrDialogOpen || _pickerOpen) {
+                        return;
+                      }
                       final gen = ++_copyGeneration;
                       final copiedIndex = address.index;
                       final copiedExternal = address.external;
                       const beforeVerify = Duration(milliseconds: 300);
                       // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
                       const copyRevert = Duration(milliseconds: 800);
+                      final copied = await copyToClipboardQuietly(
+                        address.address.toString(),
+                      );
+                      if (!copied ||
+                          !mounted ||
+                          gen != _copyGeneration ||
+                          _qrDialogOpen ||
+                          _pickerOpen ||
+                          _address?.index != copiedIndex ||
+                          _address?.external != copiedExternal ||
+                          focus != ReceivePageFocus.share) {
+                        return;
+                      }
                       setState(() => _copyJustHit = true);
                       _copyRevertTimer?.cancel();
                       _copyRevertTimer = Timer(copyRevert, () {
@@ -550,13 +583,12 @@ class _ReceiverPageState extends State<ReceivePage> {
                           setState(() => _copyJustHit = false);
                         }
                       });
-                      await copyToClipboardQuietly(address.address.toString());
-                      if (!mounted) return;
                       await markAddressShared(address);
                       await Future.delayed(beforeVerify);
                       if (!mounted ||
                           gen != _copyGeneration ||
                           _qrDialogOpen ||
+                          _pickerOpen ||
                           _address?.index != copiedIndex ||
                           _address?.external != copiedExternal ||
                           focus != ReceivePageFocus.share) {
@@ -773,7 +805,13 @@ class _ReceiverPageState extends State<ReceivePage> {
   Future<void> markAddressShared(AddressInfo address) async {
     // Only receive addresses are handed out.
     if (!address.external) return;
-    await wallet.markAddressShared(address.index);
+    try {
+      await wallet.markAddressShared(address.index);
+    } catch (e) {
+      // Reveal bookkeeping must never suppress on-device verification.
+      debugPrint('Failed to mark address #${address.index} shared: $e');
+      return;
+    }
     if (!mounted) return;
     if (_address?.index == address.index && _address?.external == true) {
       updateToIndex(address.index);
@@ -781,9 +819,14 @@ class _ReceiverPageState extends State<ReceivePage> {
   }
 
   Future<void> showAddressQr(BuildContext context, AddressInfo address) async {
-    if (!mounted || _qrDialogOpen || focus != ReceivePageFocus.share) return;
+    if (!mounted ||
+        _qrDialogOpen ||
+        _pickerOpen ||
+        focus != ReceivePageFocus.share) {
+      return;
+    }
     _qrDialogOpen = true;
-    _copyGeneration++;
+    final gen = ++_copyGeneration;
     final targetIndex = address.index;
     final targetExternal = address.external;
     final theme = Theme.of(context).copyWith(
@@ -793,9 +836,9 @@ class _ReceiverPageState extends State<ReceivePage> {
       ),
     );
     final img = _qrImageFor(address);
-    late final bool isDone;
+    late final bool shouldVerify;
     try {
-      isDone =
+      shouldVerify =
           await showDialog<bool>(
             context: context,
             barrierDismissible: true,
@@ -803,34 +846,98 @@ class _ReceiverPageState extends State<ReceivePage> {
               return Theme(
                 data: theme,
                 child: Dialog(
+                  insetPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 24,
+                  ),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 440),
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: 20,
-                        children: [
-                          Material(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(12),
-                            clipBehavior: Clip.antiAlias,
-                            child: AspectRatio(
-                              aspectRatio: 1,
-                              child: PrettyQrView(
-                                key: const Key('receive-enlarged-qr'),
-                                qrImage: img,
-                                decoration: _qrDecoration,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final compactHeight = constraints.maxHeight < 480;
+                        final actions = address.external
+                            ? (compactHeight
+                                  ? Row(
+                                      spacing: 12,
+                                      children: [
+                                        OutlinedButton(
+                                          onPressed: () => Navigator.pop(
+                                            dialogContext,
+                                            false,
+                                          ),
+                                          child: const Text('Close'),
+                                        ),
+                                        Expanded(
+                                          child: FilledButton(
+                                            onPressed: () => Navigator.pop(
+                                              dialogContext,
+                                              true,
+                                            ),
+                                            child: const Text(
+                                              'Verify on device',
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    )
+                                  : Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      spacing: 8,
+                                      children: [
+                                        FilledButton(
+                                          onPressed: () => Navigator.pop(
+                                            dialogContext,
+                                            true,
+                                          ),
+                                          child: const Text('Verify on device'),
+                                        ),
+                                        OutlinedButton(
+                                          onPressed: () => Navigator.pop(
+                                            dialogContext,
+                                            false,
+                                          ),
+                                          child: const Text('Close'),
+                                        ),
+                                      ],
+                                    ))
+                            : FilledButton(
+                                onPressed: () =>
+                                    Navigator.pop(dialogContext, false),
+                                child: const Text('Close'),
+                              );
+
+                        return Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            spacing: 16,
+                            children: [
+                              Flexible(
+                                child: Center(
+                                  heightFactor: 1.0,
+                                  child: Material(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(12),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: AspectRatio(
+                                      aspectRatio: 1,
+                                      child: PrettyQrView(
+                                        key: const Key('receive-enlarged-qr'),
+                                        qrImage: img,
+                                        decoration: _qrDecoration,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
-                            ),
+                              actions,
+                            ],
                           ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(dialogContext, true),
-                            child: const Text('Done'),
-                          ),
-                        ],
-                      ),
+                        );
+                      },
                     ),
                   ),
                 ),
@@ -841,37 +948,51 @@ class _ReceiverPageState extends State<ReceivePage> {
     } finally {
       _qrDialogOpen = false;
     }
-    if (isDone && mounted) {
+    if (shouldVerify && address.external && mounted) {
       await markAddressShared(address);
-      if (!mounted) return;
-      if (_address?.index == targetIndex &&
-          _address?.external == targetExternal) {
-        focus = ReceivePageFocus.verify;
+      if (!mounted ||
+          gen != _copyGeneration ||
+          _qrDialogOpen ||
+          _pickerOpen ||
+          focus != ReceivePageFocus.share ||
+          _address?.index != targetIndex ||
+          _address?.external != targetExternal) {
+        return;
       }
+      focus = ReceivePageFocus.verify;
     }
   }
 
-  void openAddressPicker(BuildContext context, AddressInfo address) {
-    if (_qrDialogOpen) return;
+  Future<void> openAddressPicker(
+    BuildContext context,
+    AddressInfo address,
+  ) async {
+    if (!mounted || _qrDialogOpen || _pickerOpen) return;
+    _pickerOpen = true;
+    _copyGeneration++;
     final walletCtx = WalletContext.of(context)!;
-    showBottomSheetOrDialog(
-      context,
-      title: Text('Receive Addresses'),
-      builder: (context, scrollController) {
-        return walletCtx.wrap(
-          AddressList(
-            onTap: (context, addr) =>
-                updateToIndex(addr.index, next: ReceivePageFocus.share),
-            showUsed: address.used,
-            scrollToDerivationIndex: address.index,
-            scrollController: scrollController,
-          ),
-        );
-      },
-    );
+    try {
+      await showBottomSheetOrDialog(
+        context,
+        title: Text('Receive Addresses'),
+        builder: (context, scrollController) {
+          return walletCtx.wrap(
+            AddressList(
+              onTap: (context, addr) =>
+                  updateToIndex(addr.index, next: ReceivePageFocus.share),
+              showUsed: address.used,
+              scrollToDerivationIndex: address.index,
+              scrollController: scrollController,
+            ),
+          );
+        },
+      );
+    } finally {
+      _pickerOpen = false;
+    }
   }
 
-  Widget _dialogBodyBuilder(BuildContext context) {
+  Widget _dialogBodyBuilder(BuildContext context, AddressInfo verifiedAddress) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -881,14 +1002,12 @@ class _ReceiverPageState extends State<ReceivePage> {
           "Check the address you have copied to give to the sender against the address shown on your device.\n\nFor full verification, check directly with the sender.",
           softWrap: true,
         ),
-        if (_address != null) ...[
-          SizedBox(height: 8),
-          Text(
-            'Receive Address #${_address!.index}',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-          _BlurredAddress(address: spacedHex(_address!.address.toString())),
-        ],
+        SizedBox(height: 8),
+        Text(
+          'Receive Address #${verifiedAddress.index}',
+          style: Theme.of(context).textTheme.titleSmall,
+        ),
+        _BlurredAddress(address: spacedHex(verifiedAddress.address.toString())),
       ],
     );
   }
