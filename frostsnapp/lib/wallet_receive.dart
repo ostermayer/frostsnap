@@ -234,6 +234,10 @@ class _ReceiverPageState extends State<ReceivePage> {
     // The device only ever derives the receive keychain from the index we send.
     if (v == ReceivePageFocus.verify && isChange) v = ReceivePageFocus.awaitTx;
     if (v == _focus || _address == null) return;
+    if (v == ReceivePageFocus.verify) {
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
+    }
     _copyGeneration++;
     _stopVerification();
     if (v == ReceivePageFocus.verify) {
@@ -384,6 +388,8 @@ class _ReceiverPageState extends State<ReceivePage> {
         _address?.index != addr?.index || _address?.external != addr?.external;
     if (addressChanged) {
       _copyGeneration++;
+      _copyRevertTimer?.cancel();
+      _copyRevertTimer = null;
     }
     // Switching away from the address being verified must cancel the active
     // hardware protocol so the device screen cannot diverge from the app UI.
@@ -395,6 +401,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     }
     setState(() {
       _address = addr;
+      if (addressChanged) _copyJustHit = false;
     });
     if (next != null) {
       focus = next;
@@ -566,14 +573,19 @@ class _ReceiverPageState extends State<ReceivePage> {
                       final copied = await copyToClipboardQuietly(
                         address.address.toString(),
                       );
-                      if (!copied ||
-                          !mounted ||
+                      if (!copied) return;
+                      // Once the address is on the clipboard, always record it
+                      // as shared even if the user switched focus or opened
+                      // another sheet during the clipboard call.
+                      final markFuture = markAddressShared(address);
+                      if (!mounted ||
                           gen != _copyGeneration ||
                           _qrDialogOpen ||
                           _pickerOpen ||
                           _address?.index != copiedIndex ||
                           _address?.external != copiedExternal ||
                           focus != ReceivePageFocus.share) {
+                        await markFuture;
                         return;
                       }
                       setState(() => _copyJustHit = true);
@@ -583,7 +595,7 @@ class _ReceiverPageState extends State<ReceivePage> {
                           setState(() => _copyJustHit = false);
                         }
                       });
-                      await markAddressShared(address);
+                      await markFuture;
                       await Future.delayed(beforeVerify);
                       if (!mounted ||
                           gen != _copyGeneration ||
@@ -594,6 +606,8 @@ class _ReceiverPageState extends State<ReceivePage> {
                           focus != ReceivePageFocus.share) {
                         return;
                       }
+                      final route = ModalRoute.of(context);
+                      if (route != null && !route.isCurrent) return;
                       focus = ReceivePageFocus.verify;
                     },
               label: Text(_copyJustHit ? 'Copied' : 'Copy'),
@@ -850,65 +864,75 @@ class _ReceiverPageState extends State<ReceivePage> {
                     horizontal: 16,
                     vertical: 24,
                   ),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 440),
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final compactHeight = constraints.maxHeight < 480;
-                        final actions = address.external
-                            ? (compactHeight
-                                  ? Row(
-                                      spacing: 12,
-                                      children: [
-                                        OutlinedButton(
-                                          onPressed: () => Navigator.pop(
-                                            dialogContext,
-                                            false,
-                                          ),
-                                          child: const Text('Close'),
-                                        ),
-                                        Expanded(
-                                          child: FilledButton(
-                                            onPressed: () => Navigator.pop(
-                                              dialogContext,
-                                              true,
-                                            ),
-                                            child: const Text(
-                                              'Verify on device',
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    )
-                                  : Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      spacing: 8,
-                                      children: [
-                                        FilledButton(
-                                          onPressed: () => Navigator.pop(
-                                            dialogContext,
-                                            true,
-                                          ),
-                                          child: const Text('Verify on device'),
-                                        ),
-                                        OutlinedButton(
-                                          onPressed: () => Navigator.pop(
-                                            dialogContext,
-                                            false,
-                                          ),
-                                          child: const Text('Close'),
-                                        ),
-                                      ],
-                                    ))
-                            : FilledButton(
-                                onPressed: () =>
-                                    Navigator.pop(dialogContext, false),
-                                child: const Text('Close'),
-                              );
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final sideBySide =
+                          constraints.maxHeight < 480 &&
+                          constraints.maxWidth >= 420;
+                      final qrView = Material(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                        clipBehavior: Clip.antiAlias,
+                        child: AspectRatio(
+                          aspectRatio: 1,
+                          child: PrettyQrView(
+                            key: const Key('receive-enlarged-qr'),
+                            qrImage: img,
+                            decoration: _qrDecoration,
+                          ),
+                        ),
+                      );
+                      final actions = address.external
+                          ? Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              spacing: 8,
+                              children: [
+                                FilledButton(
+                                  onPressed: () =>
+                                      Navigator.pop(dialogContext, true),
+                                  child: const Text('Verify on device'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () =>
+                                      Navigator.pop(dialogContext, false),
+                                  child: const Text('Close'),
+                                ),
+                              ],
+                            )
+                          : FilledButton(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, false),
+                              child: const Text('Close'),
+                            );
 
-                        return Padding(
+                      if (sideBySide) {
+                        return ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              spacing: 16,
+                              children: [
+                                Flexible(
+                                  child: Center(
+                                    heightFactor: 1.0,
+                                    widthFactor: 1.0,
+                                    child: qrView,
+                                  ),
+                                ),
+                                SizedBox(width: 180, child: actions),
+                              ],
+                            ),
+                          ),
+                        );
+                      }
+
+                      return ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 440),
+                        child: Padding(
                           padding: const EdgeInsets.all(16),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -916,29 +940,14 @@ class _ReceiverPageState extends State<ReceivePage> {
                             spacing: 16,
                             children: [
                               Flexible(
-                                child: Center(
-                                  heightFactor: 1.0,
-                                  child: Material(
-                                    color: Colors.white,
-                                    borderRadius: BorderRadius.circular(12),
-                                    clipBehavior: Clip.antiAlias,
-                                    child: AspectRatio(
-                                      aspectRatio: 1,
-                                      child: PrettyQrView(
-                                        key: const Key('receive-enlarged-qr'),
-                                        qrImage: img,
-                                        decoration: _qrDecoration,
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                                child: Center(heightFactor: 1.0, child: qrView),
                               ),
                               actions,
                             ],
                           ),
-                        );
-                      },
-                    ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               );
@@ -959,6 +968,8 @@ class _ReceiverPageState extends State<ReceivePage> {
           _address?.external != targetExternal) {
         return;
       }
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
       focus = ReceivePageFocus.verify;
     }
   }

@@ -789,7 +789,77 @@ void main() {
   });
 
   testWidgets(
-    'enlarged QR stays fully within viewport in landscape and larger than inline at 320px portrait',
+    'slow clipboard write still marks address shared even if picker opens mid-copy',
+    (tester) async {
+      final clipCompleter = Completer<void>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              await clipCompleter.future;
+              return null;
+            }
+            return null;
+          });
+
+      final env = await pumpReceive(tester);
+
+      await tester.tap(find.text('Copy'));
+      await tester.pump();
+
+      // Open picker before clipboard write completes.
+      await tester.tap(find.text('Address #0').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Receive Addresses'), findsOneWidget);
+
+      // Clipboard write succeeds while picker is open: index #0 must still be marked shared,
+      // without hijacking focus to Verify.
+      clipCompleter.complete();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(env.superWallet.sharedIndices, [0]);
+      expect(env.coordinator.verifyCalls, 0);
+    },
+  );
+
+  testWidgets(
+    'switching addresses immediately after Copy clears the Copied feedback on the new address',
+    (tester) async {
+      await pumpReceive(tester);
+
+      await tester.tap(find.text('Copy'));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('Copied'), findsOneWidget);
+
+      await tester.tap(find.text('Address #0').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('#1').hitTestable());
+      await tester.pumpAndSettle();
+
+      expect(find.text('Address #1').hitTestable(), findsOneWidget);
+      expect(find.text('Copied'), findsNothing);
+      expect(find.text('Copy').hitTestable(), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'dismissing the Receive sheet during Copy delay does not start Verify',
+    (tester) async {
+      final env = await pumpReceive(tester, inModalSheet: true);
+
+      await tester.tap(find.text('Copy'));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Pop the Receive sheet mid-delay before Copy's 300ms timer expires.
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(env.coordinator.verifyCalls, 0);
+    },
+  );
+
+  testWidgets(
+    'enlarged QR stays fully within viewport and larger than inline on 320px portrait and landscape',
     (tester) async {
       // Narrow portrait inside showBottomSheetOrDialog.
       await pumpReceive(tester, size: const Size(320, 640), inModalSheet: true);
@@ -809,14 +879,22 @@ void main() {
       expect(enlargedRect.bottom, lessThanOrEqualTo(640));
       expect(tester.takeException(), isNull);
 
-      // Landscape phone inside showBottomSheetOrDialog: entire QR and buttons fit with zero clipping.
+      // Landscape phone inside showBottomSheetOrDialog: enlarged QR stays larger than inline
+      // with actions beside it and zero clipping.
       await pumpReceive(tester, size: const Size(800, 360), inModalSheet: true);
+      final inlineLandscapeSize = tester.getSize(
+        find.descendant(
+          of: find.byKey(const Key('receive-inline-qr')),
+          matching: find.byType(PrettyQrView),
+        ),
+      );
       await tester.tap(find.byKey(const Key('receive-inline-qr')));
       await tester.pumpAndSettle();
       final landscapeRect = tester.getRect(
         find.byKey(const Key('receive-enlarged-qr')),
       );
       expect(landscapeRect.width, closeTo(landscapeRect.height, 0.5));
+      expect(landscapeRect.width, greaterThan(inlineLandscapeSize.width));
       expect(landscapeRect.top, greaterThanOrEqualTo(0));
       expect(landscapeRect.bottom, lessThanOrEqualTo(360));
       expect(find.text('Close').hitTestable(), findsOneWidget);
